@@ -1,0 +1,123 @@
+#include <doctest/doctest.h>
+
+#include <kiwaii/http/message.hpp>
+#include <kiwaii/http/parser.hpp>
+
+namespace http = kiwaii::http;
+
+TEST_CASE("version to_string") {
+  CHECK(http::to_string(http::Version::Http11) == "HTTP/1.1");
+  CHECK(http::to_string(http::Version::Http10) == "HTTP/1.0");
+}
+
+TEST_CASE("reason_phrase of common statuses") {
+  CHECK(http::reason_phrase(http::Status::Ok) == "OK");
+  CHECK(http::reason_phrase(http::Status::NotFound) == "Not Found");
+  CHECK(http::reason_phrase(http::Status::RequestHeaderFieldsTooLarge) == "Request Header Fields Too Large");
+  CHECK(http::reason_phrase(static_cast<http::Status>(599)).empty());
+}
+
+TEST_CASE("status helpers") {
+  CHECK(http::is_informational(http::Status::Continue));
+  CHECK_FALSE(http::is_informational(http::Status::Ok));
+  CHECK(http::body_forbidden(http::Status::NoContent));
+  CHECK(http::body_forbidden(http::Status::NotModified));
+  CHECK(http::body_forbidden(http::Status::Continue));
+  CHECK_FALSE(http::body_forbidden(http::Status::Ok));
+  CHECK(http::content_length_forbidden(http::Status::NoContent));
+  CHECK_FALSE(http::content_length_forbidden(http::Status::NotModified)); // 304 may carry Content-Length
+}
+
+TEST_CASE("keep_alive_for follows RFC 9112 section 9.3") {
+  CHECK(http::keep_alive_for(http::Version::Http11, ""));
+  CHECK(http::keep_alive_for(http::Version::Http11, "keep-alive"));
+  CHECK_FALSE(http::keep_alive_for(http::Version::Http11, "close"));
+  CHECK_FALSE(http::keep_alive_for(http::Version::Http11, "keep-alive, close"));
+  CHECK_FALSE(http::keep_alive_for(http::Version::Http10, ""));
+  CHECK(http::keep_alive_for(http::Version::Http10, "keep-alive"));
+  CHECK_FALSE(http::keep_alive_for(http::Version::Http10, "close"));
+}
+
+TEST_CASE("request path/query/content_length helpers") {
+  http::Request req;
+  req.target = "/some/path?a=1&b=2";
+  CHECK(req.path() == "/some/path");
+  CHECK(req.query() == "a=1&b=2");
+  req.target = "/only-path";
+  CHECK(req.path() == "/only-path");
+  CHECK(req.query().empty());
+  req.headers.set("Content-Length", "42");
+  CHECK(req.content_length() == 42);
+  req.headers.set("content-length", "abc");
+  CHECK_FALSE(req.content_length().has_value());
+  req.headers.erase("content-length");
+  CHECK_FALSE(req.content_length().has_value());
+}
+
+TEST_CASE("request chunked/expect_continue detection") {
+  http::Request req;
+  CHECK_FALSE(req.chunked());
+  req.headers.set("Transfer-Encoding", "chunked");
+  CHECK(req.chunked());
+  CHECK_FALSE(req.expect_continue());
+  req.headers.set("Expect", "100-Continue");
+  CHECK(req.expect_continue());
+}
+
+TEST_CASE("serialize_request adds Content-Length when no framing header is set") {
+  http::Request req;
+  req.method = "POST";
+  req.target = "/submit";
+  req.body = "hello";
+  const std::string wire = http::serialize_request(req);
+  CHECK(wire == "POST /submit HTTP/1.1\r\ncontent-length: 5\r\n\r\nhello");
+}
+
+TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
+  http::Request req;
+  req.method = "GET";
+  req.target = "/";
+  req.headers.set("Host", "example.com");
+  req.headers.set("Content-Length", "0");
+  const std::string wire = http::serialize_request(req);
+  CHECK(wire.find("Host: example.com\r\n") != std::string::npos);
+  CHECK(wire.find("Content-Length: 0\r\n") != std::string::npos);
+  CHECK(wire.find("content-length:") == std::string::npos); // not duplicated
+  CHECK(wire.substr(wire.size() - 2) == "\r\n");
+}
+
+TEST_CASE("serialize_request with chunked transfer encoding") {
+  http::Request req;
+  req.method = "POST";
+  req.target = "/chunked";
+  req.headers.set("Transfer-Encoding", "chunked");
+  req.body = "hello world";
+  const std::string wire = http::serialize_request(req);
+  CHECK(wire == "POST /chunked HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n");
+}
+
+TEST_CASE("Response::make sets status, body and content type") {
+  auto res = http::Response::make(http::Status::NotFound, "nope", "text/plain");
+  CHECK(http::value(res.status) == 404);
+  CHECK(res.body == "nope");
+  CHECK(*res.header("content-type") == "text/plain");
+}
+
+TEST_CASE("http_date_now produces an IMF-fixdate") {
+  const std::string date = http::http_date_now();
+  CHECK(date.size() == 29);
+  CHECK(date.substr(3, 2) == ", ");
+  CHECK(date.substr(date.size() - 4) == " GMT");
+}
+
+TEST_CASE("status_for_error mapping") {
+  CHECK(http::status_for_error(http::ParseError::HeaderTooLarge) == http::Status::RequestHeaderFieldsTooLarge);
+  CHECK(http::status_for_error(http::ParseError::VersionNotSupported) == http::Status::HttpVersionNotSupported);
+  CHECK(http::status_for_error(http::ParseError::UnsupportedTransferCoding) == http::Status::NotImplemented);
+  CHECK(http::status_for_error(http::ParseError::BodyTooLarge) == http::Status::PayloadTooLarge);
+  CHECK(http::status_for_error(http::ParseError::UnsupportedContentEncoding) == http::Status::UnsupportedMediaType);
+  CHECK(http::status_for_error(http::ParseError::BadRequestLine) == http::Status::BadRequest);
+  CHECK(http::status_for_error(http::ParseError::MissingHost) == http::Status::BadRequest);
+  CHECK(http::status_for_error(http::ParseError::ConflictingFraming) == http::Status::BadRequest);
+  CHECK(http::status_for_error(http::ParseError::BadChunk) == http::Status::BadRequest);
+}

@@ -1,0 +1,134 @@
+#include <kiwaii/dns/resolv_conf.hpp>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+
+#include <dojio/contracts.hpp>
+
+namespace kiwaii::dns {
+
+namespace {
+
+/// Splits a resolv.conf line into whitespace-separated tokens.
+std::vector<std::string> tokenize(std::string_view line) {
+  std::vector<std::string> tokens;
+  std::uint64_t i = 0;
+  while (i < static_cast<std::uint64_t>(line.size())) {
+    while (i < static_cast<std::uint64_t>(line.size()) &&
+           (line[static_cast<std::size_t>(i)] == ' ' || line[static_cast<std::size_t>(i)] == '\t' ||
+            line[static_cast<std::size_t>(i)] == '\r')) {
+      i += 1;
+    }
+    const std::uint64_t start = i;
+    while (i < static_cast<std::uint64_t>(line.size()) && line[static_cast<std::size_t>(i)] != ' ' &&
+           line[static_cast<std::size_t>(i)] != '\t' && line[static_cast<std::size_t>(i)] != '\r') {
+      i += 1;
+    }
+    if (i > start) {
+      tokens.emplace_back(line.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(i - start)));
+    }
+  }
+  return tokens;
+}
+
+void parse_option(std::string_view option, ResolvConf& out) {
+  const auto colon = option.find(':');
+  const std::string_view key = colon == std::string_view::npos ? option : option.substr(0, colon);
+  const std::string_view value = colon == std::string_view::npos ? std::string_view{} : option.substr(colon + 1);
+  if (key == "timeout" && !value.empty()) {
+    // resolv.conf timeout is in seconds
+    const auto seconds = std::strtoul(std::string{value}.c_str(), nullptr, 10); // C API boundary
+    if (seconds > 0) {
+      out.timeout_ms = static_cast<std::uint32_t>(seconds) * 1000;
+    }
+  } else if (key == "attempts" && !value.empty()) {
+    const auto attempts = std::strtoul(std::string{value}.c_str(), nullptr, 10); // C API boundary
+    if (attempts > 0) {
+      out.attempts = static_cast<std::uint32_t>(attempts);
+    }
+  }
+}
+
+} // namespace
+
+dojio::Result<ResolvConf> parse_resolv_conf(std::string_view text) {
+  ResolvConf out;
+  std::uint64_t pos = 0;
+  while (pos <= static_cast<std::uint64_t>(text.size())) {
+    const auto newline = text.find('\n', static_cast<std::size_t>(pos));
+    const std::uint64_t end = newline == std::string_view::npos ? static_cast<std::uint64_t>(text.size())
+                                                                : static_cast<std::uint64_t>(newline);
+    std::string_view line = text.substr(static_cast<std::size_t>(pos), static_cast<std::size_t>(end - pos));
+    // strip comments
+    const auto hash = line.find('#');
+    const auto semi = line.find(';');
+    if (hash != std::string_view::npos) {
+      line = line.substr(0, hash);
+    }
+    if (semi != std::string_view::npos && (hash == std::string_view::npos || semi < hash)) {
+      line = line.substr(0, semi);
+    }
+    const auto tokens = tokenize(line);
+    if (!tokens.empty()) {
+      const std::string& keyword = tokens.front();
+      if (keyword == "nameserver" && tokens.size() >= 2) {
+        // strip an optional "%zone" scope suffix from link-local IPv6 addresses
+        std::string address = tokens[1];
+        const auto percent = address.find('%');
+        if (percent != std::string::npos) {
+          address.resize(percent);
+        }
+        out.nameservers.push_back(Nameserver{std::move(address), 53});
+      } else if (keyword == "search" && tokens.size() >= 2) {
+        for (std::uint64_t i = 1; i < static_cast<std::uint64_t>(tokens.size()); i += 1) {
+          out.search.push_back(tokens[static_cast<std::size_t>(i)]);
+        }
+      } else if (keyword == "domain" && tokens.size() >= 2) {
+        out.search.push_back(tokens[1]);
+      } else if (keyword == "options") {
+        for (std::uint64_t i = 1; i < static_cast<std::uint64_t>(tokens.size()); i += 1) {
+          parse_option(tokens[static_cast<std::size_t>(i)], out);
+        }
+      }
+    }
+    if (newline == std::string_view::npos) {
+      break;
+    }
+    pos = end + 1;
+  }
+  return out;
+}
+
+dojio::Result<ResolvConf> load_resolv_conf(std::string_view path) {
+  // read the whole file with the POSIX C API (no iostreams)
+  const std::int32_t fd = static_cast<std::int32_t>(::open(std::string{path}.c_str(), O_RDONLY | O_CLOEXEC));
+  if (fd < 0) {
+    return tl::unexpected(dojio::IoError{-ENOENT});
+  }
+  struct stat info{};
+  if (::fstat(fd, &info) != 0 || info.st_size < 0) {
+    ::close(fd);
+    return tl::unexpected(dojio::IoError{-EIO});
+  }
+  std::string content(static_cast<std::size_t>(info.st_size), '\0');
+  std::uint64_t offset = 0;
+  while (offset < static_cast<std::uint64_t>(content.size())) {
+    const ssize_t n = ::read(fd, content.data() + static_cast<std::ptrdiff_t>(offset),
+                             content.size() - static_cast<std::size_t>(offset));
+    if (n <= 0) {
+      ::close(fd);
+      return tl::unexpected(dojio::IoError{-EIO});
+    }
+    offset += static_cast<std::uint64_t>(n);
+  }
+  ::close(fd);
+  return parse_resolv_conf(content);
+}
+
+} // namespace kiwaii::dns

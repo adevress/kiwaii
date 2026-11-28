@@ -1,0 +1,103 @@
+function(kiwaii_add_library target_name)
+    set(options)
+    set(oneValueArgs)
+    set(multiValueArgs SOURCES HEADERS PUBLIC_LIBS PRIVATE_LIBS)
+    cmake_parse_arguments(LIB "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+    # the library is always built as a static library, like dojio
+    add_library(${target_name} STATIC)
+    target_sources(${target_name} PRIVATE ${LIB_SOURCES} ${LIB_HEADERS})
+
+    target_include_directories(${target_name}
+        PUBLIC
+            $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    )
+
+    # dojio is a public dependency: the public kiwaii headers use dojio types
+    # (RingEngine, Result, FileDescriptor, Ipv4Endpoint, RegisteredBuffer). fmt
+    # is used in header-only mode inside the library; zlib backs the content
+    # codings.
+    target_link_libraries(${target_name} PUBLIC dojio ${LIB_PUBLIC_LIBS} ${KIWAII_COMMON_LINK_FLAGS})
+    target_link_libraries(${target_name} PRIVATE fmt::fmt ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto ${LIB_PRIVATE_LIBS})
+
+    target_compile_options(${target_name} PRIVATE ${KIWAII_COMMON_FLAGS})
+endfunction()
+
+function(kiwaii_add_test target_name)
+    set(options)
+    set(oneValueArgs)
+    set(multiValueArgs SOURCES LIBS DEFINITIONS)
+    cmake_parse_arguments(TEST "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+    add_executable(${target_name})
+    target_sources(${target_name} PRIVATE ${TEST_SOURCES})
+    target_link_libraries(${target_name} PUBLIC doctest ${TEST_LIBS} Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
+    target_compile_options(${target_name} PRIVATE ${KIWAII_COMMON_FLAGS})
+    target_compile_definitions(${target_name} PRIVATE ${TEST_DEFINITIONS})
+    add_test(NAME ${target_name}_exe COMMAND ${target_name})
+endfunction()
+
+function(kiwaii_add_bench target_name)
+    set(options)
+    set(oneValueArgs)
+    set(multiValueArgs SOURCES LIBS)
+    cmake_parse_arguments(BENCH "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+    add_executable(${target_name})
+    target_sources(${target_name} PRIVATE ${BENCH_SOURCES})
+    target_link_libraries(${target_name} PRIVATE nanobench::nanobench ${BENCH_LIBS} Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
+    target_compile_options(${target_name} PRIVATE ${KIWAII_COMMON_FLAGS})
+endfunction()
+
+# kiwaii static library: asynchronous HTTP/1.1 server and client, plus an
+# asynchronous DNS resolver, all on top of dojio.
+kiwaii_add_library(kiwaii
+    SOURCES
+        "kiwaii/http/headers.cpp"
+        "kiwaii/http/message.cpp"
+        "kiwaii/http/url.cpp"
+        "kiwaii/http/parser.cpp"
+        "kiwaii/http/compression.cpp"
+        "kiwaii/http/multipart.cpp"
+        "kiwaii/http/server.cpp"
+        "kiwaii/http/client.cpp"
+        "kiwaii/tls/tls.cpp"
+        "kiwaii/dns/name.cpp"
+        "kiwaii/dns/message.cpp"
+        "kiwaii/dns/resolv_conf.cpp"
+        "kiwaii/dns/resolver.cpp"
+)
+
+# unit + integration tests (doctest) — public API only
+kiwaii_add_test(kiwaii_unit_tests
+    SOURCES
+        "tests/entry_point_unit_test.cpp"
+        "tests/test_headers.cpp"
+        "tests/test_message.cpp"
+        "tests/test_url.cpp"
+        "tests/test_parser.cpp"
+        "tests/test_response_parser.cpp"
+        "tests/test_compression.cpp"
+        "tests/test_multipart.cpp"
+        "tests/test_server.cpp"
+        "tests/test_client.cpp"
+        "tests/test_tls.cpp"
+        "tests/test_dns_name.cpp"
+        "tests/test_dns_message.cpp"
+        "tests/test_dns_resolver.cpp"
+    LIBS kiwaii fmt::fmt OpenSSL::SSL OpenSSL::Crypto
+)
+
+# benchmarks (nanobench)
+kiwaii_add_bench(kiwaii_benchmarks
+    SOURCES "benches/bench_kiwaii.cpp"
+    LIBS kiwaii fmt::fmt
+)
+
+# the kwi command line tool: fetch (HTTP client) and serve (HTTP server) plus
+# the DNS resolution used by fetch
+add_executable(kwi)
+target_sources(kwi PRIVATE "kwi/main.cpp")
+target_link_libraries(kwi PRIVATE kiwaii fmt::fmt cxxopts Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
+target_compile_options(kwi PRIVATE ${KIWAII_COMMON_FLAGS})

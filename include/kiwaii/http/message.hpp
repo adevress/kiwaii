@@ -1,0 +1,169 @@
+#pragma once
+
+/// Core HTTP/1.1 message types: Version, Status, Request, Response, and the
+/// helpers that derive message semantics (keep-alive, framing, serialization).
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <kiwaii/http/headers.hpp>
+
+namespace kiwaii::http {
+
+/// HTTP version of a message.
+enum class Version : std::uint8_t { Http10, Http11 };
+
+/// "HTTP/1.1" / "HTTP/1.0" wire representation.
+[[nodiscard]] constexpr std::string_view to_string(Version version) {
+  return version == Version::Http11 ? std::string_view{"HTTP/1.1"} : std::string_view{"HTTP/1.0"};
+}
+
+/// Well-known HTTP status codes (RFC 9110 section 15). Any other 3-digit code
+/// can be produced with static_cast<Status>(code).
+enum class Status : std::uint16_t {
+  Continue = 100,
+  SwitchingProtocols = 101,
+  Processing = 102,
+  Ok = 200,
+  Created = 201,
+  Accepted = 202,
+  NonAuthoritativeInformation = 203,
+  NoContent = 204,
+  ResetContent = 205,
+  PartialContent = 206,
+  MultipleChoices = 300,
+  MovedPermanently = 301,
+  Found = 302,
+  SeeOther = 303,
+  NotModified = 304,
+  TemporaryRedirect = 307,
+  PermanentRedirect = 308,
+  BadRequest = 400,
+  Unauthorized = 401,
+  PaymentRequired = 402,
+  Forbidden = 403,
+  NotFound = 404,
+  MethodNotAllowed = 405,
+  NotAcceptable = 406,
+  ProxyAuthenticationRequired = 407,
+  RequestTimeout = 408,
+  Conflict = 409,
+  Gone = 410,
+  LengthRequired = 411,
+  PreconditionFailed = 412,
+  PayloadTooLarge = 413,
+  UriTooLong = 414,
+  UnsupportedMediaType = 415,
+  RangeNotSatisfiable = 416,
+  ExpectationFailed = 417,
+  ImATeapot = 418,
+  MisdirectedRequest = 421,
+  UpgradeRequired = 426,
+  TooManyRequests = 429,
+  RequestHeaderFieldsTooLarge = 431,
+  UnavailableForLegalReasons = 451,
+  InternalServerError = 500,
+  NotImplemented = 501,
+  BadGateway = 502,
+  ServiceUnavailable = 503,
+  GatewayTimeout = 504,
+  HttpVersionNotSupported = 505,
+};
+
+/// Numeric status code.
+[[nodiscard]] constexpr std::uint16_t value(Status status) noexcept { return static_cast<std::uint16_t>(status); }
+
+/// Standard reason phrase of a status code (empty for unknown codes).
+[[nodiscard]] std::string_view reason_phrase(Status status);
+
+/// True for 1xx status codes.
+[[nodiscard]] constexpr bool is_informational(Status status) noexcept {
+  const std::uint16_t v = value(status);
+  return v >= 100 && v < 200;
+}
+/// True when a response with this status MUST NOT carry a body (1xx, 204, 304; RFC 9110 section 8.4/15).
+[[nodiscard]] constexpr bool body_forbidden(Status status) noexcept {
+  const std::uint16_t v = value(status);
+  return (v >= 100 && v < 200) || v == 204 || v == 304;
+}
+/// True when a response with this status MUST NOT carry a Content-Length (1xx, 204; RFC 9110 section 8.6).
+[[nodiscard]] constexpr bool content_length_forbidden(Status status) noexcept {
+  const std::uint16_t v = value(status);
+  return (v >= 100 && v < 200) || v == 204;
+}
+
+/// Well-known request method tokens (RFC 9110 section 9).
+namespace method {
+inline constexpr std::string_view get = "GET";
+inline constexpr std::string_view head = "HEAD";
+inline constexpr std::string_view post = "POST";
+inline constexpr std::string_view put = "PUT";
+inline constexpr std::string_view del = "DELETE";
+inline constexpr std::string_view patch = "PATCH";
+inline constexpr std::string_view options = "OPTIONS";
+inline constexpr std::string_view trace = "TRACE";
+inline constexpr std::string_view connect = "CONNECT";
+} // namespace method
+
+/// True when the comma-separated Connection header value contains the "close" token.
+[[nodiscard]] bool connection_has_close(std::string_view connection_header);
+/// True when the comma-separated Connection header value contains the "keep-alive" token.
+[[nodiscard]] bool connection_has_keep_alive(std::string_view connection_header);
+/// Keep-alive semantics of a message (RFC 9112 section 9.3): HTTP/1.1 defaults to
+/// keep-alive unless "close" is present, HTTP/1.0 defaults to close unless
+/// "keep-alive" is present.
+[[nodiscard]] bool keep_alive_for(Version version, std::string_view connection_header);
+
+/// An HTTP request message.
+struct Request {
+  std::string method = "GET";
+  std::string target; // request-target, origin-form ("/path?query")
+  Version version = Version::Http11;
+  Headers headers;
+  std::string body;
+
+  /// First header value with the given name, if any.
+  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
+  /// Path component of the target (everything before '?').
+  [[nodiscard]] std::string_view path() const;
+  /// Query component of the target (after '?', empty when absent).
+  [[nodiscard]] std::string_view query() const;
+  /// Parsed Content-Length header, if present and valid.
+  [[nodiscard]] std::optional<std::uint64_t> content_length() const;
+  /// True when Transfer-Encoding: chunked is present.
+  [[nodiscard]] bool chunked() const;
+  /// Keep-alive semantics of this request.
+  [[nodiscard]] bool keep_alive() const { return keep_alive_for(version, header("connection").value_or("")); }
+  /// True when the request carries "Expect: 100-continue".
+  [[nodiscard]] bool expect_continue() const;
+};
+
+/// An HTTP response message.
+struct Response {
+  Status status = Status::Ok;
+  Version version = Version::Http11;
+  Headers headers;
+  std::string body;
+
+  /// Builds a simple response with the given status and body (and a Content-Type).
+  static Response make(Status status, std::string body = {},
+                       std::string_view content_type = "text/plain; charset=utf-8");
+  /// First header value with the given name, if any.
+  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
+  /// Keep-alive semantics of this response.
+  [[nodiscard]] bool keep_alive() const { return keep_alive_for(version, header("connection").value_or("")); }
+};
+
+/// Serializes a request (request-line, header fields, body) to wire format.
+///
+/// A Content-Length field is added when neither Content-Length nor
+/// Transfer-Encoding is present; with Transfer-Encoding: chunked the body is
+/// sent with chunked framing.
+[[nodiscard]] std::string serialize_request(const Request& request);
+
+/// Current time as an IMF-fixdate (RFC 9110 section 5.6.7), e.g. "Sun, 06 Nov 1994 08:49:37 GMT".
+[[nodiscard]] std::string http_date_now();
+
+} // namespace kiwaii::http

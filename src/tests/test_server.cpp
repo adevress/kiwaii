@@ -1,0 +1,410 @@
+#include <doctest/doctest.h>
+
+#include <chrono>
+#include <string>
+
+#include <kiwaii/http/compression.hpp>
+#include <kiwaii/http/multipart.hpp>
+
+#include "test_util.hpp"
+
+namespace http = kiwaii::http;
+using kiwaii::test::RawConn;
+using kiwaii::test::RunningServer;
+
+namespace {
+
+std::string big_text() {
+  std::string out;
+  for (std::uint64_t i = 0; i < 2000; i += 1) {
+    out += "kiwaii http/1.1 over io_uring line of compressible text\n";
+  }
+  return out;
+}
+
+http::RequestHandler test_handler() {
+  return [](const http::Request& req, http::Response& res) {
+    const std::string_view path = req.path();
+    if (path == "/hello") {
+      res = http::Response::make(http::Status::Ok, "hello world");
+    } else if (path == "/echo") {
+      res = http::Response::make(http::Status::Ok, req.method + " " + req.target + "\n" + req.body,
+                                 req.header("content-type").value_or("text/plain; charset=utf-8"));
+    } else if (path == "/big") {
+      static const std::string body = big_text();
+      res = http::Response::make(http::Status::Ok, body, "text/plain; charset=utf-8");
+    } else if (path == "/upload" && req.method == http::method::post) {
+      auto form = http::parse_multipart_body(req.header("content-type").value_or(""), req.body);
+      if (!form.has_value()) {
+        res = http::Response::make(http::Status::BadRequest, "multipart parse error\n");
+        return;
+      }
+      std::string report = "parts=" + std::to_string(form->parts.size()) + "\n";
+      for (const auto& part : form->parts) {
+        report += "name=" + part.name().value_or("?") + " filename=" + part.filename().value_or("-") +
+                  " size=" + std::to_string(part.data.size()) + "\n";
+      }
+      res = http::Response::make(http::Status::Ok, std::move(report));
+    } else {
+      res = http::Response::make(http::Status::NotFound, "nope\n");
+    }
+  };
+}
+
+/// Extracts the body of a raw HTTP response (everything after the first CRLFCRLF).
+std::string_view body_of(std::string_view raw) {
+  const auto pos = raw.find("\r\n\r\n");
+  if (pos == std::string_view::npos) {
+    return {};
+  }
+  return raw.substr(pos + 4);
+}
+
+std::string lower(std::string_view s) {
+  std::string out{s};
+  for (auto& c : out) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c + ('a' - 'A'));
+    }
+  }
+  return out;
+}
+
+} // namespace
+
+TEST_CASE("server: simple GET over a raw socket") {
+  RunningServer srv;
+  srv.start(test_handler());
+  REQUIRE(srv.port != 0);
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("GET /hello HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  const std::string l = lower(raw);
+  CHECK(l.find("content-length: 11\r\n") != std::string::npos);
+  CHECK(l.find("connection: close\r\n") != std::string::npos);
+  CHECK(l.find("server: kiwaii/0.1\r\n") != std::string::npos);
+  CHECK(l.find("date: ") != std::string::npos);
+  CHECK(l.find("content-type: text/plain; charset=utf-8\r\n") != std::string::npos);
+  CHECK(body_of(raw) == "hello world");
+}
+
+TEST_CASE("server: keep-alive serves two requests on one connection") {
+  RunningServer srv;
+  srv.start(test_handler());
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"));
+  const std::string first = c.read_http_response();
+  CHECK(first.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(lower(first).find("connection:") == std::string::npos); // 1.1 default: no Connection header
+  CHECK(body_of(first) == "hello world");
+  REQUIRE(c.send_all("GET /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+  const std::string second = c.read_until_eof();
+  CHECK(lower(second).find("connection: close\r\n") != std::string::npos);
+  CHECK(second.find("GET /echo\n") != std::string::npos);
+}
+
+TEST_CASE("server: pipelined requests are answered in order") {
+  RunningServer srv;
+  srv.start(test_handler());
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  const std::string req = "GET /echo?p=0 HTTP/1.1\r\nHost: x\r\n\r\n"
+                          "GET /echo?p=1 HTTP/1.1\r\nHost: x\r\n\r\n"
+                          "GET /echo?p=2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+  REQUIRE(c.send_all(req));
+  const std::string raw = c.read_until_eof();
+  std::uint64_t count = 0;
+  std::uint64_t pos = 0;
+  while ((pos = raw.find("HTTP/1.1 200 OK", pos)) != std::string::npos) {
+    count += 1;
+    pos += 1;
+  }
+  CHECK(count == 3);
+  const auto p0 = raw.find("GET /echo?p=0\n");
+  const auto p1 = raw.find("GET /echo?p=1\n");
+  const auto p2 = raw.find("GET /echo?p=2\n");
+  REQUIRE(p0 != std::string::npos);
+  REQUIRE(p1 != std::string::npos);
+  REQUIRE(p2 != std::string::npos);
+  CHECK(p0 < p1);
+  CHECK(p1 < p2);
+}
+
+TEST_CASE("server: POST with Content-Length body is echoed") {
+  RunningServer srv;
+  srv.start(test_handler());
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: "
+                     "close\r\n\r\nhello world"));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(body_of(raw) == "POST /echo\nhello world");
+}
+
+TEST_CASE("server: chunked request body is decoded") {
+  RunningServer srv;
+  srv.start(test_handler());
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                     "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(body_of(raw) == "POST /echo\nhello world");
+}
+
+TEST_CASE("server: multipart/form-data upload is parsed") {
+  RunningServer srv;
+  srv.start(test_handler());
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  http::MultipartPart text;
+  text.headers.set("content-disposition", "form-data; name=\"comment\"");
+  text.data = "hello upload";
+  http::MultipartPart file;
+  file.headers.set("content-disposition", "form-data; name=\"doc\"; filename=\"a.txt\"");
+  file.headers.set("content-type", "text/plain");
+  file.data = "file\r\ncontent\r\n";
+  const std::string boundary = "test-boundary-1";
+  const std::string body = http::build_multipart_body(boundary, {text, file});
+  const std::string req =
+      "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=" + boundary +
+      "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+  REQUIRE(c.send_all(req));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  const std::string b = std::string{body_of(raw)};
+  CHECK(b.find("parts=2\n") != std::string::npos);
+  CHECK(b.find("name=comment filename=- size=12\n") != std::string::npos);
+  CHECK(b.find("name=doc filename=a.txt size=15\n") != std::string::npos);
+}
+
+TEST_CASE("server: gzip/deflate response compression is negotiated") {
+  RunningServer srv;
+  srv.start(test_handler());
+  SUBCASE("gzip") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /big HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"));
+    const std::string raw = c.read_until_eof();
+    const std::string l = lower(raw);
+    CHECK(l.find("content-encoding: gzip\r\n") != std::string::npos);
+    CHECK(l.find("vary:") != std::string::npos);
+    CHECK(l.find("accept-encoding") != std::string::npos);
+    const auto dec = http::gzip_decompress(body_of(raw));
+    REQUIRE(dec.has_value());
+    CHECK(*dec == big_text());
+  }
+  SUBCASE("deflate") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /big HTTP/1.1\r\nHost: x\r\nAccept-Encoding: deflate\r\nConnection: close\r\n\r\n"));
+    const std::string raw = c.read_until_eof();
+    CHECK(lower(raw).find("content-encoding: deflate\r\n") != std::string::npos);
+    const auto dec = http::deflate_decompress(body_of(raw));
+    REQUIRE(dec.has_value());
+    CHECK(*dec == big_text());
+  }
+  SUBCASE("q=0 disables compression") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /big HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip;q=0\r\nConnection: close\r\n\r\n"));
+    const std::string raw = c.read_until_eof();
+    CHECK(lower(raw).find("content-encoding:") == std::string::npos);
+    CHECK(body_of(raw) == big_text());
+  }
+  SUBCASE("no Accept-Encoding: identity") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+    const std::string raw = c.read_until_eof();
+    CHECK(lower(raw).find("content-encoding:") == std::string::npos);
+    CHECK(body_of(raw) == big_text());
+  }
+  SUBCASE("small bodies are not compressed (below min size)") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /hello HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"));
+    const std::string raw = c.read_until_eof();
+    CHECK(lower(raw).find("content-encoding:") == std::string::npos);
+  }
+}
+
+TEST_CASE("server: compressed request body is decoded before the handler") {
+  RunningServer srv;
+  srv.start(test_handler());
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  const std::string payload = "compressed request payload, compressed request payload";
+  const auto gz = http::gzip_compress(payload);
+  REQUIRE(gz.has_value());
+  const std::string req =
+      "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip\r\nContent-Length: " + std::to_string(gz->size()) +
+      "\r\nConnection: close\r\n\r\n" + *gz;
+  REQUIRE(c.send_all(req));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(body_of(raw) == "POST /echo\n" + payload);
+}
+
+TEST_CASE("server: protocol errors get the right status and close the connection") {
+  RunningServer srv;
+  srv.start(test_handler());
+  SUBCASE("400 on a malformed request-line") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GARBAGE\r\n\r\n"));
+    const std::string raw = c.read_until_eof();
+    CHECK(raw.find("HTTP/1.1 400 Bad Request\r\n") == 0);
+    CHECK(lower(raw).find("connection: close\r\n") != std::string::npos);
+  }
+  SUBCASE("400 on missing Host in HTTP/1.1") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET / HTTP/1.1\r\n\r\n"));
+    CHECK(c.read_until_eof().find("HTTP/1.1 400 Bad Request\r\n") == 0);
+  }
+  SUBCASE("400 on Transfer-Encoding + Content-Length") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(
+        c.send_all("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"));
+    CHECK(c.read_until_eof().find("HTTP/1.1 400 Bad Request\r\n") == 0);
+  }
+  SUBCASE("400 on obs-fold") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n folded\r\n\r\n"));
+    CHECK(c.read_until_eof().find("HTTP/1.1 400 Bad Request\r\n") == 0);
+  }
+  SUBCASE("505 on HTTP/2.0") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("PRI * HTTP/2.0\r\n\r\n"));
+    CHECK(c.read_until_eof().find("HTTP/1.1 505 HTTP Version Not Supported\r\n") == 0);
+  }
+  SUBCASE("404 on unknown route") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+    CHECK(c.read_until_eof().find("HTTP/1.1 404 Not Found\r\n") == 0);
+  }
+}
+
+TEST_CASE("server: default 64 KiB header limit answers 431 over the limit") {
+  RunningServer srv;
+  srv.start(test_handler()); // default options: max_header_size = 64 KiB
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  const std::string req = "GET /hello HTTP/1.1\r\nHost: x\r\nX-Pad: " + std::string(70 * 1024, 'a') + "\r\n\r\n";
+  REQUIRE(c.send_all(req));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 431 Request Header Fields Too Large\r\n") == 0);
+}
+
+TEST_CASE("server: max_header_size is tunable") {
+  kiwaii::http::ServerOptions options;
+  options.max_header_size = 1024;
+  RunningServer srv;
+  srv.start(test_handler(), options);
+  SUBCASE("over the custom limit: 431") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    const std::string req = "GET /hello HTTP/1.1\r\nHost: x\r\nX-Pad: " + std::string(2048, 'a') + "\r\n\r\n";
+    REQUIRE(c.send_all(req));
+    CHECK(c.read_until_eof().find("HTTP/1.1 431") == 0);
+  }
+  SUBCASE("under the custom limit: 200") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    const std::string req =
+        "GET /hello HTTP/1.1\r\nHost: x\r\nX-Pad: " + std::string(512, 'a') + "\r\nConnection: close\r\n\r\n";
+    REQUIRE(c.send_all(req));
+    const std::string raw = c.read_until_eof();
+    CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  }
+}
+
+TEST_CASE("server: max_body_size answers 413") {
+  kiwaii::http::ServerOptions options;
+  options.max_body_size = 8;
+  RunningServer srv;
+  srv.start(test_handler(), options);
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"));
+  CHECK(c.read_until_eof().find("HTTP/1.1 413 Content Too Large\r\n") == 0);
+}
+
+TEST_CASE("server: Expect: 100-continue gets an interim response before the final one") {
+  RunningServer srv;
+  srv.start(test_handler());
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: "
+                     "close\r\n\r\nhello"));
+  const std::string raw = c.read_until_eof();
+  const auto interim = raw.find("HTTP/1.1 100 Continue\r\n\r\n");
+  const auto final = raw.find("HTTP/1.1 200 OK\r\n");
+  REQUIRE(interim != std::string::npos);
+  REQUIRE(final != std::string::npos);
+  CHECK(interim < final);
+}
+
+TEST_CASE("server: HEAD returns the headers (incl. Content-Length) but no body") {
+  RunningServer srv;
+  srv.start(test_handler());
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("HEAD /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(lower(raw).find("content-length: 11\r\n") != std::string::npos);
+  CHECK(body_of(raw).empty());
+}
+
+TEST_CASE("server: idle keep-alive connections are closed after the keep-alive timeout") {
+  kiwaii::http::ServerOptions options;
+  options.keep_alive_timeout = std::chrono::milliseconds{200};
+  RunningServer srv;
+  srv.start(test_handler(), options);
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  c.set_recv_timeout(3000);
+  REQUIRE(c.send_all("GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"));
+  const std::string first = c.read_http_response();
+  CHECK(first.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(body_of(first) == "hello world");
+  // now the connection is idle: the server must close it after ~200 ms
+  const std::string rest = c.read_until_eof();
+  CHECK(rest.empty()); // clean EOF, no trailing bytes
+}
+
+TEST_CASE("server: HTTP/1.0 closes by default, keep-alive when asked") {
+  RunningServer srv;
+  srv.start(test_handler());
+  SUBCASE("default: close") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /hello HTTP/1.0\r\n\r\n"));
+    const std::string raw = c.read_until_eof();
+    CHECK(raw.find("HTTP/1.0 200 OK\r\n") == 0);
+    CHECK(lower(raw).find("connection: close\r\n") != std::string::npos);
+    CHECK(body_of(raw) == "hello world");
+  }
+  SUBCASE("keep-alive: connection stays usable") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /hello HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"));
+    const std::string first = c.read_http_response();
+    CHECK(first.find("HTTP/1.0 200 OK\r\n") == 0);
+    CHECK(lower(first).find("connection: keep-alive\r\n") != std::string::npos);
+    REQUIRE(c.send_all("GET /hello HTTP/1.0\r\nConnection: close\r\n\r\n"));
+    const std::string second = c.read_until_eof();
+    CHECK(second.find("HTTP/1.0 200 OK\r\n") == 0);
+  }
+}

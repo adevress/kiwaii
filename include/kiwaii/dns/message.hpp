@@ -1,0 +1,111 @@
+#pragma once
+
+/// DNS message encoding and decoding (RFC 1035, RFC 3596, RFC 1035 section
+/// 3.3): query building and full response parsing for A, AAAA, CNAME and TXT
+/// records, with name decompression.
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <dojio/result.hpp>
+
+namespace kiwaii::dns {
+
+/// DNS resource record types (RFC 1035, RFC 3596, RFC 6895).
+enum class RecordType : std::uint16_t {
+  A = 1,
+  Ns = 2,
+  Cname = 5,
+  Soa = 6,
+  Ptr = 12,
+  Mx = 15,
+  Txt = 16,
+  Aaaa = 28,
+  Srv = 33,
+  Opt = 41,
+  Any = 255,
+};
+
+/// Wire name of a record type ("A", "AAAA", "CNAME", ...).
+[[nodiscard]] std::string_view to_string(RecordType type);
+/// Parses a record type token (case-insensitive); nullopt when unknown.
+[[nodiscard]] std::optional<RecordType> parse_record_type(std::string_view token);
+
+/// DNS classes (RFC 1035 section 3.2.4).
+enum class RecordClass : std::uint16_t { In = 1, Any = 255 };
+
+/// Wire name of a class ("IN").
+[[nodiscard]] std::string_view to_string(RecordClass klass);
+
+/// DNS response codes (RFC 1035 section 4.1.1, RFC 6895).
+enum class ResponseCode : std::uint8_t {
+  NoError = 0,
+  FormatError = 1,
+  ServerFailure = 2,
+  NameError = 3,
+  NotImplemented = 4,
+  Refused = 5,
+};
+
+/// Human readable name of a response code ("NOERROR", "NXDOMAIN", ...).
+[[nodiscard]] std::string_view to_string(ResponseCode rcode);
+
+/// A question section entry.
+struct Question {
+  std::string name;
+  RecordType type = RecordType::A;
+  RecordClass klass = RecordClass::In;
+};
+
+/// A decoded resource record. The fields not relevant to the record type are
+/// left at their default value.
+struct ResourceRecord {
+  std::string name;
+  RecordType type = RecordType::A;
+  RecordClass klass = RecordClass::In;
+  std::uint32_t ttl = 0;
+  /// A: the IPv4 address in host byte order.
+  std::uint32_t ipv4 = 0;
+  /// AAAA: the 16 address bytes in network order.
+  std::array<std::uint8_t, 16> ipv6{};
+  /// CNAME / NS / PTR: the target name in presentation form.
+  std::string target;
+  /// TXT: the decoded character-strings.
+  std::vector<std::string> strings;
+  /// Raw rdata of any other record type.
+  std::vector<std::uint8_t> rdata;
+};
+
+/// A decoded DNS message.
+struct Message {
+  std::uint16_t id = 0;
+  bool is_response = false;
+  bool authoritative = false;
+  bool truncated = false;
+  bool recursion_desired = false;
+  bool recursion_available = false;
+  ResponseCode rcode = ResponseCode::NoError;
+  std::vector<Question> questions;
+  std::vector<ResourceRecord> answers;
+  std::vector<ResourceRecord> authority;
+  std::vector<ResourceRecord> additional;
+};
+
+/// Builds a standard recursive query for one name and record type.
+[[nodiscard]] std::vector<std::uint8_t> build_query(std::uint16_t id, std::string_view name, RecordType type,
+                                                    RecordClass klass = RecordClass::In, bool recursion_desired = true);
+
+/// Parses a complete DNS message. Fails with IoError{-EBADMSG} on malformed input.
+[[nodiscard]] dojio::Result<Message> parse_message(std::span<const std::uint8_t> data);
+
+/// Formats an IPv4 address (host byte order) as dotted-quad.
+[[nodiscard]] std::string ipv4_to_string(std::uint32_t address_host_order);
+/// Formats a 16-byte IPv6 address (network order, RFC 5952 canonical form).
+[[nodiscard]] std::string ipv6_to_string(const std::array<std::uint8_t, 16>& address);
+
+} // namespace kiwaii::dns

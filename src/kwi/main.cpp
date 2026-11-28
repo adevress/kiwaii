@@ -1,0 +1,679 @@
+// kwi: the kiwaii command line tool.
+//
+//   kwi fetch [curl-style options] URL...   asynchronous HTTP/1.1 client
+//   kwi serve [options]                     asynchronous HTTP/1.1 file server
+//
+// Both subcommands are single-core and fully asynchronous, driven by a
+// dojio::RingEngine; fetch resolves hostnames with the kiwaii async DNS
+// resolver before connecting.
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <cxxopts.hpp>
+#include <fmt/format.h>
+
+#include <dojio/dojio.hpp>
+
+#include <kiwaii/kiwaii.hpp>
+
+namespace {
+
+namespace http = kiwaii::http;
+namespace dns = kiwaii::dns;
+
+/// Human readable description of an ErrorCode (mirrors dojio::detail::describe).
+std::string describe_error(const dojio::ErrorCode& error) {
+  if (std::holds_alternative<dojio::Cancelled>(error)) {
+    return "operation cancelled";
+  }
+  return std::get<dojio::IoError>(error).message();
+}
+
+std::string to_lower(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) {
+    out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// kwi fetch
+// ---------------------------------------------------------------------------
+
+struct FetchOptions {
+  std::string method;
+  std::vector<std::string> headers;
+  std::string data;
+  std::string output;
+  std::string ca_file;
+  std::string user_agent = "kwi/0.1";
+  bool head = false;
+  bool include = false;
+  bool location = false;
+  bool verbose = false;
+  bool silent = false;
+  bool compressed = true;
+  bool verify_peer = true;
+  std::uint32_t max_redirs = 20;
+  std::chrono::milliseconds timeout{30000};
+};
+
+/// Splits "Name: value" into a header pair; returns false when malformed.
+bool parse_header_argument(std::string_view argument, std::string& name, std::string& value) {
+  const auto colon = argument.find(':');
+  if (colon == std::string_view::npos) {
+    return false;
+  }
+  name = std::string{argument.substr(0, colon)};
+  std::string_view rest = argument.substr(colon + 1);
+  while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+    rest.remove_prefix(1);
+  }
+  value = std::string{rest};
+  return !name.empty();
+}
+
+/// Writes bytes to stdout or to the file named by output (using libfmt for output).
+bool write_output(const std::string& output, std::string_view data) {
+  if (output.empty() || output == "-") {
+    fmt::print("{}", data);
+    return true;
+  }
+  std::FILE* file = std::fopen(output.c_str(), "wb"); // C API boundary
+  if (file == nullptr) {
+    fmt::print(stderr, "kwi: cannot open '{}': {}\n", output, std::strerror(errno));
+    return false;
+  }
+  fmt::print(file, "{}", data);
+  std::fclose(file); // C API boundary
+  return true;
+}
+
+/// Drives the fetch of one or more URLs on a single engine, resolving hosts with
+/// the async DNS resolver and optionally following redirects.
+class Fetcher {
+public:
+  Fetcher(dojio::RingEngine& engine, dns::Resolver& resolver, const FetchOptions& options, std::vector<http::Url> urls)
+      : engine_(engine), resolver_(resolver), options_(options), urls_(std::move(urls)) {}
+
+  void run() {
+    start_next();
+    engine_.process(dojio::RingEngine::ProcessMode::Forever);
+  }
+
+  [[nodiscard]] bool failed() const { return failed_; }
+
+private:
+  void start_next() {
+    if (index_ >= urls_.size()) {
+      engine_.request_stop();
+      return;
+    }
+    current_ = urls_[index_];
+    resolve_current();
+  }
+
+  void resolve_current() {
+    // an IP literal needs no DNS query
+    if (auto literal = dojio::Ipv4Endpoint::parse(current_.host, current_.port); literal.has_value()) {
+      connect_current(*literal);
+      return;
+    }
+    if (options_.verbose) {
+      fmt::print(stderr, "* resolving {}:{}\n", current_.host, current_.port);
+    }
+    resolver_.resolve(
+        current_.host, dns::RecordType::A, [this](dojio::Result<std::vector<dns::ResourceRecord>> result) {
+          if (!result.has_value()) {
+            report_error(fmt::format("could not resolve {}: {}", current_.host, describe_error(result.error())));
+            advance();
+            return;
+          }
+          const dns::ResourceRecord* address = nullptr;
+          for (const auto& record : *result) {
+            if (record.type == dns::RecordType::A) {
+              address = &record;
+              break;
+            }
+          }
+          if (address == nullptr) {
+            report_error(fmt::format("no A record for {}", current_.host));
+            advance();
+            return;
+          }
+          connect_current(dojio::Ipv4Endpoint{address->ipv4, current_.port});
+        });
+  }
+
+  void connect_current(dojio::Ipv4Endpoint endpoint) {
+    client_ = std::make_unique<http::HttpClient>(engine_, client_options());
+    if (options_.verbose) {
+      fmt::print(stderr, "* connecting to {}\n", http::ipv4_to_string(endpoint.address));
+    }
+    client_->connect(endpoint, [this](dojio::Result<void> result) {
+      if (!result.has_value()) {
+        report_error(fmt::format("connect failed: {}", describe_error(result.error())));
+        advance();
+        return;
+      }
+      send_request();
+    });
+  }
+
+  void send_request() {
+    http::Request request;
+    request.method =
+        options_.method.empty() ? (options_.head ? "HEAD" : (options_.data.empty() ? "GET" : "POST")) : options_.method;
+    request.target = current_.target;
+    request.body = options_.data;
+    request.headers.set("host",
+                        current_.port == 80 ? current_.host : fmt::format("{}:{}", current_.host, current_.port));
+    request.headers.set("user-agent", options_.user_agent);
+    request.headers.set("accept", "*/*");
+    if (!options_.data.empty()) {
+      request.headers.set("content-type", "application/x-www-form-urlencoded");
+    }
+    for (const auto& header : options_.headers) {
+      std::string name;
+      std::string value;
+      if (parse_header_argument(header, name, value)) {
+        request.headers.set(std::move(name), std::move(value));
+      } else if (!options_.silent) {
+        fmt::print(stderr, "kwi: ignoring malformed header '{}'\n", header);
+      }
+    }
+    if (options_.head) {
+      request.method = "HEAD";
+    }
+    if (options_.verbose) {
+      fmt::print(stderr, "* {} {}\n", request.method, request.target);
+    }
+    client_->request(std::move(request), [this](dojio::Result<http::Response> result) {
+      if (!result.has_value()) {
+        report_error(fmt::format("request failed: {}", describe_error(result.error())));
+        advance();
+        return;
+      }
+      handle_response(std::move(*result));
+    });
+  }
+
+  void handle_response(http::Response response) {
+    const std::uint16_t status = http::value(response.status);
+    if (options_.location && redirect_count_ < options_.max_redirs && status >= 300 && status < 400) {
+      const auto location = response.header("location");
+      if (location.has_value()) {
+        if (auto target = resolve_location(*location); target.has_value()) {
+          redirect_count_ += 1;
+          if (options_.verbose) {
+            fmt::print(stderr, "* redirect -> {}\n", target->host + target->target);
+          }
+          current_ = *target;
+          if (client_) {
+            client_->close();
+          }
+          client_.reset();
+          resolve_current();
+          return;
+        }
+      }
+    }
+    emit(response, status);
+    advance();
+  }
+
+  std::optional<http::Url> resolve_location(std::string_view location) const {
+    if (location.starts_with("http://") || location.starts_with("https://")) {
+      auto parsed = http::parse_url(location);
+      if (parsed.has_value()) {
+        return *parsed;
+      }
+      return std::nullopt;
+    }
+    if (!location.empty() && location.front() == '/') {
+      http::Url url = current_;
+      url.target = std::string{location};
+      return url;
+    }
+    return std::nullopt; // relative redirects are not followed
+  }
+
+  void emit(const http::Response& response, std::uint16_t status) {
+    std::string out;
+    if (options_.include || options_.head) {
+      out +=
+          fmt::format("{} {} {}\r\n", http::to_string(response.version), status, http::reason_phrase(response.status));
+      for (const auto& [name, value] : response.headers) {
+        out += fmt::format("{}: {}\r\n", name, value);
+      }
+      out += "\r\n";
+    }
+    if (!options_.head) {
+      out += response.body;
+    }
+    // -s only silences progress / error messages, not the response body
+    static_cast<void>(write_output(options_.output, out));
+  }
+
+  void report_error(const std::string& message) {
+    failed_ = true;
+    if (!options_.silent) {
+      fmt::print(stderr, "kwi: {}\n", message);
+    }
+  }
+
+  void advance() {
+    if (client_) {
+      client_->close();
+    }
+    client_.reset();
+    redirect_count_ = 0;
+    index_ += 1;
+    start_next();
+  }
+
+  http::ClientOptions client_options() const {
+    http::ClientOptions options;
+    options.timeout = options_.timeout;
+    options.compression = options_.compressed;
+    options.user_agent = options_.user_agent;
+    options.tls = current_.tls;
+    options.server_name = current_.host; // SNI + certificate host name
+    options.ca_file = options_.ca_file;
+    options.verify_peer = options_.verify_peer;
+    return options;
+  }
+
+  dojio::RingEngine& engine_;
+  dns::Resolver& resolver_;
+  const FetchOptions& options_;
+  std::vector<http::Url> urls_;
+  std::uint64_t index_ = 0;
+  std::uint32_t redirect_count_ = 0;
+  http::Url current_;
+  std::unique_ptr<http::HttpClient> client_;
+  bool failed_ = false;
+};
+
+int run_fetch(int argc, char** argv) {
+  cxxopts::Options options("kwi fetch", "Asynchronous HTTP/1.1 client");
+  // clang-format off
+  options.add_options()
+      ("X,request", "HTTP method to use", cxxopts::value<std::string>())
+      ("H,header", "Pass a custom header to the server", cxxopts::value<std::vector<std::string>>())
+      ("d,data", "HTTP body to send", cxxopts::value<std::string>())
+      ("o,output", "Write output to a file instead of stdout", cxxopts::value<std::string>())
+      ("I,head", "Fetch the headers only (HEAD)")
+      ("i,include", "Include the response headers in the output")
+      ("L,location,follow", "Follow redirects automatically")
+      ("A,user-agent", "User-Agent to send", cxxopts::value<std::string>()->default_value("kwi/0.1"))
+      ("cacert", "CA certificate bundle used to verify HTTPS peers", cxxopts::value<std::string>())
+      ("k,insecure", "Allow insecure HTTPS connections: accept self-signed certificates")
+      ("m,max-time", "Maximum time in seconds for the whole operation", cxxopts::value<std::uint32_t>()->default_value("30"))
+      ("compressed", "Request a compressed response", cxxopts::value<bool>()->default_value("true"))
+      ("v,verbose", "Verbose output")
+      ("s,silent", "Silent mode")
+      ("h,help", "Print usage")
+      ("url", "URLs to fetch", cxxopts::value<std::vector<std::string>>());
+  // clang-format on
+  options.parse_positional({"url"});
+  options.allow_unrecognised_options();
+
+  cxxopts::ParseResult result;
+  try {
+    result = options.parse(argc, argv);
+  } catch (const cxxopts::exceptions::exception& error) {
+    fmt::print(stderr, "kwi fetch: {}\n", error.what());
+    return 2;
+  }
+  if (result.count("help") != 0U || result.count("url") == 0U) {
+    fmt::print("{}", options.help());
+    return result.count("help") != 0U ? 0 : 2;
+  }
+
+  FetchOptions fetch_options;
+  fetch_options.method = result.count("request") != 0U ? result["request"].as<std::string>() : std::string{};
+  fetch_options.headers =
+      result.count("header") != 0U ? result["header"].as<std::vector<std::string>>() : std::vector<std::string>{};
+  fetch_options.data = result.count("data") != 0U ? result["data"].as<std::string>() : std::string{};
+  fetch_options.output = result.count("output") != 0U ? result["output"].as<std::string>() : std::string{};
+  fetch_options.ca_file = result.count("cacert") != 0U ? result["cacert"].as<std::string>() : std::string{};
+  fetch_options.user_agent = result["user-agent"].as<std::string>();
+  fetch_options.head = result.count("head") != 0U;
+  fetch_options.include = result.count("include") != 0U;
+  fetch_options.location = result.count("location") != 0U;
+  fetch_options.verbose = result.count("verbose") != 0U;
+  fetch_options.silent = result.count("silent") != 0U;
+  fetch_options.compressed = result["compressed"].as<bool>();
+  fetch_options.verify_peer = result.count("insecure") == 0U;
+  fetch_options.timeout = std::chrono::seconds{result["max-time"].as<std::uint32_t>()};
+
+  std::vector<http::Url> urls;
+  for (const auto& text : result["url"].as<std::vector<std::string>>()) {
+    auto url = http::parse_url(text);
+    if (!url.has_value()) {
+      fmt::print(stderr, "kwi fetch: invalid URL '{}': {}\n", text, describe_error(url.error()));
+      return 2;
+    }
+    urls.push_back(std::move(*url));
+  }
+
+  auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
+  if (!engine.has_value()) {
+    fmt::print(stderr, "kwi fetch: {}\n", engine.error().message);
+    return 1;
+  }
+  auto resolver = dns::Resolver::create(**engine);
+  if (!resolver.has_value()) {
+    fmt::print(stderr, "kwi fetch: {}\n", resolver.error().message);
+    return 1;
+  }
+
+  Fetcher fetcher{**engine, *resolver, fetch_options, std::move(urls)};
+  fetcher.run();
+  return fetcher.failed() ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// kwi serve
+// ---------------------------------------------------------------------------
+
+struct ServeOptions {
+  std::uint16_t port = 8080;
+  std::string bind = "0.0.0.0";
+  std::string directory = ".";
+  std::uint32_t threads = 1;
+  bool verbose = false;
+  bool reuse_port = false;
+};
+
+std::atomic<bool> g_stop_requested{false};
+
+void handle_sigint(int) { g_stop_requested.store(true); }
+
+/// Maps a file extension to a Content-Type.
+std::string_view content_type_for(std::string_view path) {
+  const auto dot = path.rfind('.');
+  if (dot == std::string_view::npos) {
+    return "application/octet-stream";
+  }
+  const std::string extension = to_lower(path.substr(dot));
+  if (extension == ".html" || extension == ".htm") {
+    return "text/html; charset=utf-8";
+  }
+  if (extension == ".css") {
+    return "text/css; charset=utf-8";
+  }
+  if (extension == ".js") {
+    return "text/javascript; charset=utf-8";
+  }
+  if (extension == ".json") {
+    return "application/json";
+  }
+  if (extension == ".txt" || extension == ".md") {
+    return "text/plain; charset=utf-8";
+  }
+  if (extension == ".png") {
+    return "image/png";
+  }
+  if (extension == ".jpg" || extension == ".jpeg") {
+    return "image/jpeg";
+  }
+  if (extension == ".gif") {
+    return "image/gif";
+  }
+  if (extension == ".svg") {
+    return "image/svg+xml";
+  }
+  if (extension == ".pdf") {
+    return "application/pdf";
+  }
+  if (extension == ".wasm") {
+    return "application/wasm";
+  }
+  return "application/octet-stream";
+}
+
+/// Reads a whole file with pread(2); false on any error.
+bool read_file(const std::string& path, std::string& out) {
+  const std::int32_t fd = static_cast<std::int32_t>(::open(path.c_str(), O_RDONLY | O_CLOEXEC)); // C API boundary
+  if (fd < 0) {
+    return false;
+  }
+  struct stat info{};
+  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) { // C API boundary
+    ::close(fd);                                           // C API boundary
+    return false;
+  }
+  out.resize(static_cast<std::size_t>(info.st_size));
+  std::uint64_t offset = 0;
+  while (offset < static_cast<std::uint64_t>(out.size())) {
+    const ssize_t n =
+        ::pread(fd, out.data() + static_cast<std::ptrdiff_t>(offset), out.size() - static_cast<std::size_t>(offset),
+                static_cast<off_t>(offset)); // C API boundary
+    if (n <= 0) {
+      ::close(fd); // C API boundary
+      return false;
+    }
+    offset += static_cast<std::uint64_t>(n);
+  }
+  ::close(fd); // C API boundary
+  return true;
+}
+
+/// Resolves a request target against the document root, rejecting traversal.
+/// Returns nullopt when the path escapes the root.
+std::optional<std::string> safe_path(const std::string& root, std::string_view target) {
+  std::string relative;
+  std::uint64_t i = 0;
+  while (i < static_cast<std::uint64_t>(target.size())) {
+    while (i < static_cast<std::uint64_t>(target.size()) && target[static_cast<std::size_t>(i)] == '/') {
+      i += 1;
+    }
+    const std::uint64_t start = i;
+    while (i < static_cast<std::uint64_t>(target.size()) && target[static_cast<std::size_t>(i)] != '/') {
+      i += 1;
+    }
+    const std::string_view segment =
+        target.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(i - start));
+    if (segment.empty() || segment == ".") {
+      continue;
+    }
+    if (segment == "..") {
+      return std::nullopt;
+    }
+    relative += "/";
+    relative += segment;
+  }
+  return root + relative;
+}
+
+bool is_directory(const std::string& path) {
+  struct stat info{};
+  return ::stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode); // C API boundary
+}
+
+void serve_handler(const ServeOptions& options, const http::Request& request, http::Response& response) {
+  const std::string_view method = request.method;
+  if (method != "GET" && method != "HEAD") {
+    response = http::Response::make(http::Status::MethodNotAllowed, "method not allowed\n");
+    response.headers.set("allow", "GET, HEAD");
+    return;
+  }
+  auto path = safe_path(options.directory, request.path());
+  if (!path.has_value()) {
+    response = http::Response::make(http::Status::Forbidden, "forbidden\n");
+    return;
+  }
+  std::string resolved = *path;
+  if (is_directory(resolved)) {
+    if (!resolved.empty() && resolved.back() != '/') {
+      resolved += "/";
+    }
+    resolved += "index.html";
+  }
+  std::string body;
+  if (!read_file(resolved, body)) {
+    response = http::Response::make(http::Status::NotFound, "not found\n");
+    return;
+  }
+  if (options.verbose) {
+    fmt::print(stderr, "{} {} -> {}\n", request.method, request.target, resolved);
+  }
+  response = http::Response::make(http::Status::Ok, std::move(body), content_type_for(resolved));
+}
+
+/// Runs one engine thread: one HttpServer, one watchdog timer to honor SIGINT.
+void serve_thread(const ServeOptions& options, dojio::Ipv4Endpoint endpoint, std::atomic<bool>& started,
+                  std::atomic<std::uint16_t>& bound_port) {
+  auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 1024});
+  if (!engine.has_value()) {
+    fmt::print(stderr, "kwi serve: {}\n", engine.error().message);
+    started.store(true);
+    return;
+  }
+  http::ServerOptions server_options;
+  server_options.reuse_port = options.reuse_port;
+  http::HttpServer server{
+      **engine, endpoint,
+      [&options](const http::Request& req, http::Response& res) { serve_handler(options, req, res); }, server_options};
+  if (!server.start()) {
+    started.store(true);
+    return;
+  }
+  bound_port.store(server.port());
+  started.store(true);
+
+  // watchdog: re-arm a timer until SIGINT is seen, then stop the server
+  std::function<void()> arm = [&] {
+    (**engine).submit(dojio::Timer{std::chrono::milliseconds{200}},
+                      [&](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
+                        if (g_stop_requested.load()) {
+                          server.stop();
+                          return;
+                        }
+                        arm();
+                        static_cast<void>(ring);
+                      });
+  };
+  arm();
+  (**engine).process(dojio::RingEngine::ProcessMode::Forever);
+}
+
+int run_serve(int argc, char** argv) {
+  cxxopts::Options options("kwi serve", "Asynchronous HTTP/1.1 file server");
+  // clang-format off
+  options.add_options()
+      ("p,port", "Port to listen on", cxxopts::value<std::uint16_t>()->default_value("8080"))
+      ("b,bind", "Address to bind", cxxopts::value<std::string>()->default_value("0.0.0.0"))
+      ("d,directory", "Directory to serve", cxxopts::value<std::string>()->default_value("."))
+      ("t,threads", "Number of engine threads", cxxopts::value<std::uint32_t>()->default_value("1"))
+      ("reuse-port", "Set SO_REUSEPORT (one thread per core)")
+      ("v,verbose", "Verbose output")
+      ("h,help", "Print usage");
+  // clang-format on
+
+  cxxopts::ParseResult result;
+  try {
+    result = options.parse(argc, argv);
+  } catch (const cxxopts::exceptions::exception& error) {
+    fmt::print(stderr, "kwi serve: {}\n", error.what());
+    return 2;
+  }
+  if (result.count("help") != 0U) {
+    fmt::print("{}", options.help());
+    return 0;
+  }
+
+  ServeOptions serve_options;
+  serve_options.port = result["port"].as<std::uint16_t>();
+  serve_options.bind = result["bind"].as<std::string>();
+  serve_options.directory = result["directory"].as<std::string>();
+  serve_options.threads = result["threads"].as<std::uint32_t>();
+  serve_options.verbose = result.count("verbose") != 0U;
+  serve_options.reuse_port = result.count("reuse-port") != 0U || serve_options.threads > 1;
+
+  auto endpoint = dojio::Ipv4Endpoint::parse(serve_options.bind, serve_options.port);
+  if (!endpoint.has_value()) {
+    fmt::print(stderr, "kwi serve: invalid bind address '{}'\n", serve_options.bind);
+    return 2;
+  }
+
+  struct sigaction action{};
+  action.sa_handler = handle_sigint;
+  ::sigaction(SIGINT, &action, nullptr);  // C API boundary
+  ::sigaction(SIGTERM, &action, nullptr); // C API boundary
+
+  const std::uint32_t thread_count = serve_options.threads == 0 ? 1 : serve_options.threads;
+  std::vector<std::thread> threads;
+  std::atomic<bool> started{false};
+  std::atomic<std::uint16_t> bound_port{0};
+  for (std::uint32_t i = 0; i < thread_count; i += 1) {
+    threads.emplace_back([&serve_options, endpoint = *endpoint, &started, &bound_port] {
+      serve_thread(serve_options, endpoint, started, bound_port);
+    });
+  }
+  while (!started.load()) {
+    std::this_thread::yield();
+  }
+  if (bound_port.load() != 0) {
+    fmt::print(stderr, "kwi serve: serving '{}' on {}:{} ({} thread(s))\n", serve_options.directory, serve_options.bind,
+               bound_port.load(), thread_count);
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  return 0;
+}
+
+void print_usage() {
+  fmt::print("kwi: kiwaii asynchronous HTTP/1.1 tool\n\n"
+             "usage: kwi <command> [options]\n\n"
+             "commands:\n"
+             "  fetch   fetch URLs over HTTP/1.1\n"
+             "  serve   serve a directory over HTTP/1.1\n\n"
+             "run 'kwi <command> --help' for command options\n");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    print_usage();
+    return 2;
+  }
+  const std::string_view command = argv[1];
+  if (command == "fetch") {
+    return run_fetch(argc - 1, argv + 1);
+  }
+  if (command == "serve") {
+    return run_serve(argc - 1, argv + 1);
+  }
+  if (command == "-h" || command == "--help" || command == "help") {
+    print_usage();
+    return 0;
+  }
+  fmt::print(stderr, "kwi: unknown command '{}'\n", command);
+  print_usage();
+  return 2;
+}

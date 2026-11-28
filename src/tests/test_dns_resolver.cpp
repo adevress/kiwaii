@@ -1,0 +1,311 @@
+#include <doctest/doctest.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <dojio/dojio.hpp>
+
+#include <kiwaii/dns/resolv_conf.hpp>
+#include <kiwaii/dns/resolver.hpp>
+
+namespace dns = kiwaii::dns;
+
+namespace {
+
+void put_u16(std::vector<std::uint8_t>& out, std::uint16_t value) {
+  out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>(value & 0xFF));
+}
+
+void put_u32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+  out.push_back(static_cast<std::uint8_t>((value >> 24) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>(value & 0xFF));
+}
+
+/// Builds a NOERROR response echoing the question and adding one A record.
+std::vector<std::uint8_t> a_response(const std::vector<std::uint8_t>& query, std::uint32_t ip_host) {
+  std::vector<std::uint8_t> out;
+  out.push_back(query[0]);
+  out.push_back(query[1]);
+  put_u16(out, 0x8180);
+  put_u16(out, 1);
+  put_u16(out, 1);
+  put_u16(out, 0);
+  put_u16(out, 0);
+  out.insert(out.end(), query.begin() + 12, query.end()); // echo the question
+  put_u16(out, 0xC00C);                                   // pointer to the question name
+  put_u16(out, 1);                                        // A
+  put_u16(out, 1);                                        // IN
+  put_u32(out, 60);                                       // TTL
+  put_u16(out, 4);
+  out.push_back(static_cast<std::uint8_t>((ip_host >> 24) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((ip_host >> 16) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((ip_host >> 8) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>(ip_host & 0xFF));
+  return out;
+}
+
+/// A truncated (TC set, no answer) response, to trigger the TCP fallback.
+std::vector<std::uint8_t> truncated_response(const std::vector<std::uint8_t>& query) {
+  std::vector<std::uint8_t> out;
+  out.push_back(query[0]);
+  out.push_back(query[1]);
+  put_u16(out, 0x8380); // QR | TC | RD | RA
+  put_u16(out, 1);
+  put_u16(out, 0);
+  put_u16(out, 0);
+  put_u16(out, 0);
+  out.insert(out.end(), query.begin() + 12, query.end());
+  return out;
+}
+
+using DnsHandler = std::function<std::vector<std::uint8_t>(const std::vector<std::uint8_t>&)>;
+
+/// Blocking UDP DNS server in its own thread; an empty handler result sends no reply.
+struct RawUdpDnsServer {
+  std::int32_t fd = -1;
+  std::uint16_t port = 0;
+  std::thread thread;
+  std::atomic<bool> stopping{false};
+  DnsHandler handler;
+
+  void start(DnsHandler h, std::uint16_t bind_port = 0) {
+    handler = std::move(h);
+    fd = static_cast<std::int32_t>(::socket(AF_INET, SOCK_DGRAM, 0)); // C API boundary
+    const std::int32_t one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 100 * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, static_cast<socklen_t>(sizeof(tv))); // C API boundary
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);                                              // C API boundary
+    addr.sin_port = htons(bind_port);                                                           // C API boundary
+    ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), static_cast<socklen_t>(sizeof(addr))); // C API boundary
+    socklen_t len = static_cast<socklen_t>(sizeof(addr));
+    ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len); // C API boundary
+    port = static_cast<std::uint16_t>(ntohs(addr.sin_port));
+    thread = std::thread([this] {
+      std::vector<std::uint8_t> buffer(4096);
+      while (!stopping.load()) {
+        sockaddr_in from{};
+        socklen_t from_len = static_cast<socklen_t>(sizeof(from));
+        const ssize_t n = ::recvfrom(fd, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr*>(&from),
+                                     &from_len); // C API boundary
+        if (n <= 0) {
+          continue;
+        }
+        const std::vector<std::uint8_t> query(buffer.begin(), buffer.begin() + n);
+        const auto response = handler(query);
+        if (!response.empty()) {
+          ::sendto(fd, response.data(), response.size(), 0, reinterpret_cast<const sockaddr*>(&from),
+                   from_len); // C API boundary
+        }
+      }
+    });
+  }
+
+  void stop() {
+    stopping.store(true);
+    if (thread.joinable()) {
+      thread.join();
+    }
+    if (fd >= 0) {
+      ::close(fd); // C API boundary
+      fd = -1;
+    }
+  }
+
+  ~RawUdpDnsServer() { stop(); }
+  RawUdpDnsServer() = default;
+  RawUdpDnsServer(const RawUdpDnsServer&) = delete;
+  RawUdpDnsServer& operator=(const RawUdpDnsServer&) = delete;
+};
+
+/// Blocking TCP DNS server (length-prefixed messages) in its own thread.
+struct RawTcpDnsServer {
+  std::int32_t lfd = -1;
+  std::uint16_t port = 0;
+  std::thread thread;
+  std::atomic<bool> stopping{false};
+  DnsHandler handler;
+
+  void start(DnsHandler h) {
+    handler = std::move(h);
+    lfd = static_cast<std::int32_t>(::socket(AF_INET, SOCK_STREAM, 0)); // C API boundary
+    const std::int32_t one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 100 * 1000;
+    ::setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, static_cast<socklen_t>(sizeof(tv))); // C API boundary
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);                                               // C API boundary
+    addr.sin_port = 0;                                                                           // C API boundary
+    ::bind(lfd, reinterpret_cast<const sockaddr*>(&addr), static_cast<socklen_t>(sizeof(addr))); // C API boundary
+    socklen_t len = static_cast<socklen_t>(sizeof(addr));
+    ::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &len); // C API boundary
+    port = static_cast<std::uint16_t>(ntohs(addr.sin_port));
+    ::listen(lfd, 8); // C API boundary
+    thread = std::thread([this] {
+      while (!stopping.load()) {
+        const std::int32_t cfd = static_cast<std::int32_t>(::accept(lfd, nullptr, nullptr)); // C API boundary
+        if (cfd < 0) {
+          continue;
+        }
+        std::uint8_t length_bytes[2];
+        if (::recv(cfd, length_bytes, 2, MSG_WAITALL) == 2) { // C API boundary
+          const std::uint64_t length =
+              (static_cast<std::uint64_t>(length_bytes[0]) << 8) | static_cast<std::uint64_t>(length_bytes[1]);
+          std::vector<std::uint8_t> query(static_cast<std::size_t>(length));
+          if (::recv(cfd, query.data(), query.size(), MSG_WAITALL) == static_cast<ssize_t>(length)) { // C API boundary
+            const auto response = handler(query);
+            if (!response.empty()) {
+              std::vector<std::uint8_t> framed;
+              put_u16(framed, static_cast<std::uint16_t>(response.size()));
+              framed.insert(framed.end(), response.begin(), response.end());
+              static_cast<void>(::send(cfd, framed.data(), framed.size(), MSG_NOSIGNAL)); // C API boundary
+            }
+          }
+        }
+        ::close(cfd); // C API boundary
+      }
+    });
+  }
+
+  void stop() {
+    stopping.store(true);
+    if (lfd >= 0) {
+      ::shutdown(lfd, SHUT_RDWR); // C API boundary
+      ::close(lfd);               // C API boundary
+      lfd = -1;
+    }
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+
+  ~RawTcpDnsServer() { stop(); }
+  RawTcpDnsServer() = default;
+  RawTcpDnsServer(const RawTcpDnsServer&) = delete;
+  RawTcpDnsServer& operator=(const RawTcpDnsServer&) = delete;
+};
+
+std::unique_ptr<dojio::RingEngine> make_engine() {
+  return dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256}),
+                               "test: ring engine");
+}
+
+dns::ResolverOptions loopback_options(std::uint16_t port,
+                                      std::chrono::milliseconds timeout = std::chrono::milliseconds{500}) {
+  dns::ResolverOptions options;
+  options.nameservers = {dojio::Ipv4Endpoint::loopback(port)};
+  options.timeout = timeout;
+  options.attempts = 1;
+  return options;
+}
+
+} // namespace
+
+TEST_CASE("dns resolv.conf: parses nameservers, search and options") {
+  const std::string text = "# a comment\n"
+                           "nameserver 1.1.1.1\n"
+                           "nameserver 8.8.8.8 ; inline\n"
+                           "search example.com corp.example.com\n"
+                           "options timeout:3 attempts:5\n";
+  const auto conf = dns::parse_resolv_conf(text);
+  REQUIRE(conf.has_value());
+  REQUIRE(conf->nameservers.size() == 2);
+  CHECK(conf->nameservers[0].address == "1.1.1.1");
+  CHECK(conf->nameservers[1].address == "8.8.8.8");
+  REQUIRE(conf->search.size() == 2);
+  CHECK(conf->search[0] == "example.com");
+  CHECK(conf->search[1] == "corp.example.com");
+  CHECK(conf->timeout_ms == 3000);
+  CHECK(conf->attempts == 5);
+}
+
+TEST_CASE("dns resolver: resolves an A record over UDP") {
+  RawUdpDnsServer server;
+  server.start([](const std::vector<std::uint8_t>& query) { return a_response(query, 0x5DB8D822u); });
+  auto engine = make_engine();
+  auto resolver = dns::Resolver::create(*engine, loopback_options(server.port));
+  REQUIRE(resolver.has_value());
+
+  std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
+  resolver->resolve("example.com", dns::RecordType::A, [&](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+    result = std::move(r);
+    engine->request_stop();
+  });
+  engine->process(dojio::RingEngine::ProcessMode::Forever);
+
+  REQUIRE(result.has_value());
+  REQUIRE(result->has_value());
+  REQUIRE(result->value().size() == 1);
+  CHECK(result->value()[0].type == dns::RecordType::A);
+  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "93.184.216.34");
+  server.stop();
+}
+
+TEST_CASE("dns resolver: falls back to TCP when the UDP response is truncated") {
+  RawTcpDnsServer tcp;
+  tcp.start([](const std::vector<std::uint8_t>& query) { return a_response(query, 0x01020304u); });
+  RawUdpDnsServer udp;
+  udp.start([](const std::vector<std::uint8_t>& query) { return truncated_response(query); }, tcp.port);
+
+  auto engine = make_engine();
+  auto resolver = dns::Resolver::create(*engine, loopback_options(tcp.port));
+  REQUIRE(resolver.has_value());
+
+  std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
+  resolver->resolve("example.com", dns::RecordType::A, [&](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+    result = std::move(r);
+    engine->request_stop();
+  });
+  engine->process(dojio::RingEngine::ProcessMode::Forever);
+
+  REQUIRE(result.has_value());
+  REQUIRE(result->has_value());
+  REQUIRE(result->value().size() == 1);
+  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "1.2.3.4");
+  udp.stop();
+  tcp.stop();
+}
+
+TEST_CASE("dns resolver: a silent server yields a timeout error") {
+  RawUdpDnsServer server;
+  server.start([](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; });
+  auto engine = make_engine();
+  auto resolver = dns::Resolver::create(*engine, loopback_options(server.port, std::chrono::milliseconds{100}));
+  REQUIRE(resolver.has_value());
+
+  std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
+  resolver->resolve("example.com", dns::RecordType::A, [&](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+    result = std::move(r);
+    engine->request_stop();
+  });
+  engine->process(dojio::RingEngine::ProcessMode::Forever);
+
+  REQUIRE(result.has_value());
+  REQUIRE_FALSE(result->has_value());
+  REQUIRE(std::holds_alternative<dojio::IoError>(result->error()));
+  CHECK(std::get<dojio::IoError>(result->error()).value == -ETIMEDOUT);
+  server.stop();
+}

@@ -1,0 +1,197 @@
+#pragma once
+
+/// Incremental, non-blocking HTTP/1.1 message parsers (RFC 9112).
+///
+/// Both parsers are fed arbitrary chunks of bytes and report one step per
+/// call, so they fit an asynchronous reactor: RequestParser on the server
+/// side, ResponseParser on the client side. Pipelining is supported by
+/// calling reset() and feed() again on the returned rest.
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <kiwaii/http/message.hpp>
+
+namespace kiwaii::http {
+
+/// Why parsing failed. status_for_error maps each value to the HTTP status a
+/// server must answer with (RFC 9112 sections 2.3, 6, 15).
+enum class ParseError : std::uint8_t {
+  None = 0,
+  BadRequestLine,             // 400: malformed request-line
+  BadStatusLine,              // client side only: malformed status-line
+  BadHeader,                  // 400: malformed header field (incl. obs-fold)
+  HeaderTooLarge,             // 431: request-line + header section over the limit
+  VersionNotSupported,        // 505: major version other than 1
+  ConflictingFraming,         // 400: Transfer-Encoding and Content-Length together, or request TE without final chunked
+  UnsupportedTransferCoding,  // 501: transfer coding other than chunked
+  BadContentLength,           // 400: invalid or conflicting Content-Length values
+  MissingHost,                // 400: HTTP/1.1 request without exactly one Host field
+  BadChunk,                   // 400: malformed chunked body
+  BodyTooLarge,               // 413: decoded body over max_body_size
+  UnsupportedContentEncoding, // 415: request Content-Encoding not understood
+  UnexpectedEof,              // client side only: connection closed mid-message
+};
+
+/// HTTP status a server must answer with for a given parse error.
+[[nodiscard]] Status status_for_error(ParseError error);
+/// Short human readable description of a parse error.
+[[nodiscard]] std::string_view text_for_error(ParseError error);
+
+namespace detail {
+
+/// RFC 9110 section 5.6.2 token characters.
+[[nodiscard]] bool is_token_char(char c);
+/// True when s is a non-empty token (e.g. a method or a header field name).
+[[nodiscard]] bool is_token(std::string_view s);
+/// True for a valid field-value character: VCHAR, SP, HTAB or obs-text.
+[[nodiscard]] bool is_field_value_char(char c);
+
+/// Parses one header field line (line terminator already stripped) into headers.
+/// obs-fold (line starting with SP/HTAB) is rejected, as allowed by RFC 9112
+/// section 5.2. Returns ParseError::None on success.
+[[nodiscard]] ParseError parse_header_line(std::string_view line, Headers& headers);
+
+/// Parses an HTTP version token "HTTP/x.y". Returns nullopt when malformed;
+/// major_unsupported is set when the major version is not 1.
+[[nodiscard]] std::optional<Version> parse_version_token(std::string_view token, bool& major_unsupported);
+
+/// Shared incremental reader for message bodies (Content-Length, chunked,
+/// read-until-close). Used by both parsers.
+class BodyReader {
+public:
+  enum class Framing : std::uint8_t { None, ContentLength, Chunked, UntilClose };
+  enum class Step : std::uint8_t { NeedMore, Complete, Error };
+
+  void start(Framing framing, std::uint64_t content_length);
+
+  /// Consumes input starting at pos (advanced on return). On Complete, body()
+  /// holds the decoded body; trailer fields of a chunked body are merged into
+  /// trailer_sink when it is not null (framing fields are skipped).
+  Step feed(std::string_view data, std::uint64_t& pos, std::uint64_t max_body_size, ParseError& error,
+            Headers* trailer_sink);
+
+  /// Completes a read-until-close body when the peer closed the connection.
+  [[nodiscard]] Step feed_eof(ParseError& error);
+
+  [[nodiscard]] const std::string& body() const { return body_; }
+  [[nodiscard]] Framing framing() const { return framing_; }
+
+private:
+  enum class CState : std::uint8_t { Size, Data, DataEnd, Trailers };
+
+  bool append(std::string_view chunk, std::uint64_t max_body_size, ParseError& error);
+
+  Framing framing_ = Framing::None;
+  std::uint64_t remaining_ = 0;
+  std::string body_;
+  CState cstate_ = CState::Size;
+  std::string line_;
+  std::uint64_t chunk_remaining_ = 0;
+};
+
+} // namespace detail
+
+/// Incremental parser for HTTP/1.1 requests (server side).
+///
+/// feed() consumes as much of the input as possible and reports one step:
+/// - Step::Head: the request-line and header section are parsed (request() is
+///   valid, framing() tells how the body is framed); the body has not been
+///   consumed yet. This is where a server sends "100 Continue".
+/// - Step::Message: a whole request, body included, is available in request().
+/// - Step::NeedMore / Step::Error: as expected.
+///
+/// rest always holds the unconsumed input. For pipelined requests, call
+/// reset() then feed(rest) again after each Step::Message.
+class RequestParser {
+public:
+  using Framing = detail::BodyReader::Framing;
+  enum class Step : std::uint8_t { NeedMore, Head, Message, Error };
+
+  struct FeedResult {
+    Step step = Step::NeedMore;
+    std::string_view rest{}; // unconsumed input
+    ParseError error = ParseError::None;
+  };
+
+  /// max_header_size bounds the request-line + header section of each request
+  /// (default 64 KiB); max_body_size bounds the decoded body (0 = unlimited).
+  RequestParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0)
+      : max_header_size_(max_header_size), max_body_size_(max_body_size) {}
+
+  [[nodiscard]] FeedResult feed(std::string_view data);
+  /// The parsed request; valid from Step::Head on, complete at Step::Message.
+  [[nodiscard]] const Request& request() const { return request_; }
+  /// Framing of the body being read (valid from Step::Head on).
+  [[nodiscard]] Framing framing() const { return body_reader_.framing(); }
+  /// Prepares the parser for the next request on the same connection.
+  void reset();
+
+private:
+  enum class State : std::uint8_t { Head, Body, Done };
+
+  [[nodiscard]] ParseError parse_request_line(std::string_view line);
+  [[nodiscard]] ParseError validate_head();
+
+  std::uint64_t max_header_size_;
+  std::uint64_t max_body_size_;
+  State state_ = State::Head;
+  Request request_;
+  detail::BodyReader body_reader_;
+  std::string line_; // accumulator for a head line split across feeds
+  std::uint64_t head_size_ = 0;
+  bool request_line_parsed_ = false;
+};
+
+/// Incremental parser for HTTP/1.1 responses (client side).
+///
+/// Same contract as RequestParser, plus:
+/// - Step::Interim: a 1xx response (other than 101) was parsed; the parser is
+///   already reset for the next response, keep feeding rest.
+/// - feed_eof() completes a read-until-close body when the peer closes.
+class ResponseParser {
+public:
+  using Framing = detail::BodyReader::Framing;
+  enum class Step : std::uint8_t { NeedMore, Message, Interim, Error };
+
+  struct FeedResult {
+    Step step = Step::NeedMore;
+    std::string_view rest{};
+    ParseError error = ParseError::None;
+  };
+
+  ResponseParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0, bool head_request = false)
+      : max_header_size_(max_header_size), max_body_size_(max_body_size), head_request_(head_request) {}
+
+  [[nodiscard]] FeedResult feed(std::string_view data);
+  /// Signals that the peer closed the connection (end of a read-until-close body).
+  [[nodiscard]] FeedResult feed_eof();
+  /// The parsed response; valid at Step::Message / Step::Interim.
+  [[nodiscard]] const Response& response() const { return response_; }
+  [[nodiscard]] Framing framing() const { return body_reader_.framing(); }
+  /// Whether the corresponding request was a HEAD (no response body expected).
+  void set_head_request(bool head_request) { head_request_ = head_request; }
+  /// Prepares the parser for the next response on the same connection.
+  void reset();
+
+private:
+  enum class State : std::uint8_t { Head, Body, Done };
+
+  [[nodiscard]] ParseError parse_status_line(std::string_view line);
+  [[nodiscard]] ParseError validate_head();
+  void reset_head();
+
+  std::uint64_t max_header_size_;
+  std::uint64_t max_body_size_;
+  bool head_request_;
+  State state_ = State::Head;
+  Response response_;
+  detail::BodyReader body_reader_;
+  std::string line_; // accumulator for a head line split across feeds
+  std::uint64_t head_size_ = 0;
+  bool status_line_parsed_ = false;
+};
+
+} // namespace kiwaii::http
