@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <string>
 
 #include <dojio/result.hpp>
@@ -57,6 +58,9 @@ struct ClientOptions {
   /// Set to false to accept any certificate, including a self-signed one
   /// (curl -k / --insecure). Default true.
   bool verify_peer = true;
+  /// Memory resource backing the parsed response fields (status line, headers,
+  /// body). Defaults to the process default resource.
+  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 };
 
 /// Asynchronous HTTP/1.1 client on top of a dojio::RingEngine.
@@ -96,7 +100,11 @@ private:
 /// Builds a request for a parsed URL: sets method, target (path?query) and the
 /// Host header. User-Agent / Accept-Encoding / Connection / Content-Length
 /// defaults are added by HttpClient::request.
-[[nodiscard]] Request make_request(std::string_view method, const Url& url, std::string body = {},
-                                   std::string_view content_type = "text/plain; charset=utf-8");
+///
+/// resource backs every dynamically allocated request field (target, headers,
+/// body); it defaults to the process default resource.
+[[nodiscard]] Request make_request(Method method, const Url& url, std::string_view body = {},
+                                   std::string_view content_type = "text/plain; charset=utf-8",
+                                   std::pmr::memory_resource* resource = std::pmr::get_default_resource());
 
 } // namespace kiwaii::http

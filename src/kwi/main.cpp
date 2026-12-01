@@ -61,7 +61,7 @@ std::string to_lower(std::string_view text) {
 // ---------------------------------------------------------------------------
 
 struct FetchOptions {
-  std::string method;
+  std::optional<http::Method> method;
   std::vector<std::string> headers;
   std::string data;
   std::string output;
@@ -182,12 +182,19 @@ private:
 
   void send_request() {
     http::Request request;
-    request.method =
-        options_.method.empty() ? (options_.head ? "HEAD" : (options_.data.empty() ? "GET" : "POST")) : options_.method;
+    if (options_.head) {
+      request.method = http::Method::Head;
+    } else if (options_.method.has_value()) {
+      request.method = *options_.method; // curl -X, validated when parsing the options
+    } else {
+      request.method = options_.data.empty() ? http::Method::Get : http::Method::Post;
+    }
     request.target = current_.target;
     request.body = options_.data;
-    request.headers.set("host",
-                        current_.port == 80 ? current_.host : fmt::format("{}:{}", current_.host, current_.port));
+    const std::uint16_t default_port = current_.is_tls() ? 443 : 80;
+    const std::string host_header =
+        current_.port == default_port ? std::string{current_.host} : fmt::format("{}:{}", current_.host, current_.port);
+    request.headers.set("host", host_header);
     request.headers.set("user-agent", options_.user_agent);
     request.headers.set("accept", "*/*");
     if (!options_.data.empty()) {
@@ -197,16 +204,13 @@ private:
       std::string name;
       std::string value;
       if (parse_header_argument(header, name, value)) {
-        request.headers.set(std::move(name), std::move(value));
+        request.headers.set(name, value);
       } else if (!options_.silent) {
         fmt::print(stderr, "kwi: ignoring malformed header '{}'\n", header);
       }
     }
-    if (options_.head) {
-      request.method = "HEAD";
-    }
     if (options_.verbose) {
-      fmt::print(stderr, "* {} {}\n", request.method, request.target);
+      fmt::print(stderr, "* {} {}\n", http::to_string(request.method), request.target);
     }
     client_->request(std::move(request), [this](dojio::Result<http::Response> result) {
       if (!result.has_value()) {
@@ -297,7 +301,7 @@ private:
     options.timeout = options_.timeout;
     options.compression = options_.compressed;
     options.user_agent = options_.user_agent;
-    options.tls = current_.tls;
+    options.tls = current_.is_tls();
     options.server_name = current_.host; // SNI + certificate host name
     options.ca_file = options_.ca_file;
     options.verify_peer = options_.verify_peer;
@@ -352,7 +356,15 @@ int run_fetch(int argc, char** argv) {
   }
 
   FetchOptions fetch_options;
-  fetch_options.method = result.count("request") != 0U ? result["request"].as<std::string>() : std::string{};
+  if (result.count("request") != 0U) {
+    const std::string token = result["request"].as<std::string>();
+    const auto method = http::parse_method(token);
+    if (!method.has_value()) {
+      fmt::print(stderr, "kwi fetch: unsupported method '{}'\n", token);
+      return 2;
+    }
+    fetch_options.method = *method;
+  }
   fetch_options.headers =
       result.count("header") != 0U ? result["header"].as<std::vector<std::string>>() : std::vector<std::string>{};
   fetch_options.data = result.count("data") != 0U ? result["data"].as<std::string>() : std::string{};
@@ -514,8 +526,7 @@ bool is_directory(const std::string& path) {
 }
 
 void serve_handler(const ServeOptions& options, const http::Request& request, http::Response& response) {
-  const std::string_view method = request.method;
-  if (method != "GET" && method != "HEAD") {
+  if (request.method != http::Method::Get && request.method != http::Method::Head) {
     response = http::Response::make(http::Status::MethodNotAllowed, "method not allowed\n");
     response.headers.set("allow", "GET, HEAD");
     return;
@@ -538,7 +549,7 @@ void serve_handler(const ServeOptions& options, const http::Request& request, ht
     return;
   }
   if (options.verbose) {
-    fmt::print(stderr, "{} {} -> {}\n", request.method, request.target, resolved);
+    fmt::print(stderr, "{} {} -> {}\n", http::to_string(request.method), request.target, resolved);
   }
   response = http::Response::make(http::Status::Ok, std::move(body), content_type_for(resolved));
 }

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <string>
 #include <vector>
@@ -65,6 +66,9 @@ struct ServerOptions {
   std::string server_name = "kiwaii/0.1";
   /// Set SO_REUSEPORT on the listening socket (multi-engine, share-nothing setups).
   bool reuse_port = false;
+  /// Memory resource backing the parsed request fields and the response handed
+  /// to the handler (headers, body). Defaults to the process default resource.
+  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 };
 
 /// Called synchronously (on the engine thread) for each complete request;

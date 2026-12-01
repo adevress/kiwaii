@@ -195,7 +195,6 @@ TEST_CASE("https client: TLS GET against a local server") {
   url.host = "localhost";
   url.port = server.port;
   url.target = "/";
-  url.tls = true;
 
   bool connected = false;
   std::optional<dojio::Result<http::Response>> result;
@@ -206,7 +205,7 @@ TEST_CASE("https client: TLS GET against a local server") {
       engine->request_stop();
     }
   });
-  client.request(http::make_request("GET", url), [&](dojio::Result<http::Response> r) {
+  client.request(http::make_request(http::Method::Get, url), [&](dojio::Result<http::Response> r) {
     result = std::move(r);
     engine->request_stop();
   });
@@ -240,7 +239,6 @@ TEST_CASE("https client: verify_peer=false accepts a self-signed certificate") {
   url.host = "localhost";
   url.port = server.port;
   url.target = "/";
-  url.tls = true;
 
   bool connected = false;
   std::optional<dojio::Result<http::Response>> result;
@@ -251,7 +249,7 @@ TEST_CASE("https client: verify_peer=false accepts a self-signed certificate") {
       engine->request_stop();
     }
   });
-  client.request(http::make_request("GET", url), [&](dojio::Result<http::Response> r) {
+  client.request(http::make_request(http::Method::Get, url), [&](dojio::Result<http::Response> r) {
     result = std::move(r);
     engine->request_stop();
   });

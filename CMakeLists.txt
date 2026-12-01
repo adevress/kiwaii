@@ -125,3 +125,4 @@ FetchContent_Declare(cxxopts
 FetchContent_MakeAvailable(dojio cxxopts)
 
 add_subdirectory(src)
+add_subdirectory(demo)

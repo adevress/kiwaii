@@ -6,7 +6,11 @@
 
 namespace kiwaii::http {
 
-dojio::Result<Url> parse_url(std::string_view text) {
+Url::Url() : scheme("http"), target("/") {}
+
+Url::Url(std::pmr::memory_resource* resource) : scheme("http", resource), host(resource), target("/", resource) {}
+
+dojio::Result<Url> parse_url(std::string_view text, std::pmr::memory_resource* resource) {
   constexpr std::string_view scheme_sep = "://";
   const auto sep = text.find(scheme_sep);
   if (sep == std::string_view::npos) {
@@ -29,7 +33,7 @@ dojio::Result<Url> parse_url(std::string_view text) {
   if (authority.empty()) {
     return tl::unexpected(dojio::IoError{-EINVAL});
   }
-  Url url;
+  Url url{resource};
   url.port = tls ? 443 : 80;
   // host[:port]; IPv6 literals are not supported (dojio connects over IPv4)
   const auto colon = authority.rfind(':');
@@ -50,11 +54,12 @@ dojio::Result<Url> parse_url(std::string_view text) {
     return tl::unexpected(dojio::IoError{-EINVAL});
   }
   url.scheme = tls ? "https" : "http";
-  url.tls = tls;
-  url.host = std::string{host};
-  url.target = std::string{path_query};
+  url.host.assign(host.data(), host.size());
+  url.target.assign(path_query.data(), path_query.size());
   return url;
 }
+
+bool Url::is_tls() const { return scheme == "https"; }
 
 std::string ipv4_to_string(std::uint32_t address_host_order) {
   return fmt::format("{}.{}.{}.{}", (address_host_order >> 24) & 0xFFu, (address_host_order >> 16) & 0xFFu,

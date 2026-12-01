@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include <array>
+#include <memory_resource>
 #include <string>
 
 #include <kiwaii/http/parser.hpp>
@@ -18,7 +20,7 @@ TEST_CASE("parser: simple GET without body completes in one feed") {
   CHECK(r.step == http::RequestParser::Step::Message);
   CHECK(r.error == http::ParseError::None);
   CHECK(r.rest.empty());
-  CHECK(parser.request().method == "GET");
+  CHECK(parser.request().method == http::Method::Get);
   CHECK(parser.request().target == "/index.html");
   CHECK(parser.request().version == http::Version::Http11);
   CHECK(*parser.request().header("host") == "example.com");
@@ -295,6 +297,37 @@ TEST_CASE("parser: reset prepares for the next request on the connection") {
   CHECK(r.step == http::RequestParser::Step::Message);
   CHECK(parser.request().target == "/2");
   CHECK(*parser.request().header("host") == "y");
+}
+
+TEST_CASE("parser: WebDAV methods map to the enum") {
+  http::RequestParser parser{k_default_max_header};
+  const auto r = parser.feed("PROPFIND /dav/ HTTP/1.1\r\nHost: x\r\nDepth: 1\r\n\r\n");
+  CHECK(r.step == http::RequestParser::Step::Message);
+  CHECK(parser.request().method == http::Method::Propfind);
+}
+
+TEST_CASE("parser: an unrecognized method is rejected with 501") {
+  http::RequestParser parser{k_default_max_header};
+  const auto r = parser.feed("FROBNICATE /x HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(r.step == http::RequestParser::Step::Error);
+  CHECK(r.error == http::ParseError::UnsupportedMethod);
+  CHECK(http::status_for_error(r.error) == http::Status::NotImplemented);
+}
+
+TEST_CASE("pmr: the parser allocates the message from the supplied resource") {
+  std::array<std::byte, 8192> arena{};
+  std::pmr::monotonic_buffer_resource resource{arena.data(), arena.size()};
+  http::RequestParser parser{k_default_max_header, 0, &resource};
+  auto r = parser.feed("POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello");
+  CHECK(r.step == http::RequestParser::Step::Head);
+  CHECK(r.rest == "hello");
+  r = parser.feed(r.rest);
+  CHECK(r.step == http::RequestParser::Step::Message);
+  CHECK(parser.request().target.get_allocator().resource() == &resource);
+  CHECK(parser.request().headers.resource() == &resource);
+  CHECK(parser.request().body.get_allocator().resource() == &resource);
+  CHECK(parser.request().body == "hello");
+  CHECK(*parser.request().header("host") == "example.com");
 }
 
 TEST_CASE("parser: detail helpers") {

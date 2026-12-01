@@ -18,7 +18,7 @@ TEST_CASE("parse_url: defaults") {
   REQUIRE(u.has_value());
   CHECK(u->port == 80);
   CHECK(u->target == "/");
-  CHECK_FALSE(u->tls);
+  CHECK_FALSE(u->is_tls());
 }
 
 TEST_CASE("parse_url: https defaults to port 443 and enables tls") {
@@ -26,13 +26,13 @@ TEST_CASE("parse_url: https defaults to port 443 and enables tls") {
   REQUIRE(u.has_value());
   CHECK(u->scheme == "https");
   CHECK(u->port == 443);
-  CHECK(u->tls);
+  CHECK(u->is_tls());
   CHECK(u->target == "/path");
 
   auto explicit_port = http::parse_url("https://example.com:8443/");
   REQUIRE(explicit_port.has_value());
   CHECK(explicit_port->port == 8443);
-  CHECK(explicit_port->tls);
+  CHECK(explicit_port->is_tls());
 }
 
 TEST_CASE("parse_url: host only with path") {

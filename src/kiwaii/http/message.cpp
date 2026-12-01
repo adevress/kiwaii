@@ -56,6 +56,112 @@ namespace {
 
 } // namespace
 
+std::string_view to_string(Method method) {
+  switch (method) {
+  case Method::Get:
+    return "GET";
+  case Method::Head:
+    return "HEAD";
+  case Method::Post:
+    return "POST";
+  case Method::Put:
+    return "PUT";
+  case Method::Delete:
+    return "DELETE";
+  case Method::Connect:
+    return "CONNECT";
+  case Method::Options:
+    return "OPTIONS";
+  case Method::Trace:
+    return "TRACE";
+  case Method::Patch:
+    return "PATCH";
+  case Method::Propfind:
+    return "PROPFIND";
+  case Method::Proppatch:
+    return "PROPPATCH";
+  case Method::Mkcol:
+    return "MKCOL";
+  case Method::Copy:
+    return "COPY";
+  case Method::Move:
+    return "MOVE";
+  case Method::Lock:
+    return "LOCK";
+  case Method::Unlock:
+    return "UNLOCK";
+  case Method::Acl:
+    return "ACL";
+  case Method::Mkcalendar:
+    return "MKCALENDAR";
+  case Method::Search:
+    return "SEARCH";
+  }
+  return "UNKNOWN"; // unreachable: Method is a closed enum
+}
+
+std::optional<Method> parse_method(std::string_view token) {
+  // HTTP methods are case-sensitive (RFC 9110 section 9.1)
+  if (token == "GET") {
+    return Method::Get;
+  }
+  if (token == "HEAD") {
+    return Method::Head;
+  }
+  if (token == "POST") {
+    return Method::Post;
+  }
+  if (token == "PUT") {
+    return Method::Put;
+  }
+  if (token == "DELETE") {
+    return Method::Delete;
+  }
+  if (token == "CONNECT") {
+    return Method::Connect;
+  }
+  if (token == "OPTIONS") {
+    return Method::Options;
+  }
+  if (token == "TRACE") {
+    return Method::Trace;
+  }
+  if (token == "PATCH") {
+    return Method::Patch;
+  }
+  if (token == "PROPFIND") {
+    return Method::Propfind;
+  }
+  if (token == "PROPPATCH") {
+    return Method::Proppatch;
+  }
+  if (token == "MKCOL") {
+    return Method::Mkcol;
+  }
+  if (token == "COPY") {
+    return Method::Copy;
+  }
+  if (token == "MOVE") {
+    return Method::Move;
+  }
+  if (token == "LOCK") {
+    return Method::Lock;
+  }
+  if (token == "UNLOCK") {
+    return Method::Unlock;
+  }
+  if (token == "ACL") {
+    return Method::Acl;
+  }
+  if (token == "MKCALENDAR") {
+    return Method::Mkcalendar;
+  }
+  if (token == "SEARCH") {
+    return Method::Search;
+  }
+  return std::nullopt;
+}
+
 std::string_view reason_phrase(Status status) {
   switch (status) {
   case Status::Continue:
@@ -242,18 +348,19 @@ bool Request::expect_continue() const {
   return false;
 }
 
-Response Response::make(Status status, std::string body, std::string_view content_type) {
-  Response res;
+Response Response::make(Status status, std::string_view body, std::string_view content_type,
+                        std::pmr::memory_resource* resource) {
+  Response res{resource};
   res.status = status;
-  res.headers.set("content-type", std::string{content_type});
-  res.body = std::move(body);
+  res.headers.set("content-type", content_type);
+  res.body.assign(body.data(), body.size());
   return res;
 }
 
 std::string serialize_request(const Request& request) {
   std::string out;
   out.reserve(request.body.size() + 256);
-  out += fmt::format("{} {} {}\r\n", request.method, request.target, to_string(request.version));
+  out += fmt::format("{} {} {}\r\n", to_string(request.method), request.target, to_string(request.version));
   const bool has_cl = request.headers.contains("content-length");
   const bool has_te = request.headers.contains("transfer-encoding");
   for (const auto& [name, value] : request.headers) {

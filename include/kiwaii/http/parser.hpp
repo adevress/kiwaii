@@ -8,6 +8,7 @@
 /// calling reset() and feed() again on the returned rest.
 
 #include <cstdint>
+#include <memory_resource>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -21,6 +22,7 @@ namespace kiwaii::http {
 enum class ParseError : std::uint8_t {
   None = 0,
   BadRequestLine,             // 400: malformed request-line
+  UnsupportedMethod,          // 501: method not recognized by the parser
   BadStatusLine,              // client side only: malformed status-line
   BadHeader,                  // 400: malformed header field (incl. obs-fold)
   HeaderTooLarge,             // 431: request-line + header section over the limit
@@ -65,6 +67,9 @@ public:
   enum class Framing : std::uint8_t { None, ContentLength, Chunked, UntilClose };
   enum class Step : std::uint8_t { NeedMore, Complete, Error };
 
+  explicit BodyReader(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+      : body_(resource), line_(resource) {}
+
   void start(Framing framing, std::uint64_t content_length);
 
   /// Consumes input starting at pos (advanced on return). On Complete, body()
@@ -76,7 +81,7 @@ public:
   /// Completes a read-until-close body when the peer closed the connection.
   [[nodiscard]] Step feed_eof(ParseError& error);
 
-  [[nodiscard]] const std::string& body() const { return body_; }
+  [[nodiscard]] const std::pmr::string& body() const { return body_; }
   [[nodiscard]] Framing framing() const { return framing_; }
 
 private:
@@ -86,9 +91,9 @@ private:
 
   Framing framing_ = Framing::None;
   std::uint64_t remaining_ = 0;
-  std::string body_;
+  std::pmr::string body_;
   CState cstate_ = CState::Size;
-  std::string line_;
+  std::pmr::string line_;
   std::uint64_t chunk_remaining_ = 0;
 };
 
@@ -118,8 +123,11 @@ public:
 
   /// max_header_size bounds the request-line + header section of each request
   /// (default 64 KiB); max_body_size bounds the decoded body (0 = unlimited).
-  RequestParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0)
-      : max_header_size_(max_header_size), max_body_size_(max_body_size) {}
+  /// resource backs the parsed request fields (target, headers, body).
+  RequestParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0,
+                std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+      : max_header_size_(max_header_size), max_body_size_(max_body_size), request_(resource), body_reader_(resource),
+        line_(resource) {}
 
   [[nodiscard]] FeedResult feed(std::string_view data);
   /// The parsed request; valid from Step::Head on, complete at Step::Message.
@@ -140,7 +148,7 @@ private:
   State state_ = State::Head;
   Request request_;
   detail::BodyReader body_reader_;
-  std::string line_; // accumulator for a head line split across feeds
+  std::pmr::string line_; // accumulator for a head line split across feeds
   std::uint64_t head_size_ = 0;
   bool request_line_parsed_ = false;
 };
@@ -162,8 +170,10 @@ public:
     ParseError error = ParseError::None;
   };
 
-  ResponseParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0, bool head_request = false)
-      : max_header_size_(max_header_size), max_body_size_(max_body_size), head_request_(head_request) {}
+  ResponseParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0, bool head_request = false,
+                 std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+      : max_header_size_(max_header_size), max_body_size_(max_body_size), head_request_(head_request),
+        response_(resource), body_reader_(resource), line_(resource) {}
 
   [[nodiscard]] FeedResult feed(std::string_view data);
   /// Signals that the peer closed the connection (end of a read-until-close body).
@@ -189,7 +199,7 @@ private:
   State state_ = State::Head;
   Response response_;
   detail::BodyReader body_reader_;
-  std::string line_; // accumulator for a head line split across feeds
+  std::pmr::string line_; // accumulator for a head line split across feeds
   std::uint64_t head_size_ = 0;
   bool status_line_parsed_ = false;
 };

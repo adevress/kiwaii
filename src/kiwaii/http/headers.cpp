@@ -29,9 +29,14 @@ bool header_name_equals(std::string_view a, std::string_view b) {
   return true;
 }
 
-void Headers::set(std::string name, std::string value) {
+void Headers::add(std::string_view name, std::string_view value) {
+  // both strings are allocated with the collection's resource
+  entries_.emplace_back(String{name, resource()}, String{value, resource()});
+}
+
+void Headers::set(std::string_view name, std::string_view value) {
   erase(name);
-  entries_.emplace_back(std::move(name), std::move(value));
+  add(name, value);
 }
 
 std::optional<std::string_view> Headers::get(std::string_view name) const {
@@ -43,8 +48,8 @@ std::optional<std::string_view> Headers::get(std::string_view name) const {
   return std::nullopt;
 }
 
-std::vector<std::string_view> Headers::get_all(std::string_view name) const {
-  std::vector<std::string_view> out;
+std::pmr::vector<std::string_view> Headers::get_all(std::string_view name) const {
+  std::pmr::vector<std::string_view> out{resource()};
   for (const auto& [n, v] : entries_) {
     if (header_name_equals(n, name)) {
       out.emplace_back(v);

@@ -66,7 +66,7 @@ TEST_CASE("request chunked/expect_continue detection") {
 
 TEST_CASE("serialize_request adds Content-Length when no framing header is set") {
   http::Request req;
-  req.method = "POST";
+  req.method = http::Method::Post;
   req.target = "/submit";
   req.body = "hello";
   const std::string wire = http::serialize_request(req);
@@ -75,7 +75,7 @@ TEST_CASE("serialize_request adds Content-Length when no framing header is set")
 
 TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
   http::Request req;
-  req.method = "GET";
+  req.method = http::Method::Get;
   req.target = "/";
   req.headers.set("Host", "example.com");
   req.headers.set("Content-Length", "0");
@@ -88,7 +88,7 @@ TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
 
 TEST_CASE("serialize_request with chunked transfer encoding") {
   http::Request req;
-  req.method = "POST";
+  req.method = http::Method::Post;
   req.target = "/chunked";
   req.headers.set("Transfer-Encoding", "chunked");
   req.body = "hello world";
@@ -101,6 +101,31 @@ TEST_CASE("Response::make sets status, body and content type") {
   CHECK(http::value(res.status) == 404);
   CHECK(res.body == "nope");
   CHECK(*res.header("content-type") == "text/plain");
+}
+
+TEST_CASE("method: known verbs map to the enum and back") {
+  CHECK(http::parse_method("GET") == http::Method::Get);
+  CHECK(http::parse_method("HEAD") == http::Method::Head);
+  CHECK(http::parse_method("PATCH") == http::Method::Patch);
+  CHECK(http::parse_method("CONNECT") == http::Method::Connect);
+  CHECK(http::parse_method("PROPFIND") == http::Method::Propfind);
+  CHECK(http::parse_method("PROPPATCH") == http::Method::Proppatch);
+  CHECK(http::parse_method("MKCOL") == http::Method::Mkcol);
+  CHECK(http::parse_method("LOCK") == http::Method::Lock);
+  CHECK(http::parse_method("UNLOCK") == http::Method::Unlock);
+  CHECK(http::parse_method("COPY") == http::Method::Copy);
+  CHECK(http::parse_method("MOVE") == http::Method::Move);
+  CHECK(http::parse_method("ACL") == http::Method::Acl);
+  CHECK(http::parse_method("MKCALENDAR") == http::Method::Mkcalendar);
+  CHECK(http::parse_method("SEARCH") == http::Method::Search);
+  // HTTP methods are case-sensitive (RFC 9110 section 9.1)
+  CHECK_FALSE(http::parse_method("get").has_value());
+  // the enum is closed: unrecognized (extension) methods are not representable
+  CHECK_FALSE(http::parse_method("FROBNICATE").has_value());
+  CHECK_FALSE(http::parse_method("REPORT").has_value());
+  CHECK_FALSE(http::parse_method("BIND").has_value());
+  CHECK(http::to_string(http::Method::Propfind) == "PROPFIND");
+  CHECK(http::to_string(http::Method::Mkcalendar) == "MKCALENDAR");
 }
 
 TEST_CASE("http_date_now produces an IMF-fixdate") {

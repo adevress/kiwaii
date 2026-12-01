@@ -71,7 +71,8 @@ std::string_view buffer_view(const dojio::RegisteredBuffer& buffer) {
 /// queued and sent in order.
 struct HttpServer::Conn : std::enable_shared_from_this<Conn> {
   Conn(HttpServer* server, dojio::FileDescriptor fd, dojio::RegisteredBuffer read_buf)
-      : server_(server), fd_(fd), parser_(server->options_.max_header_size, server->options_.max_body_size),
+      : server_(server), fd_(fd),
+        parser_(server->options_.max_header_size, server->options_.max_body_size, server->options_.resource),
         read_buf_(std::move(read_buf)) {}
 
   void start() {
@@ -212,7 +213,7 @@ struct HttpServer::Conn : std::enable_shared_from_this<Conn> {
         req.headers.set("content-length", fmt::format("{}", req.body.size()));
       }
     }
-    Response res;
+    Response res{server_->options_.resource};
     res.version = req.version;
     try {
       server_->handler_(req, res);
@@ -492,7 +493,7 @@ void HttpServer::remove_conn(const std::shared_ptr<Conn>& conn) {
 }
 
 void HttpServer::serialize_response(const Request& req, Response& res, std::string& out) {
-  const bool head_only = req.method == "HEAD";
+  const bool head_only = req.method == Method::Head;
   const bool send_body = !head_only && !body_forbidden(res.status);
   // response compression, negotiated through Accept-Encoding (RFC 9110 section 12.5.3)
   if (options_.compression && send_body && res.body.size() >= options_.compression_min_size &&

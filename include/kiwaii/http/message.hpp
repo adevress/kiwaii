@@ -4,6 +4,7 @@
 /// helpers that derive message semantics (keep-alive, framing, serialization).
 
 #include <cstdint>
+#include <memory_resource>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -94,18 +95,42 @@ enum class Status : std::uint16_t {
   return (v >= 100 && v < 200) || v == 204;
 }
 
-/// Well-known request method tokens (RFC 9110 section 9).
-namespace method {
-inline constexpr std::string_view get = "GET";
-inline constexpr std::string_view head = "HEAD";
-inline constexpr std::string_view post = "POST";
-inline constexpr std::string_view put = "PUT";
-inline constexpr std::string_view del = "DELETE";
-inline constexpr std::string_view patch = "PATCH";
-inline constexpr std::string_view options = "OPTIONS";
-inline constexpr std::string_view trace = "TRACE";
-inline constexpr std::string_view connect = "CONNECT";
-} // namespace method
+/// HTTP request methods.
+///
+/// Covers the core HTTP methods (RFC 9110 section 9), PATCH (RFC 5789) and the
+/// WebDAV family: WebDAV (RFC 4918), ACL (RFC 3744), CalDAV (RFC 4791) and
+/// SEARCH (RFC 5323). The enum is closed: parse_method returns nullopt for any
+/// other (extension) method token.
+enum class Method : std::uint8_t {
+  Get = 0,
+  Head,
+  Post,
+  Put,
+  Delete,
+  Connect,
+  Options,
+  Trace,
+  Patch,
+  // WebDAV (RFC 4918)
+  Propfind,
+  Proppatch,
+  Mkcol,
+  Copy,
+  Move,
+  Lock,
+  Unlock,
+  // WebDAV ACL (RFC 3744)
+  Acl,
+  // CalDAV (RFC 4791)
+  Mkcalendar,
+  // SEARCH (RFC 5323)
+  Search,
+};
+
+/// Wire token of a method ("GET", "PROPFIND", ...).
+[[nodiscard]] std::string_view to_string(Method method);
+/// Parses a method token (case-sensitive, RFC 9110 section 9.1); nullopt when unrecognized.
+[[nodiscard]] std::optional<Method> parse_method(std::string_view token);
 
 /// True when the comma-separated Connection header value contains the "close" token.
 [[nodiscard]] bool connection_has_close(std::string_view connection_header);
@@ -117,12 +142,20 @@ inline constexpr std::string_view connect = "CONNECT";
 [[nodiscard]] bool keep_alive_for(Version version, std::string_view connection_header);
 
 /// An HTTP request message.
+///
+/// Every dynamically allocated field (the target, the header fields and the
+/// body) is a std::pmr container, so a caller can route all of them to its own
+/// arena by constructing the request with a memory resource.
 struct Request {
-  std::string method = "GET";
-  std::string target; // request-target, origin-form ("/path?query")
+  Method method = Method::Get;
+  std::pmr::string target; // request-target, origin-form ("/path?query")
   Version version = Version::Http11;
   Headers headers;
-  std::string body;
+  std::pmr::string body;
+
+  Request() = default;
+  /// Constructs an empty request whose fields are allocated with resource.
+  explicit Request(std::pmr::memory_resource* resource) : target(resource), headers(resource), body(resource) {}
 
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
@@ -141,15 +174,22 @@ struct Request {
 };
 
 /// An HTTP response message.
+///
+/// Like Request, every dynamically allocated field is a std::pmr container.
 struct Response {
   Status status = Status::Ok;
   Version version = Version::Http11;
   Headers headers;
-  std::string body;
+  std::pmr::string body;
+
+  Response() = default;
+  /// Constructs an empty response whose fields are allocated with resource.
+  explicit Response(std::pmr::memory_resource* resource) : headers(resource), body(resource) {}
 
   /// Builds a simple response with the given status and body (and a Content-Type).
-  static Response make(Status status, std::string body = {},
-                       std::string_view content_type = "text/plain; charset=utf-8");
+  static Response make(Status status, std::string_view body = {},
+                       std::string_view content_type = "text/plain; charset=utf-8",
+                       std::pmr::memory_resource* resource = std::pmr::get_default_resource());
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
   /// Keep-alive semantics of this response.

@@ -1,6 +1,7 @@
 #include <kiwaii/http/parser.hpp>
 
 #include <charconv>
+#include <span>
 #include <vector>
 
 namespace kiwaii::http {
@@ -12,6 +13,7 @@ Status status_for_error(ParseError error) {
   case ParseError::VersionNotSupported:
     return Status::HttpVersionNotSupported;
   case ParseError::UnsupportedTransferCoding:
+  case ParseError::UnsupportedMethod:
     return Status::NotImplemented;
   case ParseError::BodyTooLarge:
     return Status::PayloadTooLarge;
@@ -35,6 +37,8 @@ std::string_view text_for_error(ParseError error) {
   switch (error) {
   case ParseError::BadRequestLine:
     return "malformed request-line";
+  case ParseError::UnsupportedMethod:
+    return "unsupported request method";
   case ParseError::BadStatusLine:
     return "malformed status-line";
   case ParseError::BadHeader:
@@ -207,7 +211,7 @@ namespace {
 
 /// Parses a Content-Length value list: every entry must be digits and all
 /// entries must be equal (RFC 9112 section 6.3).
-[[nodiscard]] ParseError parse_content_length_list(const std::vector<std::string_view>& cl_values, std::uint64_t& out) {
+[[nodiscard]] ParseError parse_content_length_list(std::span<const std::string_view> cl_values, std::uint64_t& out) {
   bool first = true;
   for (const auto& cl : cl_values) {
     for (const auto& part : split_commas(cl)) {
@@ -241,8 +245,8 @@ namespace {
 /// pos. When the line is complete, consumed() reports how many bytes of data
 /// were used and line holds a private copy of the line content. When the line
 /// is incomplete, the partial bytes are appended to pending and false is returned.
-[[nodiscard]] bool next_line(std::string_view data, std::uint64_t& pos, std::string& pending, std::string& line,
-                             std::uint64_t& consumed) {
+[[nodiscard]] bool next_line(std::string_view data, std::uint64_t& pos, std::pmr::string& pending,
+                             std::pmr::string& line, std::uint64_t& consumed) {
   const auto nl = data.find('\n', static_cast<std::size_t>(pos));
   if (nl == std::string_view::npos) {
     pending.append(data.substr(static_cast<std::size_t>(pos)));
@@ -316,7 +320,7 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
     // chunked (RFC 9112 section 7.1)
     switch (cstate_) {
     case CState::Size: {
-      std::string line;
+      std::pmr::string line;
       std::uint64_t consumed = 0;
       if (!next_line(data, pos, line_, line, consumed)) {
         if (static_cast<std::uint64_t>(line_.size()) > k_max_chunk_line) {
@@ -389,7 +393,7 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
       return Step::NeedMore;
     }
     case CState::Trailers: {
-      std::string line;
+      std::pmr::string line;
       std::uint64_t consumed = 0;
       (void)consumed;
       if (!next_line(data, pos, line_, line, consumed)) {
@@ -468,7 +472,11 @@ ParseError RequestParser::parse_request_line(std::string_view line) {
   if (!version.has_value()) {
     return ParseError::BadRequestLine;
   }
-  request_.method = std::string{method};
+  const auto parsed_method = parse_method(method);
+  if (!parsed_method.has_value()) {
+    return ParseError::UnsupportedMethod; // the Method enum is closed
+  }
+  request_.method = *parsed_method;
   request_.target = std::string{target};
   request_.version = *version;
   return ParseError::None;
@@ -543,7 +551,7 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
   if (state_ == State::Head) {
     bool head_done = false;
     while (pos < n) {
-      std::string line;
+      std::pmr::string line;
       std::uint64_t consumed = 0;
       if (!detail::next_line(data, pos, line_, line, consumed)) {
         head_size_ += consumed;
@@ -753,7 +761,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
   if (state_ == State::Head) {
     bool head_done = false;
     while (pos < n) {
-      std::string line;
+      std::pmr::string line;
       std::uint64_t consumed = 0;
       if (!detail::next_line(data, pos, line_, line, consumed)) {
         head_size_ += consumed;

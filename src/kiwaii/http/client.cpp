@@ -24,7 +24,8 @@ namespace kiwaii::http {
 /// exchange (handshake included) is driven by the same non-blocking ops.
 struct HttpClient::State : std::enable_shared_from_this<State> {
   State(dojio::RingEngine& reactor, ClientOptions options)
-      : reactor_(reactor), options_(std::move(options)), parser_(options_.max_header_size, options_.max_body_size),
+      : reactor_(reactor), options_(std::move(options)),
+        parser_(options_.max_header_size, options_.max_body_size, options_.resource),
         read_buf_(static_cast<std::size_t>(options_.read_buffer_size), '\0') {}
 
   struct Pending {
@@ -739,7 +740,7 @@ void HttpClient::request(Request request, RequestCallback callback) {
     request.headers.set("connection", "keep-alive");
   }
   request.version = Version::Http11;
-  s.pending_.push_back({std::move(callback), request.method == "HEAD"});
+  s.pending_.push_back({std::move(callback), request.method == Method::Head});
   s.write_queue_.push_back(serialize_request(request));
   s.arm_timer();
   if (s.connected_) {
@@ -758,20 +759,21 @@ void HttpClient::close() {
   s.shutdown();
 }
 
-Request make_request(std::string_view method, const Url& url, std::string body, std::string_view content_type) {
-  Request req;
-  req.method = std::string{method};
-  req.target = url.target;
-  const std::uint16_t default_port = url.tls ? 443 : 80;
+Request make_request(Method method, const Url& url, std::string_view body, std::string_view content_type,
+                     std::pmr::memory_resource* resource) {
+  Request req{resource};
+  req.method = method;
+  req.target.assign(url.target.data(), url.target.size());
+  const std::uint16_t default_port = url.is_tls() ? 443 : 80;
   if (url.port == default_port) {
     req.headers.set("host", url.host);
   } else {
     req.headers.set("host", fmt::format("{}:{}", url.host, url.port));
   }
   if (!body.empty()) {
-    req.headers.set("content-type", std::string{content_type});
+    req.headers.set("content-type", content_type);
   }
-  req.body = std::move(body);
+  req.body.assign(body.data(), body.size());
   return req;
 }
 

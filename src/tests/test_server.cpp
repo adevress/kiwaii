@@ -28,12 +28,14 @@ http::RequestHandler test_handler() {
     if (path == "/hello") {
       res = http::Response::make(http::Status::Ok, "hello world");
     } else if (path == "/echo") {
-      res = http::Response::make(http::Status::Ok, req.method + " " + req.target + "\n" + req.body,
+      const std::string echo =
+          std::string{http::to_string(req.method)} + " " + std::string{req.target} + "\n" + std::string{req.body};
+      res = http::Response::make(http::Status::Ok, echo,
                                  req.header("content-type").value_or("text/plain; charset=utf-8"));
     } else if (path == "/big") {
       static const std::string body = big_text();
       res = http::Response::make(http::Status::Ok, body, "text/plain; charset=utf-8");
-    } else if (path == "/upload" && req.method == http::method::post) {
+    } else if (path == "/upload" && req.method == http::Method::Post) {
       auto form = http::parse_multipart_body(req.header("content-type").value_or(""), req.body);
       if (!form.has_value()) {
         res = http::Response::make(http::Status::BadRequest, "multipart parse error\n");
