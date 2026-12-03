@@ -32,6 +32,9 @@ function(kiwaii_add_test target_name)
 
     add_executable(${target_name})
     target_sources(${target_name} PRIVATE ${TEST_SOURCES})
+    # the unit tests also exercise non-installed internal headers (src/ is not
+    # part of the public include path)
+    target_include_directories(${target_name} PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(${target_name} PUBLIC doctest ${TEST_LIBS} Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
     target_compile_options(${target_name} PRIVATE ${KIWAII_COMMON_FLAGS})
     target_compile_definitions(${target_name} PRIVATE ${TEST_DEFINITIONS})
@@ -73,6 +76,7 @@ kiwaii_add_library(kiwaii
 kiwaii_add_test(kiwaii_unit_tests
     SOURCES
         "tests/entry_point_unit_test.cpp"
+        "tests/test_siphash.cpp"
         "tests/test_headers.cpp"
         "tests/test_message.cpp"
         "tests/test_url.cpp"

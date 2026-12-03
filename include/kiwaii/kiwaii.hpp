@@ -13,4 +13,5 @@
 #include <kiwaii/http/parser.hpp>
 #include <kiwaii/http/server.hpp>
 #include <kiwaii/http/url.hpp>
+#include <kiwaii/siphash.hpp>
 #include <kiwaii/tls/tls.hpp>

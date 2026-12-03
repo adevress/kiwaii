@@ -52,7 +52,7 @@ TEST_CASE("client: GET with a Content-Length response") {
                  [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/hello")),
                  [run_ptr = &run](dojio::Result<http::Response> r) {
-                   run_ptr->result = r;
+                   run_ptr->result = std::move(r);
                    run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
@@ -80,7 +80,7 @@ TEST_CASE("client: chunked response is decoded") {
                  [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/")),
                  [run_ptr = &run](dojio::Result<http::Response> r) {
-                   run_ptr->result = r;
+                   run_ptr->result = std::move(r);
                    run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
@@ -109,7 +109,7 @@ TEST_CASE("client: gzip response is transparently decoded") {
                  [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/")),
                  [run_ptr = &run](dojio::Result<http::Response> r) {
-                   run_ptr->result = r;
+                   run_ptr->result = std::move(r);
                    run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
@@ -136,7 +136,7 @@ TEST_CASE("client: read-until-close response completes at EOF") {
                  [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/")),
                  [run_ptr = &run](dojio::Result<http::Response> r) {
-                   run_ptr->result = r;
+                   run_ptr->result = std::move(r);
                    run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
@@ -210,7 +210,7 @@ TEST_CASE("client: request defaults are sent on the wire") {
                  [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   http::Request req = http::make_request(http::Method::Post, loopback_url(raw.port, "/submit?x=1"), "data");
   client.request(std::move(req), [run_ptr = &run](dojio::Result<http::Response> r) {
-    run_ptr->result = r;
+    run_ptr->result = std::move(r);
     run_ptr->reactor->request_stop();
   });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
@@ -251,7 +251,7 @@ TEST_CASE("client: HEAD response has no body") {
                  [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Head, loopback_url(raw.port, "/hello")),
                  [run_ptr = &run](dojio::Result<http::Response> r) {
-                   run_ptr->result = r;
+                   run_ptr->result = std::move(r);
                    run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
@@ -277,7 +277,7 @@ TEST_CASE("client: request fails with ETIMEDOUT when the server never responds")
                  [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/slow")),
                  [run_ptr = &run](dojio::Result<http::Response> r) {
-                   run_ptr->result = r;
+                   run_ptr->result = std::move(r);
                    run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
@@ -361,7 +361,7 @@ TEST_CASE("client: end-to-end against the kiwaii server") {
   std::uint64_t done = 0;
   auto on_resp = [run_ptr = &run, done_ptr = &done](std::optional<dojio::Result<http::Response>>& slot) {
     return [slot_ptr = &slot, run_ptr, done_ptr](dojio::Result<http::Response> r) {
-      *slot_ptr = r;
+      *slot_ptr = std::move(r);
       *done_ptr += 1;
       if (*done_ptr == 3) {
         run_ptr->reactor->request_stop();

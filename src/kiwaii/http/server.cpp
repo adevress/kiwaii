@@ -197,7 +197,8 @@ struct HttpServer::Core {
     }
     out.clear();
     out += fmt::format("{} {} {}\r\n", to_string(req.version), value(res.status), reason_phrase(res.status));
-    for (const auto& [name, header_value] : res.headers) {
+    for (const auto& [name, header_value, hash] : res.headers) {
+      (void)hash;
       out += name;
       out += ": ";
       out += header_value;
@@ -347,7 +348,7 @@ struct HttpServer::Core::Conn {
         }
         break;
       case RequestParser::Step::Message: {
-        Request req = parser_.request();
+        Request req = parser_.take_request();
         parser_.reset();
         handle_request(self, std::move(req));
         break;
@@ -360,8 +361,7 @@ struct HttpServer::Core::Conn {
   /// the response can be framed (HEAD, version, keep-alive, compression) when
   /// the handler completes it.
   struct PendingResponse {
-    PendingResponse(Request req, std::pmr::memory_resource* resource)
-        : request(std::move(req)), response(resource) {}
+    PendingResponse(Request req, std::pmr::memory_resource* resource) : request(std::move(req)), response(resource) {}
     Request request;
     Response response;
     bool ready = false;
@@ -640,14 +640,14 @@ HttpServer::HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint,
     : HttpServer(
           reactor, endpoint,
           [handler = std::move(handler), resource = options.resource](const Request& request,
-                                                                     RequestResponder respond) {
+                                                                      RequestResponder respond) {
             Response response{resource};
             response.version = request.version;
             try {
               handler(request, response);
             } catch (const std::exception& e) {
-              response = Response::make(Status::InternalServerError,
-                                        fmt::format("internal server error: {}", e.what()), {}, resource);
+              response = Response::make(Status::InternalServerError, fmt::format("internal server error: {}", e.what()),
+                                        {}, resource);
             } catch (...) {
               response = Response::make(Status::InternalServerError, "internal server error", {}, resource);
             }

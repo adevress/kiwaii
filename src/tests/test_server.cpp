@@ -172,7 +172,10 @@ TEST_CASE("server: multipart/form-data upload is parsed") {
   file.headers.set("content-type", "text/plain");
   file.data = "file\r\ncontent\r\n";
   const std::string boundary = "test-boundary-1";
-  const std::string body = http::build_multipart_body(boundary, {text, file});
+  std::vector<http::MultipartPart> parts;
+  parts.push_back(std::move(text));
+  parts.push_back(std::move(file));
+  const std::string body = http::build_multipart_body(boundary, parts);
   const std::string req =
       "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=" + boundary +
       "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;

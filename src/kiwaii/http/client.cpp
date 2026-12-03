@@ -451,7 +451,7 @@ struct HttpClient::State {
       case ResponseParser::Step::Interim:
         break; // 1xx: parser already reset, keep feeding
       case ResponseParser::Step::Message: {
-        Response res = parser_.response();
+        Response res = parser_.take_response();
         parser_.reset();
         Pending p = std::move(pending_.front());
         pending_.pop_front();
@@ -524,7 +524,7 @@ struct HttpClient::State {
     if (!pending_.empty()) {
       auto fr = parser_.feed_eof();
       if (fr.step == ResponseParser::Step::Message) {
-        Response res = parser_.response();
+        Response res = parser_.take_response();
         parser_.reset();
         Pending p = std::move(pending_.front());
         pending_.pop_front();

@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <kiwaii/http/message.hpp>
 
@@ -132,6 +133,9 @@ public:
   [[nodiscard]] FeedResult feed(std::string_view data);
   /// The parsed request; valid from Step::Head on, complete at Step::Message.
   [[nodiscard]] const Request& request() const { return request_; }
+  /// Moves the parsed request out of the parser; call reset() before feeding
+  /// the next request. Use this instead of copying request().
+  [[nodiscard]] Request take_request() { return std::move(request_); }
   /// Framing of the body being read (valid from Step::Head on).
   [[nodiscard]] Framing framing() const { return body_reader_.framing(); }
   /// Prepares the parser for the next request on the same connection.
@@ -180,6 +184,10 @@ public:
   [[nodiscard]] FeedResult feed_eof();
   /// The parsed response; valid at Step::Message / Step::Interim.
   [[nodiscard]] const Response& response() const { return response_; }
+  /// Moves the parsed response out of the parser; call reset() (or keep feeding
+  /// after an interim response) before the next one. Use this instead of
+  /// copying response().
+  [[nodiscard]] Response take_response() { return std::move(response_); }
   [[nodiscard]] Framing framing() const { return body_reader_.framing(); }
   /// Whether the corresponding request was a HEAD (no response body expected).
   void set_head_request(bool head_request) { head_request_ = head_request; }

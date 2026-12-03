@@ -281,7 +281,8 @@ private:
     if (options_.include || options_.head) {
       out +=
           fmt::format("{} {} {}\r\n", http::to_string(response.version), status, http::reason_phrase(response.status));
-      for (const auto& [name, value] : response.headers) {
+      for (const auto& [name, value, hash] : response.headers) {
+        (void)hash;
         out += fmt::format("{}: {}\r\n", name, value);
       }
       out += "\r\n";
@@ -487,7 +488,7 @@ bool read_file(const std::string& path, std::string& out) {
   if (fd < 0) {
     return false;
   }
-  struct stat info{};
+  struct stat info {};
   if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) { // C API boundary
     ::close(fd);                                           // C API boundary
     return false;
@@ -536,7 +537,7 @@ std::optional<std::string> safe_path(const std::string& root, std::string_view t
 }
 
 bool is_directory(const std::string& path) {
-  struct stat info{};
+  struct stat info {};
   return ::stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode); // C API boundary
 }
 
@@ -647,7 +648,7 @@ int run_serve(int argc, char** argv) {
     return 2;
   }
 
-  struct sigaction action{};
+  struct sigaction action {};
   action.sa_handler = handle_sigint;
   ::sigaction(SIGINT, &action, nullptr);  // C API boundary
   ::sigaction(SIGTERM, &action, nullptr); // C API boundary

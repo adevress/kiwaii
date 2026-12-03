@@ -363,7 +363,8 @@ std::string serialize_request(const Request& request) {
   out += fmt::format("{} {} {}\r\n", to_string(request.method), request.target, to_string(request.version));
   const bool has_cl = request.headers.contains("content-length");
   const bool has_te = request.headers.contains("transfer-encoding");
-  for (const auto& [name, value] : request.headers) {
+  for (const auto& [name, value, hash] : request.headers) {
+    (void)hash;
     out += name;
     out += ": ";
     out += value;

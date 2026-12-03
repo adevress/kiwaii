@@ -86,7 +86,10 @@ TEST_CASE("multipart: build then parse round trip") {
   file.headers.set("content-disposition", "form-data; name=\"f\"; filename=\"a.txt\"");
   file.headers.set("content-type", "text/plain");
   file.data = "file\r\ncontent\r\n";
-  const std::string body = http::build_multipart_body(boundary, {text, file});
+  std::vector<http::MultipartPart> parts;
+  parts.push_back(std::move(text));
+  parts.push_back(std::move(file));
+  const std::string body = http::build_multipart_body(boundary, parts);
   auto form = http::parse_multipart(body, boundary);
   REQUIRE(form.has_value());
   REQUIRE(form->parts.size() == 2);
