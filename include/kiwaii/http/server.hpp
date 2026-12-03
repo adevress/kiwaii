@@ -78,6 +78,19 @@ struct ServerOptions {
 /// a concrete lambda (dojio rule #4).
 using RequestHandler = std::function<void(const Request& request, Response& response)>;
 
+/// Completes a request handled asynchronously: pass the response once it is
+/// ready, possibly from a later turn of the engine loop (never from another
+/// thread). Responses are sent in request order even when completions happen
+/// out of order.
+using RequestResponder = std::function<void(Response&& response)>;
+
+/// Called synchronously for each complete request; the handler owns the
+/// completion through the responder it must invoke exactly once.
+using AsyncRequestHandler = std::function<void(const Request& request, RequestResponder respond)>;
+
+/// Feature marker: this revision supports deferred request completion.
+#define KIWAII_HAS_ASYNC_REQUEST_HANDLER 1
+
 /// Asynchronous HTTP/1.1 server on top of a dojio::RingEngine.
 ///
 /// Usage: construct with an engine, an endpoint and a handler; call start()
@@ -86,6 +99,10 @@ using RequestHandler = std::function<void(const Request& request, Response& resp
 class HttpServer {
 public:
   HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, RequestHandler handler,
+             ServerOptions options = {});
+  /// Constructs a server whose handler may complete each request later, on the
+  /// engine thread (e.g. from a dojio completion callback).
+  HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, AsyncRequestHandler handler,
              ServerOptions options = {});
   ~HttpServer();
 

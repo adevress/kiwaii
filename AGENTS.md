@@ -17,6 +17,12 @@
  - dojio (the asynchronous io_uring runtime) is pulled with CMake FetchContent. When a
    sibling `../dojio` checkout exists it is reused as the FetchContent source directory,
    so the build also works offline; otherwise the pinned upstream repository is cloned.
+   Pass `-DKIWAII_EXTERNAL_DOJII=ON` to skip FetchContent for dojio and resolve it
+   through pkg-config instead (`pkg_check_modules(DOJIO IMPORTED_TARGET dojio)`);
+   fmt, doctest and nanobench are still fetched with FetchContent.
+ - `cmake --install` ships the public headers, the library and `kiwaii.pc`, which
+   declares `dojio` as a public requirement and `zlib`/`libssl`/`libcrypto` as
+   private ones (resolved by `pkg-config --static`).
  - HTTPS support needs OpenSSL (`find_package(OpenSSL)`); on a Nix system without a dev
    shell the headers/libraries are picked up from the store automatically.
  - Create build directory `mkdir -p build-agent`

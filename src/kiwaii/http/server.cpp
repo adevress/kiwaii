@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <memory_resource>
 #include <utility>
 
@@ -78,7 +79,7 @@ struct HttpServer::Core {
   /// Shared owner of a Core, captured by the accept callback.
   using Ptr = dojio::SharedValue<Core>;
 
-  Core(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, RequestHandler handler, ServerOptions options)
+  Core(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, AsyncRequestHandler handler, ServerOptions options)
       : reactor_(reactor), endpoint_(endpoint), handler_(std::move(handler)), options_(std::move(options)) {}
 
   /// Tears the server down: cancels the accept, shuts every connection down and
@@ -211,7 +212,7 @@ struct HttpServer::Core {
   dojio::RingEngine& reactor_;
   dojio::FileDescriptor listen_fd_{-1};
   dojio::Ipv4Endpoint endpoint_;
-  RequestHandler handler_;
+  AsyncRequestHandler handler_;
   ServerOptions options_;
   std::uint16_t port_ = 0;
   bool stopping_ = false;
@@ -255,6 +256,11 @@ struct HttpServer::Core::Conn {
                                            self->timer_id_ = dojio::k_invalid_operation_id;
                                            if (!r.has_value() || self->closed_) {
                                              return; // cancelled, or already closing
+                                           }
+                                           // a deferred response is being built: keep the connection alive
+                                           if (!self->pending_responses_.empty()) {
+                                             self->arm_timer(self);
+                                             return;
                                            }
                                            // idle for the whole timeout: close (after pending writes, if any)
                                            self->close_after_write_ = true;
@@ -350,6 +356,40 @@ struct HttpServer::Core::Conn {
     }
   }
 
+  /// One request whose response is not serialized yet. The request is kept so
+  /// the response can be framed (HEAD, version, keep-alive, compression) when
+  /// the handler completes it.
+  struct PendingResponse {
+    PendingResponse(Request req, std::pmr::memory_resource* resource)
+        : request(std::move(req)), response(resource) {}
+    Request request;
+    Response response;
+    bool ready = false;
+  };
+
+  /// Sends every response ready at the head of the queue, in order.
+  void flush_responses(const Ptr& self) {
+    if (closed_) {
+      return;
+    }
+    while (!pending_responses_.empty() && pending_responses_.front()->ready) {
+      auto pending = pending_responses_.front();
+      pending_responses_.pop_front();
+      std::string out;
+      server_->serialize_response(pending->request, pending->response, out);
+      queue_write(std::move(out));
+      if (!pending->request.keep_alive()) {
+        close_after_write_ = true;
+      }
+    }
+    kick_writer(self);
+    if (close_after_write_) {
+      maybe_shutdown(self);
+    } else {
+      arm_timer(self);
+    }
+  }
+
   void handle_request(const Ptr& self, Request req) {
     // decode a compressed request body (Content-Encoding, RFC 9110 section 8.4)
     if (const auto ce = req.header("content-encoding"); ce.has_value() && !ce->empty()) {
@@ -369,22 +409,34 @@ struct HttpServer::Core::Conn {
         req.headers.set("content-length", fmt::format("{}", req.body.size()));
       }
     }
-    Response res{server_->options_.resource};
-    res.version = req.version;
+    // The handler completes the request now or later through the responder;
+    // responses are serialized and sent strictly in request order.
+    auto pending = std::make_shared<PendingResponse>(std::move(req), server_->options_.resource);
+    pending_responses_.push_back(pending);
     try {
-      server_->handler_(req, res);
+      server_->handler_(pending->request, [self, pending](Response&& response) {
+        if (pending->ready) {
+          return; // a handler must complete a request only once
+        }
+        pending->response = std::move(response);
+        pending->ready = true;
+        if (self && !self->closed_) {
+          self->flush_responses(self);
+        }
+      });
     } catch (const std::exception& e) {
-      res = Response::make(Status::InternalServerError, fmt::format("internal server error: {}", e.what()));
+      if (!pending->ready) {
+        pending->response =
+            Response::make(Status::InternalServerError, fmt::format("internal server error: {}", e.what()));
+        pending->ready = true;
+      }
     } catch (...) {
-      res = Response::make(Status::InternalServerError, "internal server error");
+      if (!pending->ready) {
+        pending->response = Response::make(Status::InternalServerError, "internal server error");
+        pending->ready = true;
+      }
     }
-    std::string out;
-    server_->serialize_response(req, res, out);
-    queue_write(std::move(out));
-    if (!req.keep_alive()) {
-      close_after_write_ = true; // Connection: close was requested
-    }
-    kick_writer(self);
+    flush_responses(self);
   }
 
   void send_error(const Ptr& self, ParseError error) {
@@ -464,7 +516,7 @@ struct HttpServer::Core::Conn {
   // ---- shutdown -----------------------------------------------------------
 
   void maybe_shutdown(const Ptr& self) {
-    if (!send_in_flight_ && pending_writes_.empty()) {
+    if (!send_in_flight_ && pending_writes_.empty() && pending_responses_.empty()) {
       shutdown(self);
     }
   }
@@ -480,6 +532,7 @@ struct HttpServer::Core::Conn {
     }
     closed_ = true;
     cancel_timer();
+    pending_responses_.clear();
     if (recv_op_id_.value != 0) {
       server_->reactor_.cancel(recv_op_id_);
       recv_op_id_ = dojio::k_invalid_operation_id;
@@ -511,6 +564,7 @@ struct HttpServer::Core::Conn {
   RequestParser parser_;
   dojio::RegisteredBuffer read_buf_;
   std::deque<std::string> pending_writes_;
+  std::deque<std::shared_ptr<PendingResponse>> pending_responses_;
   std::string send_buf_;
   std::uint64_t send_offset_ = 0;
   bool send_in_flight_ = false;
@@ -582,6 +636,26 @@ HttpServer::Core::~Core() = default;
 // ---------------------------------------------------------------- HttpServer
 
 HttpServer::HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, RequestHandler handler,
+                       ServerOptions options)
+    : HttpServer(
+          reactor, endpoint,
+          [handler = std::move(handler), resource = options.resource](const Request& request,
+                                                                     RequestResponder respond) {
+            Response response{resource};
+            response.version = request.version;
+            try {
+              handler(request, response);
+            } catch (const std::exception& e) {
+              response = Response::make(Status::InternalServerError,
+                                        fmt::format("internal server error: {}", e.what()), {}, resource);
+            } catch (...) {
+              response = Response::make(Status::InternalServerError, "internal server error", {}, resource);
+            }
+            respond(std::move(response));
+          },
+          std::move(options)) {}
+
+HttpServer::HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, AsyncRequestHandler handler,
                        ServerOptions options)
     : core_(dojio::SharedValue<Core>::make(std::pmr::new_delete_resource(), reactor, endpoint, std::move(handler),
                                            std::move(options))) {}

@@ -18,7 +18,7 @@ function(kiwaii_add_library target_name)
     # (RingEngine, Result, FileDescriptor, Ipv4Endpoint, RegisteredBuffer). fmt
     # is used in header-only mode inside the library; zlib backs the content
     # codings.
-    target_link_libraries(${target_name} PUBLIC dojio ${LIB_PUBLIC_LIBS} ${KIWAII_COMMON_LINK_FLAGS})
+    target_link_libraries(${target_name} PUBLIC ${KIWAII_DOJIO_TARGET} ${LIB_PUBLIC_LIBS} ${KIWAII_COMMON_LINK_FLAGS})
     target_link_libraries(${target_name} PRIVATE fmt::fmt ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto ${LIB_PRIVATE_LIBS})
 
     target_compile_options(${target_name} PRIVATE ${KIWAII_COMMON_FLAGS})

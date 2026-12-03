@@ -1,0 +1,23 @@
+# relocatable prefix: this file lives in <prefix>/<libdir>/pkgconfig
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: kiwaii
+Description: Asynchronous HTTP/1.1 server and client built on the dojio io_uring runtime
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir}
+Libs: -L${libdir} -lkiwaii
+
+# dojio is part of the public API: the kiwaii headers include <dojio/...> and
+# <tl/expected.hpp>, which dojio installs next to its own headers. It is always
+# needed, whether kiwaii is linked statically or dynamically.
+Requires: dojio
+
+# implementation-only dependencies, resolved through pkg-config. They are only
+# added by `pkg-config --static`, which is what linking the static libkiwaii.a
+# needs: the archive leaves deflate/inflate and the OpenSSL symbols to the final
+# link. A shared consumer would get them through their DT_NEEDED entries and can
+# use `pkg-config --libs` instead.
+Requires.private: zlib libssl libcrypto

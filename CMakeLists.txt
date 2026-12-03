@@ -3,9 +3,11 @@ project(kiwaii VERSION 0.1.0 LANGUAGES CXX)
 
 include(CTest)
 include(FetchContent)
+include(GNUInstallDirs)
 
 option(KIWAII_SANITIZER "Enable the sanitizer for testing and debug" OFF)
 option(KIWAII_LTO_OPT "Enable LTO optimization" ON)
+option(KIWAII_EXTERNAL_DOJII "Resolve dojio through pkg-config instead of FetchContent" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -76,33 +78,71 @@ endif()
 ##
 ## dojio dependency: the asynchronous io_uring runtime kiwaii is built on.
 ##
-## dojio is pulled with FetchContent. When a sibling ../dojio checkout exists it
-## is reused as the FetchContent source directory (the standard
+## By default dojio is pulled with FetchContent. When a sibling ../dojio checkout
+## exists it is reused as the FetchContent source directory (the standard
 ## FETCHCONTENT_SOURCE_DIR_<NAME> override), which also lets the build run
 ## offline. Otherwise the pinned upstream repository is cloned.
 ##
+## With -DKIWAII_EXTERNAL_DOJII=ON dojio is resolved through pkg-config
+## (dojio.pc) instead, so an already installed dojio is used and nothing is
+## fetched or built for it. fmt, doctest and nanobench keep using FetchContent:
+## dojio does not export them (it embeds fmt header-only), yet kiwaii and its
+## tests/benchmarks need their targets.
+##
 
-set(KIWAII_DOJIO_REPOSITORY "https://github.com/radiostreams/dojio.git" CACHE STRING "dojio git repository")
-# pinned to the latest dojio main (override with -DKIWAII_DOJIO_TAG=main for a rolling build)
-set(KIWAII_DOJIO_TAG "af71d1b31d5ac776011ac86de5a2de25b9ee0a5b" CACHE STRING "dojio git tag / commit")
+if(KIWAII_EXTERNAL_DOJII)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(DOJIO REQUIRED IMPORTED_TARGET dojio)
+    set(KIWAII_DOJIO_TARGET PkgConfig::DOJIO)
+else()
+    set(KIWAII_DOJIO_REPOSITORY "https://github.com/radiostreams/dojio.git" CACHE STRING "dojio git repository")
+    # pinned to the latest dojio main (override with -DKIWAII_DOJIO_TAG=main for a rolling build)
+    set(KIWAII_DOJIO_TAG "af71d1b31d5ac776011ac86de5a2de25b9ee0a5b" CACHE STRING "dojio git tag / commit")
 
-if(EXISTS "${PROJECT_SOURCE_DIR}/../dojio/CMakeLists.txt")
-set(FETCHCONTENT_SOURCE_DIR_DOJIO "${PROJECT_SOURCE_DIR}/../dojio" CACHE PATH "dojio source tree" FORCE)
+    if(EXISTS "${PROJECT_SOURCE_DIR}/../dojio/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_DOJIO "${PROJECT_SOURCE_DIR}/../dojio" CACHE PATH "dojio source tree" FORCE)
+    endif()
+
+    FetchContent_Declare(dojio
+        GIT_REPOSITORY "${KIWAII_DOJIO_REPOSITORY}"
+        GIT_TAG "${KIWAII_DOJIO_TAG}"
+    )
+
+    set(KIWAII_DOJIO_TARGET dojio)
 endif()
 
-FetchContent_Declare(dojio
-    GIT_REPOSITORY "${KIWAII_DOJIO_REPOSITORY}"
-    GIT_TAG "${KIWAII_DOJIO_TAG}"
-)
-
-# reuse dojio's already-fetched dependencies when they are present, so a build
-# next to a configured ../dojio checkout also configures offline
+# reuse dojio's already-fetched dependency sources when they are present, so a
+# build next to a configured ../dojio checkout also configures offline
 set(_kiwaii_dojio_deps "${PROJECT_SOURCE_DIR}/../dojio/build-agent/_deps")
 if(EXISTS "${_kiwaii_dojio_deps}/fmt-src/CMakeLists.txt")
 set(FETCHCONTENT_SOURCE_DIR_FMT "${_kiwaii_dojio_deps}/fmt-src" CACHE PATH "fmt sources" FORCE)
 set(FETCHCONTENT_SOURCE_DIR_DOCTEST "${_kiwaii_dojio_deps}/doctest-src" CACHE PATH "doctest sources" FORCE)
 set(FETCHCONTENT_SOURCE_DIR_NANOBENCH "${_kiwaii_dojio_deps}/nanobench-src" CACHE PATH "nanobench sources" FORCE)
 set(FETCHCONTENT_SOURCE_DIR_TL_EXPECTED "${_kiwaii_dojio_deps}/tl_expected-src" CACHE PATH "tl::expected sources" FORCE)
+endif()
+
+# fmt, doctest and nanobench are header-only build/test tools. dojio fetches
+# them when it is built; with an external dojio kiwaii fetches them itself
+# (same versions as ../dojio/external/CMakeLists.txt).
+if(KIWAII_EXTERNAL_DOJII)
+    set(FMT_INSTALL OFF CACHE BOOL "do not install fmt with kiwaii" FORCE)
+    set(FMT_TEST OFF CACHE BOOL "disable fmt tests" FORCE)
+    FetchContent_Declare(fmt
+        GIT_REPOSITORY https://github.com/fmtlib/fmt.git
+        GIT_TAG 12.1.0
+    )
+
+    set(DOCTEST_NO_INSTALL ON CACHE BOOL "do not install doctest with kiwaii" FORCE)
+    FetchContent_Declare(doctest
+        GIT_REPOSITORY https://github.com/onqtam/doctest.git
+        GIT_TAG master
+    )
+
+    FetchContent_Declare(nanobench
+        GIT_REPOSITORY https://github.com/martinus/nanobench.git
+        GIT_TAG v4.3.11
+        GIT_SHALLOW TRUE
+    )
 endif()
 
 ##
@@ -122,7 +162,35 @@ FetchContent_Declare(cxxopts
     GIT_SHALLOW TRUE
 )
 
-FetchContent_MakeAvailable(dojio cxxopts)
+if(KIWAII_EXTERNAL_DOJII)
+    FetchContent_MakeAvailable(fmt doctest nanobench cxxopts)
+    # dojio embeds fmt header-only; keep kiwaii's own fmt use header-only too so
+    # the installed library stays self-contained and needs no libfmt at link time
+    target_compile_definitions(fmt INTERFACE FMT_HEADER_ONLY)
+else()
+    FetchContent_MakeAvailable(dojio cxxopts)
+endif()
 
 add_subdirectory(src)
 add_subdirectory(demo)
+
+##
+## install: public headers, library and pkg-config
+##
+## kiwaii ships pkg-config metadata only (like dojio). The .pc separates the
+## public dependency (dojio, pulled in by the public headers) from the private
+## ones (zlib and OpenSSL): `pkg-config --static --libs kiwaii` adds the
+## libraries the static libkiwaii.a needs, while plain `pkg-config --libs`
+## would be enough for a shared build.
+##
+
+install(TARGETS kiwaii
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+configure_file(kiwaii.pc.in ${CMAKE_CURRENT_BINARY_DIR}/kiwaii.pc @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/kiwaii.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
