@@ -111,7 +111,7 @@ dojio::Result<ResolvConf> load_resolv_conf(std::string_view path) {
   if (fd < 0) {
     return tl::unexpected(dojio::IoError{-ENOENT});
   }
-  struct stat info{};
+  struct stat info {};
   if (::fstat(fd, &info) != 0 || info.st_size < 0) {
     ::close(fd);
     return tl::unexpected(dojio::IoError{-EIO});

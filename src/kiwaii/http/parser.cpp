@@ -143,7 +143,8 @@ ParseError parse_header_line(std::string_view line, Headers& headers) {
       return ParseError::BadHeader;
     }
   }
-  headers.add(std::string{name}, std::string{value});
+  // append: the parser preserves repeated fields, they are meaningful on the wire
+  headers.append(std::string{name}, std::string{value});
   return ParseError::None;
 }
 
