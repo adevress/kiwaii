@@ -84,7 +84,7 @@ endif()
 
 set(KIWAII_DOJIO_REPOSITORY "https://github.com/radiostreams/dojio.git" CACHE STRING "dojio git repository")
 # pinned to the latest dojio main (override with -DKIWAII_DOJIO_TAG=main for a rolling build)
-set(KIWAII_DOJIO_TAG "339796f9721071d574b18157f9720f4339b69639" CACHE STRING "dojio git tag / commit")
+set(KIWAII_DOJIO_TAG "af71d1b31d5ac776011ac86de5a2de25b9ee0a5b" CACHE STRING "dojio git tag / commit")
 
 if(EXISTS "${PROJECT_SOURCE_DIR}/../dojio/CMakeLists.txt")
 set(FETCHCONTENT_SOURCE_DIR_DOJIO "${PROJECT_SOURCE_DIR}/../dojio" CACHE PATH "dojio source tree" FORCE)

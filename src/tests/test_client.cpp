@@ -49,11 +49,11 @@ TEST_CASE("client: GET with a Content-Length response") {
   ClientRun run;
   http::HttpClient client{*run.reactor};
   client.connect(dojio::Ipv4Endpoint::loopback(raw.port),
-                 [&](dojio::Result<void> r) { run.connected = r.has_value(); });
+                 [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/hello")),
-                 [&](dojio::Result<http::Response> r) {
-                   run.result = r;
-                   run.reactor->request_stop();
+                 [run_ptr = &run](dojio::Result<http::Response> r) {
+                   run_ptr->result = r;
+                   run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.connected);
@@ -77,11 +77,11 @@ TEST_CASE("client: chunked response is decoded") {
   ClientRun run;
   http::HttpClient client{*run.reactor};
   client.connect(dojio::Ipv4Endpoint::loopback(raw.port),
-                 [&](dojio::Result<void> r) { run.connected = r.has_value(); });
+                 [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/")),
-                 [&](dojio::Result<http::Response> r) {
-                   run.result = r;
-                   run.reactor->request_stop();
+                 [run_ptr = &run](dojio::Result<http::Response> r) {
+                   run_ptr->result = r;
+                   run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
@@ -106,11 +106,11 @@ TEST_CASE("client: gzip response is transparently decoded") {
   ClientRun run;
   http::HttpClient client{*run.reactor}; // compression on by default
   client.connect(dojio::Ipv4Endpoint::loopback(raw.port),
-                 [&](dojio::Result<void> r) { run.connected = r.has_value(); });
+                 [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/")),
-                 [&](dojio::Result<http::Response> r) {
-                   run.result = r;
-                   run.reactor->request_stop();
+                 [run_ptr = &run](dojio::Result<http::Response> r) {
+                   run_ptr->result = r;
+                   run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
@@ -131,11 +131,11 @@ TEST_CASE("client: read-until-close response completes at EOF") {
   ClientRun run;
   http::HttpClient client{*run.reactor};
   client.connect(dojio::Ipv4Endpoint::loopback(raw.port),
-                 [&](dojio::Result<void> r) { run.connected = r.has_value(); });
+                 [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/")),
-                 [&](dojio::Result<http::Response> r) {
-                   run.result = r;
-                   run.reactor->request_stop();
+                 [run_ptr = &run](dojio::Result<http::Response> r) {
+                   run_ptr->result = r;
+                   run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
@@ -173,15 +173,15 @@ TEST_CASE("client: pipelined requests are answered in order") {
   http::HttpClient client{*run.reactor};
   std::vector<std::string> bodies;
   client.connect(dojio::Ipv4Endpoint::loopback(raw.port),
-                 [&](dojio::Result<void> r) { run.connected = r.has_value(); });
+                 [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   for (int i = 0; i < 3; i += 1) {
     client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/r" + std::to_string(i))),
-                   [&](dojio::Result<http::Response> r) {
+                   [bodies_ptr = &bodies, run_ptr = &run](dojio::Result<http::Response> r) {
                      if (r.has_value()) {
-                       bodies.push_back(std::string{r->body});
+                       bodies_ptr->push_back(std::string{r->body});
                      }
-                     if (bodies.size() == 3) {
-                       run.reactor->request_stop();
+                     if (bodies_ptr->size() == 3) {
+                       run_ptr->reactor->request_stop();
                      }
                    });
   }
@@ -205,11 +205,11 @@ TEST_CASE("client: request defaults are sent on the wire") {
   ClientRun run;
   http::HttpClient client{*run.reactor};
   client.connect(dojio::Ipv4Endpoint::loopback(raw.port),
-                 [&](dojio::Result<void> r) { run.connected = r.has_value(); });
+                 [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   http::Request req = http::make_request(http::Method::Post, loopback_url(raw.port, "/submit?x=1"), "data");
-  client.request(std::move(req), [&](dojio::Result<http::Response> r) {
-    run.result = r;
-    run.reactor->request_stop();
+  client.request(std::move(req), [run_ptr = &run](dojio::Result<http::Response> r) {
+    run_ptr->result = r;
+    run_ptr->reactor->request_stop();
   });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
@@ -246,11 +246,11 @@ TEST_CASE("client: HEAD response has no body") {
   ClientRun run;
   http::HttpClient client{*run.reactor};
   client.connect(dojio::Ipv4Endpoint::loopback(raw.port),
-                 [&](dojio::Result<void> r) { run.connected = r.has_value(); });
+                 [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Head, loopback_url(raw.port, "/hello")),
-                 [&](dojio::Result<http::Response> r) {
-                   run.result = r;
-                   run.reactor->request_stop();
+                 [run_ptr = &run](dojio::Result<http::Response> r) {
+                   run_ptr->result = r;
+                   run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
@@ -272,11 +272,11 @@ TEST_CASE("client: request fails with ETIMEDOUT when the server never responds")
   options.timeout = std::chrono::milliseconds{300};
   http::HttpClient client{*run.reactor, options};
   client.connect(dojio::Ipv4Endpoint::loopback(raw.port),
-                 [&](dojio::Result<void> r) { run.connected = r.has_value(); });
+                 [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   client.request(http::make_request(http::Method::Get, loopback_url(raw.port, "/slow")),
-                 [&](dojio::Result<http::Response> r) {
-                   run.result = r;
-                   run.reactor->request_stop();
+                 [run_ptr = &run](dojio::Result<http::Response> r) {
+                   run_ptr->result = r;
+                   run_ptr->reactor->request_stop();
                  });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.connected);
@@ -296,12 +296,12 @@ TEST_CASE("client: connect failure is reported") {
   raw.stop(); // listener closed: connect should fail
   ClientRun run;
   http::HttpClient client{*run.reactor};
-  client.connect(dojio::Ipv4Endpoint::loopback(port), [&](dojio::Result<void> r) {
-    run.connected = r.has_value();
+  client.connect(dojio::Ipv4Endpoint::loopback(port), [run_ptr = &run](dojio::Result<void> r) {
+    run_ptr->connected = r.has_value();
     if (!r.has_value()) {
-      run.result = dojio::Result<http::Response>{tl::unexpected(r.error())};
+      run_ptr->result = dojio::Result<http::Response>{tl::unexpected(r.error())};
     }
-    run.reactor->request_stop();
+    run_ptr->reactor->request_stop();
   });
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   CHECK_FALSE(run.connected);
@@ -351,18 +351,18 @@ TEST_CASE("client: end-to-end against the kiwaii server") {
   ClientRun run;
   http::HttpClient client{*run.reactor};
   client.connect(dojio::Ipv4Endpoint::loopback(srv.port),
-                 [&](dojio::Result<void> r) { run.connected = r.has_value(); });
+                 [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
 
   std::optional<dojio::Result<http::Response>> get_result;
   std::optional<dojio::Result<http::Response>> post_result;
   std::optional<dojio::Result<http::Response>> big_result;
   std::uint64_t done = 0;
-  auto on_resp = [&](std::optional<dojio::Result<http::Response>>& slot) {
-    return [&](dojio::Result<http::Response> r) {
-      slot = r;
-      done += 1;
-      if (done == 3) {
-        run.reactor->request_stop();
+  auto on_resp = [run_ptr = &run, done_ptr = &done](std::optional<dojio::Result<http::Response>>& slot) {
+    return [slot_ptr = &slot, run_ptr, done_ptr](dojio::Result<http::Response> r) {
+      *slot_ptr = r;
+      *done_ptr += 1;
+      if (*done_ptr == 3) {
+        run_ptr->reactor->request_stop();
       }
     };
   };

@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/memory_pool.hpp>
 #include <dojio/ring_engine.hpp>
@@ -72,7 +73,9 @@ struct ServerOptions {
 };
 
 /// Called synchronously (on the engine thread) for each complete request;
-/// fills the response. Exceptions are caught and answered with 500.
+/// fills the response. Exceptions are caught and answered with 500. The
+/// type-erased handler is an API convenience: every callback handed to dojio is
+/// a concrete lambda (dojio rule #4).
 using RequestHandler = std::function<void(const Request& request, Response& response)>;
 
 /// Asynchronous HTTP/1.1 server on top of a dojio::RingEngine.
@@ -94,32 +97,18 @@ public:
   /// is reported through fmt on stderr).
   [[nodiscard]] bool start();
   /// Actual bound port (useful when constructed with port 0).
-  [[nodiscard]] std::uint16_t port() const { return port_; }
+  [[nodiscard]] std::uint16_t port() const;
   /// Stops the accept loop and interrupts the engine; call from the engine
   /// thread (e.g. from inside a handler).
   void stop();
 
 private:
-  struct Conn;
+  /// Server internals (accept loop, registered pool, live connections). It is
+  /// held through a dojio::SharedValue so the accept callback can capture the
+  /// server by value (dojio rule #1/#2) instead of a bare `this`.
+  struct Core;
 
-  void arm_accept();
-  void remove_conn(const std::shared_ptr<Conn>& conn);
-  /// Serializes res as a wire-format response to req (compression, automatic
-  /// Date/Server/Content-Length/Connection headers, HEAD handling).
-  void serialize_response(const Request& req, Response& res, std::string& out);
-
-  dojio::RingEngine& reactor_;
-  dojio::FileDescriptor listen_fd_{-1};
-  dojio::Ipv4Endpoint endpoint_;
-  RequestHandler handler_;
-  ServerOptions options_;
-  std::uint16_t port_ = 0;
-  bool stopping_ = false;
-  std::optional<dojio::RegisteredMemoryPool> pool_;
-  dojio::OperationId accept_op_id_{dojio::k_invalid_operation_id};
-  std::vector<std::shared_ptr<Conn>> conns_;
-
-  friend struct Conn;
+  dojio::SharedValue<Core> core_;
 };
 
 } // namespace kiwaii::http

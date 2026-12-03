@@ -11,9 +11,12 @@
 
 #include <cstdint>
 #include <memory>
+#include <memory_resource>
 #include <span>
 #include <string>
 #include <string_view>
+
+#include <dojio/dojio_memory.hpp>
 
 #include <tl/expected.hpp>
 
@@ -29,7 +32,9 @@ public:
   /// verify_peer = false disables certificate verification entirely (the peer
   /// certificate, including a self-signed one, is accepted); the trust store is
   /// then not loaded.
-  static std::shared_ptr<Context> create(std::string_view ca_file = {}, bool verify_peer = true);
+  /// The shared context is returned through a dojio::SharedValue (dojio rule #2),
+  /// the non-atomic shared owner dojio recommends over std::shared_ptr.
+  static dojio::SharedValue<Context> create(std::string_view ca_file = {}, bool verify_peer = true);
 
   ~Context();
   Context(const Context&) = delete;
@@ -45,8 +50,11 @@ public:
   /// True when this context verifies the peer certificate.
   [[nodiscard]] bool verify_peer() const;
 
-private:
+  /// Adopts a configured implementation. Public so dojio::SharedValue can
+  /// construct the context; not meant to be called directly.
   explicit Context(std::unique_ptr<Impl> impl);
+
+private:
   std::unique_ptr<Impl> impl_;
 };
 

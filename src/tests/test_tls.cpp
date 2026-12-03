@@ -198,17 +198,19 @@ TEST_CASE("https client: TLS GET against a local server") {
 
   bool connected = false;
   std::optional<dojio::Result<http::Response>> result;
-  client.connect(dojio::Ipv4Endpoint::loopback(server.port), [&](dojio::Result<void> r) {
-    connected = r.has_value();
-    if (!r.has_value()) {
-      result = dojio::Result<http::Response>{tl::unexpected(r.error())};
-      engine->request_stop();
-    }
-  });
-  client.request(http::make_request(http::Method::Get, url), [&](dojio::Result<http::Response> r) {
-    result = std::move(r);
-    engine->request_stop();
-  });
+  client.connect(dojio::Ipv4Endpoint::loopback(server.port),
+                 [connected_ptr = &connected, result_ptr = &result, engine_ptr = engine.get()](dojio::Result<void> r) {
+                   *connected_ptr = r.has_value();
+                   if (!r.has_value()) {
+                     *result_ptr = dojio::Result<http::Response>{tl::unexpected(r.error())};
+                     engine_ptr->request_stop();
+                   }
+                 });
+  client.request(http::make_request(http::Method::Get, url),
+                 [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<http::Response> r) {
+                   *result_ptr = std::move(r);
+                   engine_ptr->request_stop();
+                 });
   engine->process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(connected);
@@ -242,17 +244,19 @@ TEST_CASE("https client: verify_peer=false accepts a self-signed certificate") {
 
   bool connected = false;
   std::optional<dojio::Result<http::Response>> result;
-  client.connect(dojio::Ipv4Endpoint::loopback(server.port), [&](dojio::Result<void> r) {
-    connected = r.has_value();
-    if (!r.has_value()) {
-      result = dojio::Result<http::Response>{tl::unexpected(r.error())};
-      engine->request_stop();
-    }
-  });
-  client.request(http::make_request(http::Method::Get, url), [&](dojio::Result<http::Response> r) {
-    result = std::move(r);
-    engine->request_stop();
-  });
+  client.connect(dojio::Ipv4Endpoint::loopback(server.port),
+                 [connected_ptr = &connected, result_ptr = &result, engine_ptr = engine.get()](dojio::Result<void> r) {
+                   *connected_ptr = r.has_value();
+                   if (!r.has_value()) {
+                     *result_ptr = dojio::Result<http::Response>{tl::unexpected(r.error())};
+                     engine_ptr->request_stop();
+                   }
+                 });
+  client.request(http::make_request(http::Method::Get, url),
+                 [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<http::Response> r) {
+                   *result_ptr = std::move(r);
+                   engine_ptr->request_stop();
+                 });
   engine->process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(connected);
@@ -280,11 +284,13 @@ TEST_CASE("https client: a host name mismatch fails the handshake") {
 
   bool connected = true;
   std::optional<dojio::Result<void>> connect_result;
-  client.connect(dojio::Ipv4Endpoint::loopback(server.port), [&](dojio::Result<void> r) {
-    connected = r.has_value();
-    connect_result = std::move(r);
-    engine->request_stop();
-  });
+  client.connect(dojio::Ipv4Endpoint::loopback(server.port),
+                 [connected_ptr = &connected, connect_result_ptr = &connect_result,
+                  engine_ptr = engine.get()](dojio::Result<void> r) {
+                   *connected_ptr = r.has_value();
+                   *connect_result_ptr = std::move(r);
+                   engine_ptr->request_stop();
+                 });
   engine->process(dojio::RingEngine::ProcessMode::Forever);
 
   CHECK_FALSE(connected);

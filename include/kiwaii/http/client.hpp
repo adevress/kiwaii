@@ -18,6 +18,7 @@
 #include <memory_resource>
 #include <string>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/socket.hpp>
@@ -70,6 +71,9 @@ struct ClientOptions {
 /// the request callbacks in request order.
 class HttpClient {
 public:
+  // The user-facing callbacks are type-erased with std::function at the API
+  // boundary; the reactor itself is only ever handed concrete lambdas (dojio
+  // rule #4: pass the lambda straight to submit).
   using ConnectCallback = std::function<void(dojio::Result<void>)>;
   using RequestCallback = std::function<void(dojio::Result<Response>)>;
 
@@ -94,7 +98,9 @@ public:
 
 private:
   struct State;
-  std::shared_ptr<State> state_;
+  // dojio::SharedValue (not std::shared_ptr) shares the connection state between
+  // the reactor callbacks: a non-atomic, single-allocation shared owner.
+  dojio::SharedValue<State> state_;
 };
 
 /// Builds a request for a parsed URL: sets method, target (path?query) and the

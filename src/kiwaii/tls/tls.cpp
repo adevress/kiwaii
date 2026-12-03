@@ -84,11 +84,11 @@ Context::Impl& Context::impl() const {
 
 bool Context::verify_peer() const { return impl_ != nullptr && impl_->verify_peer; }
 
-std::shared_ptr<Context> Context::create(std::string_view ca_file, bool verify_peer) {
+dojio::SharedValue<Context> Context::create(std::string_view ca_file, bool verify_peer) {
   auto impl = std::make_unique<Impl>();
   impl->ctx = SSL_CTX_new(TLS_client_method()); // C API boundary
   if (impl->ctx == nullptr) {
-    return nullptr;
+    return {};
   }
   impl->verify_peer = verify_peer;
   // modern protocol floor
@@ -97,7 +97,7 @@ std::shared_ptr<Context> Context::create(std::string_view ca_file, bool verify_p
   if (!verify_peer) {
     // accept any peer certificate, self-signed included (curl -k / --insecure)
     SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_NONE, nullptr); // C API boundary
-    return std::shared_ptr<Context>(new Context(std::move(impl)));
+    return dojio::SharedValue<Context>::make(std::pmr::new_delete_resource(), std::move(impl));
   }
   SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_PEER, nullptr); // C API boundary
   const bool trust_loaded = ca_file.empty()
@@ -107,9 +107,9 @@ std::shared_ptr<Context> Context::create(std::string_view ca_file, bool verify_p
     // no usable trust store: sessions would fail verification, which is safer
     // than silently trusting anything, but the context itself is unusable
     SSL_CTX_free(impl->ctx); // C API boundary
-    return nullptr;
+    return {};
   }
-  return std::shared_ptr<Context>(new Context(std::move(impl)));
+  return dojio::SharedValue<Context>::make(std::pmr::new_delete_resource(), std::move(impl));
 }
 
 Session::Session(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}

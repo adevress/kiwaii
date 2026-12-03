@@ -41,7 +41,8 @@ struct ResolverOptions {
 };
 
 /// Result of a successful resolve: the answer records (A / AAAA / CNAME / TXT
-/// or raw rdata for other types).
+/// or raw rdata for other types). std::function type-erases the public callback;
+/// the dojio submissions themselves always take concrete lambdas (rule #4).
 using ResolveCallback = std::function<void(dojio::Result<std::vector<ResourceRecord>>)>;
 
 /// Asynchronous DNS resolver.

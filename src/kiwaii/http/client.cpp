@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <deque>
+#include <memory_resource>
 #include <span>
 #include <utility>
 
@@ -15,14 +16,19 @@
 
 namespace kiwaii::http {
 
-/// Shared connection state; every reactor callback holds a shared_ptr to it,
-/// so the state outlives the HttpClient handle itself.
+/// Shared connection state; every reactor callback holds a dojio::SharedValue to
+/// it, so the state outlives the HttpClient handle itself. dojio::SharedValue is
+/// the non-atomic, single-allocation shared owner dojio recommends over
+/// std::shared_ptr between callbacks.
 ///
 /// When TLS is enabled the socket carries ciphertext only: received bytes are
 /// fed to a kiwaii::tls::Session and decrypted into the HTTP parser, and the
 /// outgoing HTTP bytes are encrypted before hitting the socket. The whole TLS
 /// exchange (handshake included) is driven by the same non-blocking ops.
-struct HttpClient::State : std::enable_shared_from_this<State> {
+struct HttpClient::State {
+  /// Shared owner of a State; a copy is captured by every reactor callback.
+  using Ptr = dojio::SharedValue<State>;
+
   State(dojio::RingEngine& reactor, ClientOptions options)
       : reactor_(reactor), options_(std::move(options)),
         parser_(options_.max_header_size, options_.max_body_size, options_.resource),
@@ -40,13 +46,12 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
 
   // ---- timers -------------------------------------------------------------
 
-  void arm_timer() {
+  void arm_timer(const Ptr& self) {
     if (options_.timeout.count() <= 0 || timer_id_.value != 0) {
       return;
     }
     timer_generation_ += 1;
     const std::uint64_t generation = timer_generation_;
-    auto self = shared_from_this();
     timer_id_ = reactor_.submit(dojio::Timer{options_.timeout},
                                 [self, generation](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> r) {
                                   // a stale cancellation must not clear the id of a freshly armed timer
@@ -71,7 +76,7 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
 
   // ---- connection ---------------------------------------------------------
 
-  void on_connect(dojio::Result<dojio::ConnectResult> r) {
+  void on_connect(const Ptr& self, dojio::Result<dojio::ConnectResult> r) {
     cancel_timer();
     if (!r.has_value()) {
       connecting_ = false;
@@ -87,7 +92,7 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
       return;
     }
     if (options_.tls) {
-      if (!start_tls()) {
+      if (!start_tls(self)) {
         tls_fail_connect(dojio::ErrorCode{dojio::IoError{-EIO}});
       }
       return; // the connect callback fires once the handshake completes
@@ -98,13 +103,13 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     if (cb) {
       cb(dojio::Result<void>{});
     }
-    do_read();
-    kick_writer(); // flush requests queued while connecting
+    do_read(self);
+    kick_writer(self); // flush requests queued while connecting
   }
 
   // ---- TLS ----------------------------------------------------------------
 
-  bool start_tls() {
+  bool start_tls(const Ptr& self) {
     if (options_.server_name.empty()) {
       return false;
     }
@@ -117,11 +122,11 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
       return false;
     }
     tls_ = std::move(*session);
-    tls_handshake_step();
+    tls_handshake_step(self);
     return true;
   }
 
-  void tls_handshake_step() {
+  void tls_handshake_step(const Ptr& self) {
     if (closed_) {
       return;
     }
@@ -141,20 +146,20 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
           cb(dojio::Result<void>{});
         }
       }
-      do_read();
-      kick_writer();
+      do_read(self);
+      kick_writer(self);
       return;
     case tls::Session::Status::WantWrite:
-      tls_flush_handshake();
+      tls_flush_handshake(self);
       return;
     case tls::Session::Status::WantRead:
       // the handshake may want to read while it still has bytes to send (the
       // ClientHello): flush them before waiting for the server
       if (tls_->pending_output() > 0) {
-        tls_flush_handshake();
+        tls_flush_handshake(self);
         return;
       }
-      tls_read_handshake();
+      tls_read_handshake(self);
       return;
     default:
       tls_fail_connect(dojio::ErrorCode{dojio::IoError{-EIO}});
@@ -162,10 +167,10 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     }
   }
 
-  void tls_flush_handshake() {
+  void tls_flush_handshake(const Ptr& self) {
     const std::uint64_t pending = tls_->pending_output();
     if (pending == 0) {
-      tls_handshake_step();
+      tls_handshake_step(self);
       return;
     }
     tls_out_buf_.resize(static_cast<std::size_t>(pending));
@@ -174,23 +179,23 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     tls_out_buf_.resize(static_cast<std::size_t>(drained));
     tls_out_offset_ = 0;
     if (tls_out_buf_.empty()) {
-      tls_handshake_step();
+      tls_handshake_step(self);
       return;
     }
     send_in_flight_ = true;
     send_purpose_ = SendPurpose::Handshake;
-    submit_socket_send();
+    submit_socket_send(self);
   }
 
-  void tls_read_handshake() {
+  void tls_read_handshake(const Ptr& self) {
     if (recv_in_flight_) {
       return;
     }
     recv_in_flight_ = true;
     read_purpose_ = ReadPurpose::Handshake;
-    arm_timer();
+    arm_timer(self);
     socket_buf_.resize(static_cast<std::size_t>(options_.read_buffer_size));
-    submit_socket_recv();
+    submit_socket_recv(self);
   }
 
   /// Fails the connect (handshake failure) and tears the connection down.
@@ -204,17 +209,16 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     shutdown();
   }
 
-  void submit_socket_send() {
+  void submit_socket_send(const Ptr& self) {
     const std::string_view view{tls_out_buf_.data() + static_cast<std::size_t>(tls_out_offset_),
                                 tls_out_buf_.size() - static_cast<std::size_t>(tls_out_offset_)};
-    auto self = shared_from_this();
     send_op_id_ = reactor_.submit(dojio::send(fd_, view),
                                   [self](dojio::RingEngine&, dojio::Result<dojio::SendResult<std::string_view>> r) {
-                                    self->on_socket_send(std::move(r));
+                                    self->on_socket_send(self, std::move(r));
                                   });
   }
 
-  void on_socket_send(dojio::Result<dojio::SendResult<std::string_view>> r) {
+  void on_socket_send(const Ptr& self, dojio::Result<dojio::SendResult<std::string_view>> r) {
     send_in_flight_ = false;
     send_op_id_ = dojio::k_invalid_operation_id;
     if (closed_) {
@@ -229,38 +233,37 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     tls_out_offset_ += r->size;
     if (tls_out_offset_ < static_cast<std::uint64_t>(tls_out_buf_.size())) {
       send_in_flight_ = true;
-      submit_socket_send(); // partial ciphertext write
+      submit_socket_send(self); // partial ciphertext write
       return;
     }
     tls_out_buf_.clear();
     tls_out_offset_ = 0;
     if (send_purpose_ == SendPurpose::Handshake) {
-      tls_handshake_step();
+      tls_handshake_step(self);
       return;
     }
     if (resume_read_after_flush_) {
       resume_read_after_flush_ = false;
-      tls_drain_plaintext();
+      tls_drain_plaintext(self);
       return;
     }
     if (write_busy_) {
       if (send_offset_ < static_cast<std::uint64_t>(send_buf_.size())) {
-        tls_encrypt_and_send();
+        tls_encrypt_and_send(self);
         return;
       }
-      finish_app_send();
+      finish_app_send(self);
     }
   }
 
-  void submit_socket_recv() {
-    auto self = shared_from_this();
+  void submit_socket_recv(const Ptr& self) {
     recv_op_id_ = reactor_.submit(dojio::recv(fd_, std::move(socket_buf_)),
                                   [self](dojio::RingEngine&, dojio::Result<dojio::RecvResult<std::string>> r) {
-                                    self->on_socket_recv(std::move(r));
+                                    self->on_socket_recv(self, std::move(r));
                                   });
   }
 
-  void on_socket_recv(dojio::Result<dojio::RecvResult<std::string>> r) {
+  void on_socket_recv(const Ptr& self, dojio::Result<dojio::RecvResult<std::string>> r) {
     recv_in_flight_ = false;
     recv_op_id_ = dojio::k_invalid_operation_id;
     if (closed_) {
@@ -285,15 +288,15 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
                                                   static_cast<std::size_t>(r->size));
     tls_->feed(bytes);
     if (read_purpose_ == ReadPurpose::Handshake) {
-      tls_handshake_step();
+      tls_handshake_step(self);
       return;
     }
-    tls_drain_plaintext();
+    tls_drain_plaintext(self);
   }
 
   /// Decrypts all buffered plaintext into the HTTP parser; when the TLS layer
   /// needs more ciphertext, submits the next socket recv.
-  void tls_drain_plaintext() {
+  void tls_drain_plaintext(const Ptr& self) {
     cancel_timer();
     if (tls_plain_buf_.size() != static_cast<std::size_t>(options_.read_buffer_size)) {
       tls_plain_buf_.resize(static_cast<std::size_t>(options_.read_buffer_size));
@@ -303,7 +306,8 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
       const auto status = tls_->read(
           std::span<std::byte>(reinterpret_cast<std::byte*>(tls_plain_buf_.data()), tls_plain_buf_.size()), n);
       if (n > 0) {
-        feed(std::string_view{tls_plain_buf_.data(), static_cast<std::size_t>(n)}); // the parser copies what it keeps
+        feed(self,
+             std::string_view{tls_plain_buf_.data(), static_cast<std::size_t>(n)}); // the parser copies what it keeps
         if (closed_) {
           return;
         }
@@ -315,7 +319,7 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
             shutdown();
             return;
           }
-          do_read();
+          do_read(self);
           return;
         }
         break; // more plaintext may be buffered: decrypt again
@@ -324,12 +328,12 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
           shutdown();
           return;
         }
-        do_read();
+        do_read(self);
         return;
       case tls::Session::Status::WantWrite:
         // a TLS 1.3 key update: flush the control records, then resume reading
         resume_read_after_flush_ = true;
-        tls_flush_output();
+        tls_flush_output(self);
         return;
       case tls::Session::Status::Closed:
         on_eof();
@@ -343,12 +347,12 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
   }
 
   /// Encrypts as much of send_buf_ as possible and flushes the ciphertext.
-  void tls_encrypt_and_send() {
+  void tls_encrypt_and_send(const Ptr& self) {
     if (closed_) {
       return;
     }
     if (tls_->pending_output() > 0) {
-      tls_flush_output();
+      tls_flush_output(self);
       return;
     }
     const std::string_view view{send_buf_.data() + static_cast<std::size_t>(send_offset_),
@@ -363,18 +367,18 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
       return;
     }
     if (tls_->pending_output() > 0) {
-      tls_flush_output();
+      tls_flush_output(self);
       return;
     }
     if (send_offset_ >= static_cast<std::uint64_t>(send_buf_.size())) {
-      finish_app_send();
+      finish_app_send(self);
       return;
     }
-    tls_encrypt_and_send(); // nothing pending but plaintext left: retry
+    tls_encrypt_and_send(self); // nothing pending but plaintext left: retry
   }
 
   /// Drains the pending ciphertext into tls_out_buf_ and submits a socket send.
-  void tls_flush_output() {
+  void tls_flush_output(const Ptr& self) {
     const std::uint64_t pending = tls_->pending_output();
     if (pending == 0) {
       return;
@@ -386,10 +390,10 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     tls_out_offset_ = 0;
     send_in_flight_ = true;
     send_purpose_ = SendPurpose::App;
-    submit_socket_send();
+    submit_socket_send(self);
   }
 
-  void finish_app_send() {
+  void finish_app_send(const Ptr& self) {
     write_busy_ = false;
     send_buf_.clear();
     send_offset_ = 0;
@@ -398,10 +402,10 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
       return;
     }
     if (!write_queue_.empty()) {
-      do_write();
+      do_write(self);
       return;
     }
-    arm_timer();
+    arm_timer(self);
   }
 
   // ---- requests / responses ------------------------------------------------
@@ -427,7 +431,7 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     p.cb(dojio::Result<Response>{std::move(res)});
   }
 
-  void feed(std::string_view data) {
+  void feed(const Ptr& self, std::string_view data) {
     while (!data.empty() && !closed_) {
       if (pending_.empty()) {
         fail_all(dojio::IoError{-EBADMSG}); // response without a pending request
@@ -455,7 +459,7 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
         if (pending_.empty()) {
           cancel_timer();
         } else {
-          arm_timer();
+          arm_timer(self);
         }
         break;
       }
@@ -465,26 +469,26 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
 
   // ---- reading ------------------------------------------------------------
 
-  void do_read() {
+  void do_read(const Ptr& self) {
     if (closed_ || !connected_ || recv_in_flight_) {
       return;
     }
     recv_in_flight_ = true;
-    arm_timer();
+    arm_timer(self);
     if (options_.tls) {
       read_purpose_ = ReadPurpose::App;
       socket_buf_.resize(static_cast<std::size_t>(options_.read_buffer_size));
-      submit_socket_recv();
+      submit_socket_recv(self);
       return;
     }
     read_purpose_ = ReadPurpose::Plain;
-    auto self = shared_from_this();
-    recv_op_id_ = reactor_.submit(
-        dojio::recv(fd_, std::move(read_buf_)),
-        [self](dojio::RingEngine&, dojio::Result<dojio::RecvResult<std::string>> r) { self->on_recv(std::move(r)); });
+    recv_op_id_ = reactor_.submit(dojio::recv(fd_, std::move(read_buf_)),
+                                  [self](dojio::RingEngine&, dojio::Result<dojio::RecvResult<std::string>> r) {
+                                    self->on_recv(self, std::move(r));
+                                  });
   }
 
-  void on_recv(dojio::Result<dojio::RecvResult<std::string>> r) {
+  void on_recv(const Ptr& self, dojio::Result<dojio::RecvResult<std::string>> r) {
     recv_in_flight_ = false;
     recv_op_id_ = dojio::k_invalid_operation_id;
     if (closed_) {
@@ -503,7 +507,7 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     cancel_timer();
     read_buf_ = std::move(r->buffer);
     const std::string_view data{read_buf_.data(), static_cast<std::size_t>(r->size)};
-    feed(data); // the parser copies what it keeps
+    feed(self, data); // the parser copies what it keeps
     read_buf_.resize(static_cast<std::size_t>(options_.read_buffer_size));
     if (closed_) {
       return;
@@ -511,7 +515,7 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     if (server_close_ && pending_.empty()) {
       shutdown();
     } else {
-      do_read();
+      do_read(self);
     }
   }
 
@@ -535,37 +539,36 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
 
   // ---- writing ------------------------------------------------------------
 
-  void kick_writer() {
+  void kick_writer(const Ptr& self) {
     if (!closed_ && connected_ && !send_in_flight_ && !write_busy_ && !write_queue_.empty()) {
-      do_write();
+      do_write(self);
     }
   }
 
-  void do_write() {
+  void do_write(const Ptr& self) {
     send_buf_ = std::move(write_queue_.front());
     write_queue_.pop_front();
     send_offset_ = 0;
     if (options_.tls) {
       write_busy_ = true;
-      tls_encrypt_and_send();
+      tls_encrypt_and_send(self);
       return;
     }
     send_in_flight_ = true;
-    submit_send();
+    submit_send(self);
   }
 
-  void submit_send() {
+  void submit_send(const Ptr& self) {
     cancel_timer();
-    auto self = shared_from_this();
     const std::string_view view{send_buf_.data() + static_cast<std::size_t>(send_offset_),
                                 send_buf_.size() - static_cast<std::size_t>(send_offset_)};
     send_op_id_ = reactor_.submit(dojio::send(fd_, view),
                                   [self](dojio::RingEngine&, dojio::Result<dojio::SendResult<std::string_view>> r) {
-                                    self->on_send(std::move(r));
+                                    self->on_send(self, std::move(r));
                                   });
   }
 
-  void on_send(dojio::Result<dojio::SendResult<std::string_view>> r) {
+  void on_send(const Ptr& self, dojio::Result<dojio::SendResult<std::string_view>> r) {
     send_in_flight_ = false;
     send_op_id_ = dojio::k_invalid_operation_id;
     if (closed_) {
@@ -579,16 +582,16 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
     }
     send_offset_ += r->size;
     if (send_offset_ < static_cast<std::uint64_t>(send_buf_.size())) {
-      submit_send(); // partial write: send the rest
+      submit_send(self); // partial write: send the rest
       return;
     }
     send_buf_.clear();
     send_offset_ = 0;
     if (!write_queue_.empty()) {
-      do_write();
+      do_write(self);
       return;
     }
-    arm_timer();
+    arm_timer(self);
   }
 
   // ---- shutdown -----------------------------------------------------------
@@ -635,8 +638,9 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
 
   void do_close() {
     if (fd_) {
-      auto self = shared_from_this();
-      reactor_.submit(dojio::close(fd_), [self](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
+      // the close operation touches no State member, so it captures nothing and
+      // does not keep the state alive
+      reactor_.submit(dojio::close(fd_), [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
       fd_ = dojio::FileDescriptor{-1}; // closed by the operation
     }
   }
@@ -664,7 +668,7 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
   dojio::OperationId recv_op_id_{dojio::k_invalid_operation_id};
   dojio::OperationId send_op_id_{dojio::k_invalid_operation_id};
   // TLS state
-  std::shared_ptr<tls::Context> tls_context_;
+  dojio::SharedValue<tls::Context> tls_context_;
   std::unique_ptr<tls::Session> tls_;
   bool tls_handshake_done_ = false;
   bool resume_read_after_flush_ = false;
@@ -679,7 +683,7 @@ struct HttpClient::State : std::enable_shared_from_this<State> {
 // ---------------------------------------------------------------- HttpClient
 
 HttpClient::HttpClient(dojio::RingEngine& reactor, ClientOptions options)
-    : state_(std::make_shared<State>(reactor, std::move(options))) {}
+    : state_(dojio::SharedValue<State>::make(std::pmr::new_delete_resource(), reactor, std::move(options))) {}
 
 HttpClient::~HttpClient() {
   // last-resort cleanup: normally close() is called and the reactor is drained first
@@ -706,11 +710,11 @@ void HttpClient::connect(dojio::Ipv4Endpoint endpoint, ConnectCallback callback)
   s.endpoint_ = endpoint;
   s.connecting_ = true;
   s.connect_cb_ = std::move(callback);
-  s.arm_timer(); // connect timeout
-  auto self = state_;
-  s.reactor_.submit(dojio::connect(s.fd_, endpoint), [self](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) {
-    self->on_connect(std::move(r));
-  });
+  s.arm_timer(state_); // connect timeout
+  s.reactor_.submit(dojio::connect(s.fd_, endpoint),
+                    [self = state_](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) {
+                      self->on_connect(self, std::move(r));
+                    });
 }
 
 void HttpClient::request(Request request, RequestCallback callback) {
@@ -742,9 +746,9 @@ void HttpClient::request(Request request, RequestCallback callback) {
   request.version = Version::Http11;
   s.pending_.push_back({std::move(callback), request.method == Method::Head});
   s.write_queue_.push_back(serialize_request(request));
-  s.arm_timer();
+  s.arm_timer(state_);
   if (s.connected_) {
-    s.kick_writer();
+    s.kick_writer(state_);
   }
 }
 

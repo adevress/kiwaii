@@ -250,10 +250,12 @@ TEST_CASE("dns resolver: resolves an A record over UDP") {
   REQUIRE(resolver.has_value());
 
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolver->resolve("example.com", dns::RecordType::A, [&](dojio::Result<std::vector<dns::ResourceRecord>> r) {
-    result = std::move(r);
-    engine->request_stop();
-  });
+  resolver->resolve(
+      "example.com", dns::RecordType::A,
+      [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+        *result_ptr = std::move(r);
+        engine_ptr->request_stop();
+      });
   engine->process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(result.has_value());
@@ -275,10 +277,12 @@ TEST_CASE("dns resolver: falls back to TCP when the UDP response is truncated") 
   REQUIRE(resolver.has_value());
 
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolver->resolve("example.com", dns::RecordType::A, [&](dojio::Result<std::vector<dns::ResourceRecord>> r) {
-    result = std::move(r);
-    engine->request_stop();
-  });
+  resolver->resolve(
+      "example.com", dns::RecordType::A,
+      [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+        *result_ptr = std::move(r);
+        engine_ptr->request_stop();
+      });
   engine->process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(result.has_value());
@@ -297,10 +301,12 @@ TEST_CASE("dns resolver: a silent server yields a timeout error") {
   REQUIRE(resolver.has_value());
 
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolver->resolve("example.com", dns::RecordType::A, [&](dojio::Result<std::vector<dns::ResourceRecord>> r) {
-    result = std::move(r);
-    engine->request_stop();
-  });
+  resolver->resolve(
+      "example.com", dns::RecordType::A,
+      [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+        *result_ptr = std::move(r);
+        engine_ptr->request_stop();
+      });
   engine->process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(result.has_value());

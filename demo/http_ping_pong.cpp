@@ -94,6 +94,20 @@ dojio::RingEngineOptions engine_options(const Options& options) {
   return engine_options;
 }
 
+/// Re-arms the watchdog timer until stop is requested, then stops the server.
+/// A free function keeps the recursive dojio timer callback a plain lambda.
+void arm_watchdog(dojio::RingEngine& engine, http::HttpServer& server, std::atomic<bool>& stop_flag) {
+  engine.submit(
+      dojio::Timer{std::chrono::milliseconds{50}},
+      [server_ptr = &server, stop = &stop_flag](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
+        if (stop->load()) {
+          server_ptr->stop();
+          return;
+        }
+        arm_watchdog(ring, *server_ptr, *stop);
+      });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -102,6 +116,8 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  // One RingEngine per thread (share-nothing): the two engines never share an
+  // engine object and only communicate through these atomics (dojio rule #3).
   std::atomic<std::uint16_t> server_port{0};
   std::atomic<bool> server_ready{false};
   std::atomic<bool> stop_server{false};
@@ -135,15 +151,15 @@ int main(int argc, char** argv) {
     http::HttpServer* server_ptr = nullptr;
     http::HttpServer server{
         **engine, dojio::Ipv4Endpoint::loopback(0),
-        [&server_ptr, &date, &pool](const http::Request& request, http::Response& response) {
+        [date, pool_ptr = &pool, server_ptr_ptr = &server_ptr](const http::Request& request, http::Response& response) {
           if (request.path() == "/quit") {
-            response = http::Response::make(http::Status::Ok, "bye", "text/plain; charset=utf-8", &pool);
-            if (server_ptr != nullptr) {
-              server_ptr->stop();
+            response = http::Response::make(http::Status::Ok, "bye", "text/plain; charset=utf-8", pool_ptr);
+            if (*server_ptr_ptr != nullptr) {
+              (*server_ptr_ptr)->stop();
             }
             return;
           }
-          response = http::Response::make(http::Status::Ok, "pong", "text/plain; charset=utf-8", &pool);
+          response = http::Response::make(http::Status::Ok, "pong", "text/plain; charset=utf-8", pool_ptr);
           response.headers.set("date", date);
         },
         server_options};
@@ -156,17 +172,7 @@ int main(int argc, char** argv) {
     server_ready.store(true);
 
     // watchdog: lets the main thread ask the server to stop from another thread
-    std::function<void()> arm = [&] {
-      (**engine).submit(dojio::Timer{std::chrono::milliseconds{50}},
-                        [&](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
-                          if (stop_server.load()) {
-                            server.stop();
-                            return;
-                          }
-                          arm();
-                        });
-    };
-    arm();
+    arm_watchdog(**engine, server, stop_server);
     (**engine).process(dojio::RingEngine::ProcessMode::Forever);
   });
 
@@ -200,6 +206,7 @@ int main(int argc, char** argv) {
     // Client-side driver: keep `pipeline` requests in flight until `target`
     // responses have been received, then stop the engine.
     struct State {
+      using Ptr = dojio::SharedValue<State>;
       dojio::RingEngine* engine = nullptr;
       http::HttpClient* client = nullptr;
       std::pmr::memory_resource* resource = nullptr;
@@ -212,69 +219,70 @@ int main(int argc, char** argv) {
       std::chrono::steady_clock::time_point start;
       std::chrono::steady_clock::time_point end;
 
-      void fill() {
-        while (!done && sent < target && sent - received < pipeline) {
-          sent += 1;
-          client->request(http::make_request(http::Method::Get, ping, {}, "text/plain; charset=utf-8", resource),
-                          [this](dojio::Result<http::Response> response) {
-                            if (done) {
-                              return;
-                            }
-                            received += 1;
-                            if (!response.has_value()) {
-                              done = true;
-                              engine->request_stop();
-                              return;
-                            }
-                            if (received >= target) {
-                              done = true;
-                              end = std::chrono::steady_clock::now();
-                              engine->request_stop();
-                              return;
-                            }
-                            fill();
-                          });
+      void fill(const Ptr& self) {
+        while (!self->done && self->sent < self->target && self->sent - self->received < self->pipeline) {
+          self->sent += 1;
+          self->client->request(
+              http::make_request(http::Method::Get, self->ping, {}, "text/plain; charset=utf-8", self->resource),
+              [self](dojio::Result<http::Response> response) {
+                if (self->done) {
+                  return;
+                }
+                self->received += 1;
+                if (!response.has_value()) {
+                  self->done = true;
+                  self->engine->request_stop();
+                  return;
+                }
+                if (self->received >= self->target) {
+                  self->done = true;
+                  self->end = std::chrono::steady_clock::now();
+                  self->engine->request_stop();
+                  return;
+                }
+                self->fill(self);
+              });
         }
       }
     };
 
-    State state;
-    state.engine = &**engine;
-    state.client = &client;
-    state.resource = &pool;
-    state.ping = ping_url(port);
-    state.target = options.requests;
-    state.pipeline = options.pipeline;
+    dojio::SharedValue<State> state = dojio::SharedValue<State>::make(std::pmr::new_delete_resource());
+    state->engine = &**engine;
+    state->client = &client;
+    state->resource = &pool;
+    state->ping = ping_url(port);
+    state->target = options.requests;
+    state->pipeline = options.pipeline;
 
-    client.connect(dojio::Ipv4Endpoint::loopback(port), [&](dojio::Result<void> connected) {
+    client.connect(dojio::Ipv4Endpoint::loopback(port), [state](dojio::Result<void> connected) {
       if (!connected.has_value()) {
         fmt::print(stderr, "client: connect failed: {}\n",
                    std::holds_alternative<dojio::IoError>(connected.error())
                        ? std::get<dojio::IoError>(connected.error()).message()
                        : std::string{"cancelled"});
-        (**engine).request_stop();
+        state->engine->request_stop();
         return;
       }
-      state.start = std::chrono::steady_clock::now();
-      state.fill();
+      state->start = std::chrono::steady_clock::now();
+      state->fill(state);
     });
     (**engine).process(dojio::RingEngine::ProcessMode::Forever);
 
-    if (state.received != options.requests) {
-      fmt::print(stderr, "client: only {} of {} responses received\n", state.received, options.requests);
+    if (state->received != options.requests) {
+      fmt::print(stderr, "client: only {} of {} responses received\n", state->received, options.requests);
       return;
     }
     client_ok.store(true);
-    const double seconds = std::chrono::duration<double>(state.end - state.start).count();
+    const double seconds = std::chrono::duration<double>(state->end - state->start).count();
     if (seconds <= 0.0) {
       return;
     }
-    const double requests_per_second = static_cast<double>(state.received) / seconds;
+    const double requests_per_second = static_cast<double>(state->received) / seconds;
     constexpr double pong_bytes = 4.0; // "pong"
     fmt::print("kiwaii HTTP ping/pong (1 client thread, pipeline {}{})\n", options.pipeline,
                options.sqpoll ? ", sqpoll" : "");
     fmt::print("  server: 1 thread, registered-buffer pool, keep-alive, 1 connection\n");
-    fmt::print("  requests: {} in {:.3f} s\n", state.received, seconds);
+    fmt::print("  requests: {} in {:.3f} s\n", state->received, seconds);
     fmt::print("  throughput: {:.0f} requests/s ({:.1f} MiB/s of \"pong\")\n", requests_per_second,
                requests_per_second * pong_bytes / (1024.0 * 1024.0));
   });

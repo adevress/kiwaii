@@ -20,6 +20,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -110,77 +111,87 @@ bool write_output(const std::string& output, std::string_view data) {
 }
 
 /// Drives the fetch of one or more URLs on a single engine, resolving hosts with
-/// the async DNS resolver and optionally following redirects.
+/// the async DNS resolver and optionally following redirects. The fetcher is
+/// held through a dojio::SharedValue so every reactor callback captures it by
+/// value (never a bare `this`).
 class Fetcher {
 public:
+  /// Shared owner of a Fetcher, captured by every reactor callback.
+  using Ptr = dojio::SharedValue<Fetcher>;
+
   Fetcher(dojio::RingEngine& engine, dns::Resolver& resolver, const FetchOptions& options, std::vector<http::Url> urls)
       : engine_(engine), resolver_(resolver), options_(options), urls_(std::move(urls)) {}
 
-  void run() {
-    start_next();
+  void run(const Ptr& self) {
+    start_next(self);
     engine_.process(dojio::RingEngine::ProcessMode::Forever);
   }
 
   [[nodiscard]] bool failed() const { return failed_; }
 
 private:
-  void start_next() {
+  void start_next(const Ptr& self) {
     if (index_ >= urls_.size()) {
       engine_.request_stop();
       return;
     }
     current_ = urls_[index_];
-    resolve_current();
+    resolve_current(self);
   }
 
-  void resolve_current() {
+  void resolve_current(const Ptr& self) {
     // an IP literal needs no DNS query
     if (auto literal = dojio::Ipv4Endpoint::parse(current_.host, current_.port); literal.has_value()) {
-      connect_current(*literal);
+      connect_current(self, *literal);
       return;
     }
     if (options_.verbose) {
       fmt::print(stderr, "* resolving {}:{}\n", current_.host, current_.port);
     }
     resolver_.resolve(
-        current_.host, dns::RecordType::A, [this](dojio::Result<std::vector<dns::ResourceRecord>> result) {
-          if (!result.has_value()) {
-            report_error(fmt::format("could not resolve {}: {}", current_.host, describe_error(result.error())));
-            advance();
-            return;
-          }
-          const dns::ResourceRecord* address = nullptr;
-          for (const auto& record : *result) {
-            if (record.type == dns::RecordType::A) {
-              address = &record;
-              break;
-            }
-          }
-          if (address == nullptr) {
-            report_error(fmt::format("no A record for {}", current_.host));
-            advance();
-            return;
-          }
-          connect_current(dojio::Ipv4Endpoint{address->ipv4, current_.port});
-        });
+        current_.host, dns::RecordType::A,
+        [self](dojio::Result<std::vector<dns::ResourceRecord>> result) { self->on_resolved(self, std::move(result)); });
   }
 
-  void connect_current(dojio::Ipv4Endpoint endpoint) {
+  void on_resolved(const Ptr& self, dojio::Result<std::vector<dns::ResourceRecord>> result) {
+    if (!result.has_value()) {
+      report_error(fmt::format("could not resolve {}: {}", current_.host, describe_error(result.error())));
+      advance(self);
+      return;
+    }
+    const dns::ResourceRecord* address = nullptr;
+    for (const auto& record : *result) {
+      if (record.type == dns::RecordType::A) {
+        address = &record;
+        break;
+      }
+    }
+    if (address == nullptr) {
+      report_error(fmt::format("no A record for {}", current_.host));
+      advance(self);
+      return;
+    }
+    connect_current(self, dojio::Ipv4Endpoint{address->ipv4, current_.port});
+  }
+
+  void connect_current(const Ptr& self, dojio::Ipv4Endpoint endpoint) {
     client_ = std::make_unique<http::HttpClient>(engine_, client_options());
     if (options_.verbose) {
       fmt::print(stderr, "* connecting to {}\n", http::ipv4_to_string(endpoint.address));
     }
-    client_->connect(endpoint, [this](dojio::Result<void> result) {
-      if (!result.has_value()) {
-        report_error(fmt::format("connect failed: {}", describe_error(result.error())));
-        advance();
-        return;
-      }
-      send_request();
-    });
+    client_->connect(endpoint, [self](dojio::Result<void> result) { self->on_connected(self, std::move(result)); });
   }
 
-  void send_request() {
+  void on_connected(const Ptr& self, dojio::Result<void> result) {
+    if (!result.has_value()) {
+      report_error(fmt::format("connect failed: {}", describe_error(result.error())));
+      advance(self);
+      return;
+    }
+    send_request(self);
+  }
+
+  void send_request(const Ptr& self) {
     http::Request request;
     if (options_.head) {
       request.method = http::Method::Head;
@@ -212,17 +223,20 @@ private:
     if (options_.verbose) {
       fmt::print(stderr, "* {} {}\n", http::to_string(request.method), request.target);
     }
-    client_->request(std::move(request), [this](dojio::Result<http::Response> result) {
-      if (!result.has_value()) {
-        report_error(fmt::format("request failed: {}", describe_error(result.error())));
-        advance();
-        return;
-      }
-      handle_response(std::move(*result));
-    });
+    client_->request(std::move(request),
+                     [self](dojio::Result<http::Response> result) { self->on_response(self, std::move(result)); });
   }
 
-  void handle_response(http::Response response) {
+  void on_response(const Ptr& self, dojio::Result<http::Response> result) {
+    if (!result.has_value()) {
+      report_error(fmt::format("request failed: {}", describe_error(result.error())));
+      advance(self);
+      return;
+    }
+    handle_response(self, std::move(*result));
+  }
+
+  void handle_response(const Ptr& self, http::Response response) {
     const std::uint16_t status = http::value(response.status);
     if (options_.location && redirect_count_ < options_.max_redirs && status >= 300 && status < 400) {
       const auto location = response.header("location");
@@ -237,13 +251,13 @@ private:
             client_->close();
           }
           client_.reset();
-          resolve_current();
+          resolve_current(self);
           return;
         }
       }
     }
     emit(response, status);
-    advance();
+    advance(self);
   }
 
   std::optional<http::Url> resolve_location(std::string_view location) const {
@@ -286,14 +300,14 @@ private:
     }
   }
 
-  void advance() {
+  void advance(const Ptr& self) {
     if (client_) {
       client_->close();
     }
     client_.reset();
     redirect_count_ = 0;
     index_ += 1;
-    start_next();
+    start_next(self);
   }
 
   http::ClientOptions client_options() const {
@@ -401,9 +415,10 @@ int run_fetch(int argc, char** argv) {
     return 1;
   }
 
-  Fetcher fetcher{**engine, *resolver, fetch_options, std::move(urls)};
-  fetcher.run();
-  return fetcher.failed() ? 1 : 0;
+  dojio::SharedValue<Fetcher> fetcher = dojio::SharedValue<Fetcher>::make(std::pmr::new_delete_resource(), **engine,
+                                                                          *resolver, fetch_options, std::move(urls));
+  fetcher->run(fetcher);
+  return fetcher->failed() ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +569,20 @@ void serve_handler(const ServeOptions& options, const http::Request& request, ht
   response = http::Response::make(http::Status::Ok, std::move(body), content_type_for(resolved));
 }
 
+/// Re-arms the SIGINT watchdog until g_stop_requested is set, then stops the
+/// server. A free function (not a std::function) so the recursive dojio timer
+/// callback stays a plain lambda and captures only values.
+void arm_watchdog(dojio::RingEngine& engine, http::HttpServer& server) {
+  engine.submit(dojio::Timer{std::chrono::milliseconds{200}},
+                [server_ptr = &server](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
+                  if (g_stop_requested.load()) {
+                    server_ptr->stop();
+                    return;
+                  }
+                  arm_watchdog(ring, *server_ptr);
+                });
+}
+
 /// Runs one engine thread: one HttpServer, one watchdog timer to honor SIGINT.
 void serve_thread(const ServeOptions& options, dojio::Ipv4Endpoint endpoint, std::atomic<bool>& started,
                   std::atomic<std::uint16_t>& bound_port) {
@@ -567,7 +596,7 @@ void serve_thread(const ServeOptions& options, dojio::Ipv4Endpoint endpoint, std
   server_options.reuse_port = options.reuse_port;
   http::HttpServer server{
       **engine, endpoint,
-      [&options](const http::Request& req, http::Response& res) { serve_handler(options, req, res); }, server_options};
+      [options](const http::Request& req, http::Response& res) { serve_handler(options, req, res); }, server_options};
   if (!server.start()) {
     started.store(true);
     return;
@@ -575,19 +604,7 @@ void serve_thread(const ServeOptions& options, dojio::Ipv4Endpoint endpoint, std
   bound_port.store(server.port());
   started.store(true);
 
-  // watchdog: re-arm a timer until SIGINT is seen, then stop the server
-  std::function<void()> arm = [&] {
-    (**engine).submit(dojio::Timer{std::chrono::milliseconds{200}},
-                      [&](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
-                        if (g_stop_requested.load()) {
-                          server.stop();
-                          return;
-                        }
-                        arm();
-                        static_cast<void>(ring);
-                      });
-  };
-  arm();
+  arm_watchdog(**engine, server);
   (**engine).process(dojio::RingEngine::ProcessMode::Forever);
 }
 
@@ -635,6 +652,9 @@ int run_serve(int argc, char** argv) {
   ::sigaction(SIGINT, &action, nullptr);  // C API boundary
   ::sigaction(SIGTERM, &action, nullptr); // C API boundary
 
+  // One RingEngine per thread (share-nothing): every engine is only ever touched
+  // from its own thread. The threads communicate through these atomics, never
+  // through RingEngine calls (dojio rule #3).
   const std::uint32_t thread_count = serve_options.threads == 0 ? 1 : serve_options.threads;
   std::vector<std::thread> threads;
   std::atomic<bool> started{false};
