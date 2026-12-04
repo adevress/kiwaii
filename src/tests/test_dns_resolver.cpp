@@ -11,13 +11,16 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <dojio/dojio.hpp>
 
+#include <kiwaii/dns/name.hpp>
 #include <kiwaii/dns/resolv_conf.hpp>
 #include <kiwaii/dns/resolver.hpp>
 
@@ -222,6 +225,33 @@ dns::ResolverOptions loopback_options(std::uint16_t port,
   return options;
 }
 
+/// Presentation-form QNAME of a DNS query message (the question starts right
+/// after the 12-byte header).
+std::optional<std::string> query_name(const std::vector<std::uint8_t>& query) {
+  if (query.size() < 12U) {
+    return std::nullopt;
+  }
+  std::uint64_t offset = 12;
+  auto name = dns::decode_name(std::span<const std::uint8_t>(query.data(), query.size()), offset);
+  if (!name.has_value()) {
+    return std::nullopt;
+  }
+  return *name;
+}
+
+/// Resolves name on the ring and returns the callback result.
+std::optional<dojio::Result<std::vector<dns::ResourceRecord>>>
+run_resolve(dns::Resolver& resolver, dojio::RingEngine& engine, std::string_view name, dns::RecordType type) {
+  std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
+  resolver.resolve(name, type,
+                   [result_ptr = &result, engine_ptr = &engine](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+                     *result_ptr = std::move(r);
+                     engine_ptr->request_stop();
+                   });
+  engine.process(dojio::RingEngine::ProcessMode::Forever);
+  return result;
+}
+
 } // namespace
 
 TEST_CASE("dns resolv.conf: parses nameservers, search and options") {
@@ -313,5 +343,109 @@ TEST_CASE("dns resolver: a silent server yields a timeout error") {
   REQUIRE_FALSE(result->has_value());
   REQUIRE(std::holds_alternative<dojio::IoError>(result->error()));
   CHECK(std::get<dojio::IoError>(result->error()).value == -ETIMEDOUT);
+  server.stop();
+}
+
+TEST_CASE("dns resolver: an absolute multi-label name is tried before search domains") {
+  // Regression: the search list used to be tried first for every relative name,
+  // so a wildcard in a local search domain could answer before the real name.
+  std::mutex asked_mutex;
+  std::vector<std::string> asked;
+  RawUdpDnsServer server;
+  server.start([&](const std::vector<std::uint8_t>& query) {
+    const auto name = query_name(query);
+    if (name.has_value()) {
+      const std::lock_guard<std::mutex> lock(asked_mutex);
+      asked.push_back(*name);
+    }
+    // The absolute name answers 1.2.3.4; any search-domain candidate answers
+    // 10.10.10.10 so a wrong order shows up in the result as well as `asked`.
+    return name.has_value() && *name == "example.com" ? a_response(query, 0x01020304u) : a_response(query, 0x0A0A0A0Au);
+  });
+
+  auto engine = make_engine();
+  auto options = loopback_options(server.port);
+  options.search = {"corp.example"};
+  options.ndots = 1;
+  auto resolver = dns::Resolver::create(*engine, options);
+  REQUIRE(resolver.has_value());
+
+  const auto result = run_resolve(*resolver, *engine, "example.com", dns::RecordType::A);
+  REQUIRE(result.has_value());
+  REQUIRE(result->has_value());
+  REQUIRE(result->value().size() == 1U);
+  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "1.2.3.4");
+  {
+    const std::lock_guard<std::mutex> lock(asked_mutex);
+    REQUIRE(asked.size() == 1U);
+    CHECK(asked.front() == "example.com");
+  }
+  server.stop();
+}
+
+TEST_CASE("dns resolver: ndots defers the absolute name behind the search list") {
+  std::mutex asked_mutex;
+  std::vector<std::string> asked;
+  RawUdpDnsServer server;
+  server.start([&](const std::vector<std::uint8_t>& query) {
+    const auto name = query_name(query);
+    if (name.has_value()) {
+      const std::lock_guard<std::mutex> lock(asked_mutex);
+      asked.push_back(*name);
+    }
+    return name.has_value() && *name == "example.com.corp.example" ? a_response(query, 0x05060708u)
+                                                                   : a_response(query, 0x01020304u);
+  });
+
+  auto engine = make_engine();
+  auto options = loopback_options(server.port);
+  options.search = {"corp.example"};
+  options.ndots = 2; // "example.com" has one dot, below the threshold
+  auto resolver = dns::Resolver::create(*engine, options);
+  REQUIRE(resolver.has_value());
+
+  const auto result = run_resolve(*resolver, *engine, "example.com", dns::RecordType::A);
+  REQUIRE(result.has_value());
+  REQUIRE(result->has_value());
+  REQUIRE(result->value().size() == 1U);
+  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "5.6.7.8");
+  {
+    const std::lock_guard<std::mutex> lock(asked_mutex);
+    REQUIRE(asked.size() == 1U);
+    CHECK(asked.front() == "example.com.corp.example");
+  }
+  server.stop();
+}
+
+TEST_CASE("dns resolver: a trailing dot disables search domains") {
+  std::mutex asked_mutex;
+  std::vector<std::string> asked;
+  RawUdpDnsServer server;
+  server.start([&](const std::vector<std::uint8_t>& query) {
+    const auto name = query_name(query);
+    if (name.has_value()) {
+      const std::lock_guard<std::mutex> lock(asked_mutex);
+      asked.push_back(*name);
+    }
+    return a_response(query, 0x090A0B0Cu);
+  });
+
+  auto engine = make_engine();
+  auto options = loopback_options(server.port);
+  options.search = {"corp.example"};
+  options.ndots = 5; // must be ignored: the name is already fully qualified
+  auto resolver = dns::Resolver::create(*engine, options);
+  REQUIRE(resolver.has_value());
+
+  const auto result = run_resolve(*resolver, *engine, "example.com.", dns::RecordType::A);
+  REQUIRE(result.has_value());
+  REQUIRE(result->has_value());
+  REQUIRE(result->value().size() == 1U);
+  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "9.10.11.12");
+  {
+    const std::lock_guard<std::mutex> lock(asked_mutex);
+    REQUIRE(asked.size() == 1U);
+    CHECK(asked.front() == "example.com");
+  }
   server.stop();
 }
