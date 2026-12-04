@@ -1,7 +1,9 @@
 #include <kiwaii/http/compression.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -115,22 +117,30 @@ dojio::Result<std::string> decompress_stream(std::string_view data, std::int32_t
     s.avail_in = static_cast<uInt>(data.size());                          // C API boundary
     std::string out;
     constexpr std::uint64_t k_chunk = 64 * 1024;
+    // never allocate more than one byte past the cap: the produced count is
+    // what bounds the result, never the resize step
+    const std::uint64_t allowed = max_output == 0 ? UINT64_MAX : max_output + 1;
     std::uint64_t produced = 0;
     int ret = Z_OK;
     do {
-      const std::uint64_t old_size = static_cast<std::uint64_t>(out.size());
-      out.resize(static_cast<std::size_t>(old_size + k_chunk));
-      s.next_out = reinterpret_cast<Bytef*>(out.data() + static_cast<std::size_t>(old_size)); // C API boundary
-      s.avail_out = static_cast<uInt>(k_chunk);                                               // C API boundary
+      if (produced >= allowed) {
+        return tl::unexpected(dojio::IoError{-EFBIG});
+      }
+      const std::uint64_t want = std::min(k_chunk, allowed - produced);
+      out.resize(static_cast<std::size_t>(produced + want));
+      s.next_out = reinterpret_cast<Bytef*>(out.data() + static_cast<std::size_t>(produced)); // C API boundary
+      s.avail_out = static_cast<uInt>(want);                                                  // C API boundary
       ret = inflate(&s, Z_NO_FLUSH);                                                          // C API boundary
-      produced = s.total_out;
+      produced += want - s.avail_out; // bytes actually written by this call
       if (max_output != 0 && produced > max_output) {
         return tl::unexpected(dojio::IoError{-EFBIG});
       }
       if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {
         break; // corrupt stream: try the fallback, if any
       }
-    } while (ret != Z_STREAM_END && s.avail_in > 0);
+      // keep going while input remains or the output buffer filled up:
+      // pending buffered output must be flushed even after avail_in drops to 0
+    } while (ret == Z_OK && (s.avail_in > 0 || s.avail_out == 0));
     if (ret == Z_STREAM_END) {
       out.resize(static_cast<std::size_t>(produced));
       return out;

@@ -275,6 +275,7 @@ void BodyReader::start(Framing framing, std::uint64_t content_length) {
   cstate_ = CState::Size;
   line_.clear();
   chunk_remaining_ = 0;
+  trailer_bytes_ = 0;
 }
 
 bool BodyReader::append(std::string_view chunk, std::uint64_t max_body_size, ParseError& error) {
@@ -288,7 +289,7 @@ bool BodyReader::append(std::string_view chunk, std::uint64_t max_body_size, Par
 }
 
 BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std::uint64_t max_body_size,
-                                  ParseError& error, Headers* trailer_sink) {
+                                  ParseError& error, Headers* trailer_sink, std::uint64_t max_trailer_bytes) {
   const std::uint64_t n = static_cast<std::uint64_t>(data.size());
   // a zero-length Content-Length body is complete without any input
   if (framing_ == Framing::ContentLength && remaining_ == 0) {
@@ -396,13 +397,24 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
     case CState::Trailers: {
       std::pmr::string line;
       std::uint64_t consumed = 0;
-      (void)consumed;
       if (!next_line(data, pos, line_, line, consumed)) {
+        trailer_bytes_ += consumed;
+        if (max_trailer_bytes != 0 && trailer_bytes_ > max_trailer_bytes) {
+          error = ParseError::HeaderTooLarge; // unbounded trailers bypass max_header_size otherwise
+          return Step::Error;
+        }
         if (static_cast<std::uint64_t>(line_.size()) > k_max_chunk_line) {
           error = ParseError::BadChunk;
           return Step::Error;
         }
         return Step::NeedMore;
+      }
+      // the trailer section counts against the header budget cumulatively, so a
+      // peer cannot smuggle an unbounded amount of fields past the per-line limit
+      trailer_bytes_ += consumed;
+      if (max_trailer_bytes != 0 && trailer_bytes_ > max_trailer_bytes) {
+        error = ParseError::HeaderTooLarge;
+        return Step::Error;
       }
       if (line.empty()) {
         return Step::Complete; // end of the trailer section
@@ -621,7 +633,7 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
   }
   // state_ == State::Body
   ParseError error = ParseError::None;
-  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &request_.headers);
+  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &request_.headers, max_header_size_);
   out.rest = data.substr(static_cast<std::size_t>(pos));
   if (step == detail::BodyReader::Step::Error) {
     out.step = Step::Error;
@@ -640,6 +652,7 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
 
 void RequestParser::reset() {
   state_ = State::Head;
+  max_body_size_ = initial_max_body_size_; // a per-request limit never leaks to the next request
   request_ = Request{};
   body_reader_.start(detail::BodyReader::Framing::None, 0);
   head_size_ = 0;
@@ -840,7 +853,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
   }
   // state_ == State::Body
   ParseError error = ParseError::None;
-  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &response_.headers);
+  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &response_.headers, max_header_size_);
   out.rest = data.substr(static_cast<std::size_t>(pos));
   if (step == detail::BodyReader::Step::Error) {
     out.step = Step::Error;
