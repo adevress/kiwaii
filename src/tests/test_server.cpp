@@ -241,7 +241,9 @@ TEST_CASE("server: gzip/deflate response compression is negotiated") {
 
 TEST_CASE("server: compressed request body is decoded before the handler") {
   RunningServer srv;
-  srv.start(test_handler());
+  http::ServerOptions options;
+  options.decompress_requests = true; // request decoding is opt-in
+  srv.start(test_handler(), options);
   RawConn c{srv.port};
   REQUIRE(c.ok());
   const std::string payload = "compressed request payload, compressed request payload";
@@ -254,6 +256,24 @@ TEST_CASE("server: compressed request body is decoded before the handler") {
   const std::string raw = c.read_until_eof();
   CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
   CHECK(body_of(raw) == "POST /echo\n" + payload);
+}
+
+TEST_CASE("server: compressed request body is not decoded unless opted in") {
+  RunningServer srv;
+  srv.start(test_handler()); // default options: decompress_requests == false
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  const std::string payload = "compressed request payload, compressed request payload";
+  const auto gz = http::gzip_compress(payload);
+  REQUIRE(gz.has_value());
+  const std::string req =
+      "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip\r\nContent-Length: " + std::to_string(gz->size()) +
+      "\r\nConnection: close\r\n\r\n" + *gz;
+  REQUIRE(c.send_all(req));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(body_of(raw) != "POST /echo\n" + payload);
+  CHECK(body_of(raw) == "POST /echo\n" + *gz);
 }
 
 TEST_CASE("server: protocol errors get the right status and close the connection") {
