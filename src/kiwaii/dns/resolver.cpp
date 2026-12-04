@@ -1,5 +1,6 @@
 #include <kiwaii/dns/resolver.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <memory_resource>
@@ -372,14 +373,31 @@ tl::expected<Resolver, dojio::DojioError> Resolver::create(dojio::RingEngine& en
 
 void Resolver::resolve(std::string_view name, RecordType type, ResolveCallback callback) {
   const std::string normalized = normalize_name(name);
-  std::vector<std::string> candidates;
   const bool fully_qualified = !name.empty() && name.back() == '.';
-  if (!fully_qualified && !options_.search.empty()) {
+
+  // resolv.conf(5) search semantics: a name with at least `ndots` dots is tried
+  // as an absolute name first, then through the search list; below the
+  // threshold the search list is tried first. An explicit trailing dot means
+  // the name is already absolute and no search domain is appended.
+  std::vector<std::string> candidates;
+  if (fully_qualified) {
+    candidates.push_back(normalized);
+  } else {
+    const auto dots = static_cast<std::uint32_t>(std::count(normalized.begin(), normalized.end(), '.'));
+    const bool absolute_first = dots >= options_.ndots;
+    if (absolute_first) {
+      candidates.push_back(normalized);
+    }
     for (const auto& domain : options_.search) {
-      candidates.push_back(normalized + "." + domain);
+      if (!domain.empty()) {
+        candidates.push_back(normalized + "." + domain);
+      }
+    }
+    if (!absolute_first) {
+      candidates.push_back(normalized);
     }
   }
-  candidates.push_back(normalized);
+
   const std::uint16_t id = next_id_;
   next_id_ = static_cast<std::uint16_t>(next_id_ + 1);
   auto query = dojio::SharedValue<Query>::make(std::pmr::new_delete_resource(), *engine_, options_, nameservers_,

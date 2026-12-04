@@ -23,7 +23,6 @@ struct Nameserver {
 struct ResolvConf {
   std::vector<Nameserver> nameservers;
   std::vector<std::string> search;
-  std::vector<std::string> ndots_domains;
   /// RES_OPTIONS / options timeout: (seconds) converted to milliseconds.
   std::uint32_t timeout_ms = 5000;
   /// options attempts: (number of tries per nameserver).
