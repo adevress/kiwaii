@@ -9,7 +9,6 @@ option(KIWAII_SANITIZER_ADDRESS "Enable AddressSanitizer for testing and debug" 
 option(KIWAII_SANITIZER_MEMORY "Enable MemorySanitizer for testing and debug (clang + instrumented libc++)" OFF)
 option(KIWAII_SANITIZER_UNDEFINED "Enable UndefinedBehaviorSanitizer for testing and debug" OFF)
 option(KIWAII_LTO_OPT "Enable LTO optimization" ON)
-option(KIWAII_EXTERNAL_DOJII "Resolve dojio through pkg-config instead of FetchContent" OFF)
 
 # the Address and Memory sanitizers install incompatible runtimes and cannot be
 # linked into the same binary
@@ -108,108 +107,60 @@ list(APPEND KIWAII_COMMON_LINK_FLAGS
 endif()
 
 find_package(Threads REQUIRED)
-find_package(ZLIB REQUIRED)
+find_package(PkgConfig REQUIRED)
 
-# OpenSSL backs the HTTPS client. On a Nix system without a dev shell the
-# headers and libraries only live in the store: when the regular lookup fails,
-# locate a matching -dev output (headers) and runtime output (libraries).
-find_package(OpenSSL QUIET)
-if(NOT OpenSSL_FOUND)
-file(GLOB _kiwaii_openssl_dev "/nix/store/*-openssl-*-dev")
-list(SORT _kiwaii_openssl_dev)
-foreach(_dev IN LISTS _kiwaii_openssl_dev)
-if(NOT EXISTS "${_dev}/include/openssl/ssl.h" OR NOT EXISTS "${_dev}/lib/pkgconfig/openssl.pc")
-continue()
-endif()
-# the .pc file points at the runtime output built for this host architecture
-file(READ "${_dev}/lib/pkgconfig/openssl.pc" _kiwaii_openssl_pc)
-string(REGEX MATCH "prefix=([^\n]+)" _kiwaii_openssl_prefix_match "${_kiwaii_openssl_pc}")
-set(_kiwaii_openssl_prefix "${CMAKE_MATCH_1}")
-if(NOT EXISTS "${_kiwaii_openssl_prefix}/lib/libssl.so" OR NOT EXISTS "${_kiwaii_openssl_prefix}/lib/libcrypto.so")
-continue()
-endif()
-set(OPENSSL_ROOT_DIR "${_kiwaii_openssl_prefix}" CACHE PATH "OpenSSL runtime output" FORCE)
-set(OPENSSL_INCLUDE_DIR "${_dev}/include" CACHE PATH "OpenSSL include directory" FORCE)
-set(OPENSSL_SSL_LIBRARY "${_kiwaii_openssl_prefix}/lib/libssl.so" CACHE FILEPATH "OpenSSL SSL library" FORCE)
-set(OPENSSL_CRYPTO_LIBRARY "${_kiwaii_openssl_prefix}/lib/libcrypto.so" CACHE FILEPATH "OpenSSL crypto library" FORCE)
-break()
-endforeach()
-find_package(OpenSSL REQUIRED)
-endif()
+# zlib backs the content codings and OpenSSL the HTTPS client. Both are
+# external dependencies, so per the packaging guidelines they are resolved
+# through their pkg-config files (zlib.pc, libssl.pc, libcrypto.pc).
+pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
+pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET libssl libcrypto)
+set(KIWAII_ZLIB_TARGET PkgConfig::ZLIB)
+set(KIWAII_OPENSSL_TARGET PkgConfig::OPENSSL)
 
 ##
-## dojio dependency: the asynchronous io_uring runtime kiwaii is built on.
+## External dependencies: dojio, libfmt and tl::expected
 ##
-## By default dojio is pulled with FetchContent. When a sibling ../dojio checkout
-## exists it is reused as the FetchContent source directory (the standard
-## FETCHCONTENT_SOURCE_DIR_<NAME> override), which also lets the build run
-## offline. Otherwise the pinned upstream repository is cloned.
-##
-## With -DKIWAII_EXTERNAL_DOJII=ON dojio is resolved through pkg-config
-## (dojio.pc) instead, so an already installed dojio is used and nothing is
-## fetched or built for it. fmt, doctest and nanobench keep using FetchContent:
-## dojio does not export them (it embeds fmt header-only), yet kiwaii and its
-## tests/benchmarks need their targets.
+## dojio (the io_uring runtime) and libfmt are resolved through pkg-config;
+## tl::expected is resolved through its CMake package because its header is part
+## of the kiwaii public headers. kiwaii bundles none of them.
 ##
 
-if(KIWAII_EXTERNAL_DOJII)
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(DOJIO REQUIRED IMPORTED_TARGET dojio)
-    set(KIWAII_DOJIO_TARGET PkgConfig::DOJIO)
-else()
-    set(KIWAII_DOJIO_REPOSITORY "https://github.com/radiostreams/dojio.git" CACHE STRING "dojio git repository")
-    # pinned to the latest dojio main (override with -DKIWAII_DOJIO_TAG=main for a rolling build)
-    set(KIWAII_DOJIO_TAG "af71d1b31d5ac776011ac86de5a2de25b9ee0a5b" CACHE STRING "dojio git tag / commit")
+# dojio: the asynchronous io_uring runtime kiwaii is built on
+pkg_check_modules(DOJIO REQUIRED IMPORTED_TARGET dojio)
+set(KIWAII_DOJIO_TARGET PkgConfig::DOJIO)
 
-    if(EXISTS "${PROJECT_SOURCE_DIR}/../dojio/CMakeLists.txt")
-    set(FETCHCONTENT_SOURCE_DIR_DOJIO "${PROJECT_SOURCE_DIR}/../dojio" CACHE PATH "dojio source tree" FORCE)
-    endif()
+# fmt: used by the library implementation only
+pkg_check_modules(FMT REQUIRED IMPORTED_TARGET fmt)
+set(KIWAII_FMT_TARGET PkgConfig::FMT)
 
-    FetchContent_Declare(dojio
-        GIT_REPOSITORY "${KIWAII_DOJIO_REPOSITORY}"
-        GIT_TAG "${KIWAII_DOJIO_TAG}"
-    )
+# tl::expected: used by the public headers
+find_package(tl-expected REQUIRED)
+set(KIWAII_TL_EXPECTED_TARGET tl::expected)
 
-    set(KIWAII_DOJIO_TARGET dojio)
-endif()
+##
+## Build/test-only tools: doctest (unit tests), nanobench (benchmarks) and
+## cxxopts (the kwi CLI). They are not installed with kiwaii, so they are pulled
+## with FetchContent. A sibling ../dojio checkout's already fetched sources are
+## reused when present, which also lets the build run offline.
+##
 
-# reuse dojio's already-fetched dependency sources when they are present, so a
-# build next to a configured ../dojio checkout also configures offline
 set(_kiwaii_dojio_deps "${PROJECT_SOURCE_DIR}/../dojio/build-agent/_deps")
-if(EXISTS "${_kiwaii_dojio_deps}/fmt-src/CMakeLists.txt")
-set(FETCHCONTENT_SOURCE_DIR_FMT "${_kiwaii_dojio_deps}/fmt-src" CACHE PATH "fmt sources" FORCE)
+if(EXISTS "${_kiwaii_dojio_deps}/doctest-src/CMakeLists.txt")
 set(FETCHCONTENT_SOURCE_DIR_DOCTEST "${_kiwaii_dojio_deps}/doctest-src" CACHE PATH "doctest sources" FORCE)
 set(FETCHCONTENT_SOURCE_DIR_NANOBENCH "${_kiwaii_dojio_deps}/nanobench-src" CACHE PATH "nanobench sources" FORCE)
-set(FETCHCONTENT_SOURCE_DIR_TL_EXPECTED "${_kiwaii_dojio_deps}/tl_expected-src" CACHE PATH "tl::expected sources" FORCE)
 endif()
 
-# fmt, doctest and nanobench are header-only build/test tools. dojio fetches
-# them when it is built; with an external dojio kiwaii fetches them itself
-# (same versions as ../dojio/external/CMakeLists.txt).
-if(KIWAII_EXTERNAL_DOJII)
-    set(FMT_INSTALL OFF CACHE BOOL "do not install fmt with kiwaii" FORCE)
-    set(FMT_TEST OFF CACHE BOOL "disable fmt tests" FORCE)
-    FetchContent_Declare(fmt
-        GIT_REPOSITORY https://github.com/fmtlib/fmt.git
-        GIT_TAG 12.1.0
-    )
+set(DOCTEST_NO_INSTALL ON CACHE BOOL "do not install doctest with kiwaii" FORCE)
+FetchContent_Declare(doctest
+    GIT_REPOSITORY https://github.com/onqtam/doctest.git
+    GIT_TAG master
+)
 
-    set(DOCTEST_NO_INSTALL ON CACHE BOOL "do not install doctest with kiwaii" FORCE)
-    FetchContent_Declare(doctest
-        GIT_REPOSITORY https://github.com/onqtam/doctest.git
-        GIT_TAG master
-    )
-
-    FetchContent_Declare(nanobench
-        GIT_REPOSITORY https://github.com/martinus/nanobench.git
-        GIT_TAG v4.3.11
-        GIT_SHALLOW TRUE
-    )
-endif()
-
-##
-## cxxopts: command line option parsing for the kwi CLI.
-##
+FetchContent_Declare(nanobench
+    GIT_REPOSITORY https://github.com/martinus/nanobench.git
+    GIT_TAG v4.3.11
+    GIT_SHALLOW TRUE
+)
 
 set(KIWAII_CXXOPTS_REPOSITORY "https://github.com/jarro2783/cxxopts.git" CACHE STRING "cxxopts git repository")
 set(KIWAII_CXXOPTS_TAG "v3.2.1" CACHE STRING "cxxopts git tag")
@@ -224,14 +175,7 @@ FetchContent_Declare(cxxopts
     GIT_SHALLOW TRUE
 )
 
-if(KIWAII_EXTERNAL_DOJII)
-    FetchContent_MakeAvailable(fmt doctest nanobench cxxopts)
-    # dojio embeds fmt header-only; keep kiwaii's own fmt use header-only too so
-    # the installed library stays self-contained and needs no libfmt at link time
-    target_compile_definitions(fmt INTERFACE FMT_HEADER_ONLY)
-else()
-    FetchContent_MakeAvailable(dojio cxxopts)
-endif()
+FetchContent_MakeAvailable(doctest nanobench cxxopts)
 
 add_subdirectory(src)
 add_subdirectory(demo)
@@ -241,9 +185,10 @@ add_subdirectory(demo)
 ##
 ## kiwaii ships pkg-config metadata only (like dojio). The .pc separates the
 ## public dependency (dojio, pulled in by the public headers) from the private
-## ones (zlib and OpenSSL): `pkg-config --static --libs kiwaii` adds the
+## ones (fmt, zlib and OpenSSL): `pkg-config --static --libs kiwaii` adds the
 ## libraries the static libkiwaii.a needs, while plain `pkg-config --libs`
-## would be enough for a shared build.
+## would be enough for a shared build. tl::expected is resolved through its
+## CMake package and has no pkg-config file of its own.
 ##
 
 install(TARGETS kiwaii

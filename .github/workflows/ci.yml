@@ -14,25 +14,32 @@ permissions:
 
 env:
   NIX_CONFIG: 'experimental-features = nix-command flakes'
-  # pinned nixpkgs, same rev as the Taskfile (provides clang-tools/clang-format 18)
-  NIXPKGS_REV: '5646423bfac84ec68dfc60f2a322e627ef0d6a95'
 
 jobs:
-  # (1) run nix-format (clang-format 18 from the pinned nixpkgs) and fail if
-  # the working tree is not already formatted
+  # (1) run clang-format (from the flake dev shell) and fail if the working
+  # tree is not already formatted
   nix-format:
     name: nix-format check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: cachix/install-nix-action@v31
-      - name: Run nix-format and fail if anything is reformatted
-        run: |
-          nix shell "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#go-task" --command task nix-format
-          git diff --exit-code
+      - name: Check the working tree is formatted
+        run: nix develop .#default --command task check-format
 
-  # (2) + (3) build with gcc and with clang through nix, then run the tests
-  # and the benchmarks
+  # (2) build every package exposed by the flake: gcc, clang and both
+  # sanitizer variants, all through `.#kiwaii`-style attributes
+  nix-build:
+    name: nix build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - name: Build the flake packages
+        run: nix build .#kiwaii .#kiwaii-clang .#kiwaii-asan .#kiwaii-ubsan --print-build-logs
+
+  # (3) + (4) build with gcc and with clang, then run the tests and the
+  # benchmarks inside the flake dev shell
   build-test-bench:
     name: ${{ matrix.compiler.name }} build + tests + benches
     runs-on: ubuntu-latest
@@ -41,38 +48,20 @@ jobs:
       matrix:
         compiler:
           - name: gcc
-            nix_pkg: gcc
             cc: gcc
             cxx: g++
           - name: clang
-            nix_pkg: llvmPackages_18.clang
             cc: clang
             cxx: clang++
     steps:
       - uses: actions/checkout@v6
       - uses: cachix/install-nix-action@v31
-      - name: Configure, build, test and bench with ${{ matrix.compiler.name }} via nix
+      - name: Configure, build, test and bench with ${{ matrix.compiler.name }}
         run: |
-          nix shell \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#${{ matrix.compiler.nix_pkg }}" \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#cmake" \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#ninja" \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#git" \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#cacert" \
-            --command sh -c '
-              set -e
-              build_dir="build-ci-${{ matrix.compiler.name }}"
-              cmake -G Ninja -S . -B "$build_dir" \
-                -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-                -DKIWAII_LTO_OPT=OFF \
-                -DCMAKE_C_COMPILER="${{ matrix.compiler.cc }}" \
-                -DCMAKE_CXX_COMPILER="${{ matrix.compiler.cxx }}"
-              cmake --build "$build_dir"
-              ctest --test-dir "$build_dir" --output-on-failure
-              "$build_dir/src/kiwaii_benchmarks"
-            '
+          nix develop .#default --command \
+            bash scripts/run-build.sh "${{ matrix.compiler.cc }}" "${{ matrix.compiler.cxx }}"
 
-  # (4) build and run the tests under AddressSanitizer (address and memory
+  # (5) build and run the tests under AddressSanitizer (address and memory
   # errors, including leaks), with the most aggressive runtime checks
   sanitizer-address:
     name: address sanitizer build + tests
@@ -81,11 +70,9 @@ jobs:
       - uses: actions/checkout@v6
       - uses: cachix/install-nix-action@v31
       - name: Configure, build and test with AddressSanitizer
-        run: |
-          nix shell "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#go-task" \
-            --command task nix-sanitizer-address
+        run: nix develop .#default --command bash scripts/run-sanitizer.sh address
 
-  # (5) build and run the tests under UndefinedBehaviorSanitizer
+  # (6) build and run the tests under UndefinedBehaviorSanitizer
   sanitizer-undefined:
     name: undefined sanitizer build + tests
     runs-on: ubuntu-latest
@@ -93,6 +80,4 @@ jobs:
       - uses: actions/checkout@v6
       - uses: cachix/install-nix-action@v31
       - name: Configure, build and test with UndefinedBehaviorSanitizer
-        run: |
-          nix shell "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#go-task" \
-            --command task nix-sanitizer-undefined
+        run: nix develop .#default --command bash scripts/run-sanitizer.sh undefined

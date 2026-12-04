@@ -115,7 +115,9 @@ TEST_CASE("client: gzip response is transparently decoded") {
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
   REQUIRE(run.result->has_value());
-  CHECK(run.result->value().body == payload);
+  // the body is a std::pmr::string: convert it explicitly, C++20 does not
+  // define operator== between strings with different allocators
+  CHECK(std::string{run.result->value().body} == payload);
   CHECK_FALSE(run.result->value().headers.contains("content-encoding")); // decoded: header rewritten
   client.close();
   run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
@@ -382,7 +384,7 @@ TEST_CASE("client: end-to-end against the kiwaii server") {
   CHECK(post_result->value().body == "POST /echo\npayload body");
   REQUIRE(big_result.has_value());
   REQUIRE(big_result->has_value());
-  CHECK(big_result->value().body == std::string(20000, 'y'));
+  CHECK(std::string{big_result->value().body} == std::string(20000, 'y'));
   CHECK_FALSE(big_result->value().headers.contains("content-encoding"));
   client.close();
   run.reactor->process(dojio::RingEngine::ProcessMode::Batch);

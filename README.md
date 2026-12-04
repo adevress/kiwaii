@@ -71,17 +71,46 @@ task nix-sanitizer-undefined
 
 ## Nix
 
-Every CI job runs inside Nix shells pinned to a single nixpkgs revision (see
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) and `Taskfile.yml`), so
-gcc, clang and the sanitizer builds are reproducible without a global
-toolchain:
+The repository ships a Nix flake (`flake.nix`, `package.nix`, `default.nix`)
+based on the **nixos-25.11** package collection. All build dependencies are
+resolved in one place, `dependencies.nix`, which owns the pinned nixpkgs point
+and provides only the dependencies that nixpkgs does not already contain -- in
+this case `dojio`, taken from the last version published on GitHub. The
+`package.nix` recipe only receives dependencies as lambda arguments. Neither
+the flake nor the CI hard-codes a list of `nix shell` packages.
 
 ```sh
-nix shell github:NixOS/nixpkgs/5646423bfac84ec68dfc60f2a322e627ef0d6a95#gcc \
-           github:NixOS/nixpkgs/5646423bfac84ec68dfc60f2a322e627ef0d6a95#cmake \
-           github:NixOS/nixpkgs/5646423bfac84ec68dfc60f2a322e627ef0d6a95#ninja \
-           github:NixOS/nixpkgs/5646423bfac84ec68dfc60f2a322e627ef0d6a95#git \
-           --command sh -c 'cmake -G Ninja -S . -B build-agent && cmake --build build-agent && ctest --test-dir build-agent --output-on-failure'
+# build the library with the default (gcc) toolchain
+nix build .#kiwaii
+
+# clang and sanitizer variants (all built with clang)
+nix build .#kiwaii-clang
+nix build .#kiwaii-asan
+nix build .#kiwaii-ubsan
+
+# development shell: gcc, clang, clang-format, cmake, ninja, zlib, OpenSSL and
+# every FetchContent dependency (exported through FETCHCONTENT_SOURCE_DIR_*)
+nix develop
+```
+
+From inside the development shell the usual tasks are available:
+
+```sh
+task check-format
+bash scripts/run-build.sh gcc g++
+bash scripts/run-build.sh clang clang++
+bash scripts/run-sanitizer.sh address
+bash scripts/run-sanitizer.sh undefined
+```
+
+For non-flake workflows, `default.nix` returns the union of the nixpkgs package
+collection with the locally defined `kiwaii` target added on top, so the same
+`kiwaii` derivation as the flake is available together with every nixpkgs
+package:
+
+```sh
+nix-build -A kiwaii
+nix-build -A kiwaii --arg nixpkgs /path/to/nixpkgs
 ```
 
 ## Formatting
