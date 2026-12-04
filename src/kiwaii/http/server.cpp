@@ -235,38 +235,117 @@ struct HttpServer::Core::Conn {
         parser_(server->options_.max_header_size, server->options_.max_body_size, server->options_.resource),
         read_buf_(std::move(read_buf)) {}
 
-  void start(const Ptr& self) {
-    arm_timer(self);
-    do_read(self);
-  }
+  void start(const Ptr& self) { do_read(self); }
 
   // ---- timers -------------------------------------------------------------
 
-  void arm_timer(const Ptr& self) {
-    if (server_->options_.keep_alive_timeout.count() <= 0 || timer_id_.value != 0) {
+  /// What the single per-connection timer currently enforces. Only one applies
+  /// at a time: the connection is either idle (keep-alive), receiving a request
+  /// head (header_read_timeout) or receiving a body (body_read_timeout).
+  enum class TimeoutReason : std::uint8_t { None, KeepAlive, Head, Body };
+
+  [[nodiscard]] std::chrono::milliseconds timeout_for(TimeoutReason reason) const {
+    switch (reason) {
+    case TimeoutReason::KeepAlive:
+      return server_->options_.keep_alive_timeout;
+    case TimeoutReason::Head:
+      return server_->options_.header_read_timeout;
+    case TimeoutReason::Body:
+      return server_->options_.body_read_timeout;
+    case TimeoutReason::None:
+    default:
+      return std::chrono::milliseconds{0};
+    }
+  }
+
+  /// Deadline the current parsing phase needs, or None when it needs none.
+  [[nodiscard]] TimeoutReason phase_timeout() const {
+    if (parser_.head_pending()) {
+      // a head that already started is on the header deadline, which partial
+      // reads never extend; the idle timer only covers a connection that has
+      // not received anything of the next request yet
+      return parser_.head_bytes() > 0 ? TimeoutReason::Head : TimeoutReason::KeepAlive;
+    }
+    if (parser_.framing() != RequestParser::Framing::None) {
+      return TimeoutReason::Body;
+    }
+    return TimeoutReason::KeepAlive;
+  }
+
+  void arm_timer(const Ptr& self, TimeoutReason reason) {
+    const std::chrono::milliseconds delay = timeout_for(reason);
+    if (delay.count() <= 0) {
       return;
     }
+    timer_reason_ = reason;
     timer_generation_ += 1;
     const std::uint64_t generation = timer_generation_;
-    timer_id_ = server_->reactor_.submit(dojio::Timer{server_->options_.keep_alive_timeout},
-                                         [self, generation](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> r) {
-                                           // a stale cancellation must not clear the id of a freshly armed timer
-                                           if (self->timer_generation_ != generation) {
-                                             return;
-                                           }
-                                           self->timer_id_ = dojio::k_invalid_operation_id;
-                                           if (!r.has_value() || self->closed_) {
-                                             return; // cancelled, or already closing
-                                           }
-                                           // a deferred response is being built: keep the connection alive
-                                           if (!self->pending_responses_.empty()) {
-                                             self->arm_timer(self);
-                                             return;
-                                           }
-                                           // idle for the whole timeout: close (after pending writes, if any)
-                                           self->close_after_write_ = true;
-                                           self->maybe_shutdown(self);
-                                         });
+    timer_id_ = server_->reactor_.submit(
+        dojio::Timer{delay}, [self, generation, reason](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> r) {
+          // a stale cancellation must not clear the id of a freshly armed timer
+          if (self->timer_generation_ != generation) {
+            return;
+          }
+          self->timer_id_ = dojio::k_invalid_operation_id;
+          self->timer_reason_ = TimeoutReason::None;
+          if (!r.has_value() || self->closed_) {
+            return; // cancelled, or already closing
+          }
+          self->on_timeout(self, reason);
+        });
+  }
+
+  /// Arms the deadline of the current phase. A timer already armed for that
+  /// phase is kept as is: partial reads must not push the deadline back.
+  void refresh_timer(const Ptr& self) {
+    if (closed_) {
+      cancel_timer();
+      return;
+    }
+    // while reading is paused the connection is waiting for its outbound queue
+    // to drain, which is bounded instead by the idle (keep-alive) deadline
+    const TimeoutReason wanted = reading_paused() ? TimeoutReason::KeepAlive : phase_timeout();
+    if (wanted == timer_reason_ && timer_id_.value != 0) {
+      return;
+    }
+    cancel_timer();
+    if (wanted == TimeoutReason::Body) {
+      body_check_bytes_ = parser_.body_bytes(); // the rate window starts with the body
+    }
+    arm_timer(self, wanted);
+  }
+
+  void on_timeout(const Ptr& self, TimeoutReason reason) {
+    switch (reason) {
+    case TimeoutReason::KeepAlive:
+      // idle for the whole timeout: close (after pending writes, if any)
+      close_after_write_ = true;
+      maybe_shutdown(self);
+      return;
+    case TimeoutReason::Head:
+      // the request head did not complete inside header_read_timeout: drop the
+      // slow client instead of holding one of the max_connections slots
+      shutdown(self);
+      return;
+    case TimeoutReason::Body: {
+      // the body must keep up with the minimum read rate over each window, so a
+      // body trickling one byte at a time cannot hold the connection forever
+      const std::uint64_t received = parser_.body_bytes();
+      const bool progressed = received > body_check_bytes_;
+      const std::uint64_t delta = progressed ? received - body_check_bytes_ : 0;
+      const std::uint64_t window_ms = static_cast<std::uint64_t>(server_->options_.body_read_timeout.count());
+      if (!progressed || delta * 1000 < server_->options_.min_body_read_rate * window_ms) {
+        shutdown(self);
+        return;
+      }
+      body_check_bytes_ = received;
+      arm_timer(self, TimeoutReason::Body);
+      return;
+    }
+    case TimeoutReason::None:
+    default:
+      return;
+    }
   }
 
   void cancel_timer() {
@@ -274,6 +353,7 @@ struct HttpServer::Core::Conn {
       server_->reactor_.cancel(timer_id_);
       timer_id_ = dojio::k_invalid_operation_id;
     }
+    timer_reason_ = TimeoutReason::None;
   }
 
   // ---- reading ------------------------------------------------------------
@@ -283,7 +363,7 @@ struct HttpServer::Core::Conn {
       return;
     }
     recv_in_flight_ = true;
-    arm_timer(self);
+    refresh_timer(self);
     recv_op_id_ = server_->reactor_.submit(
         dojio::recv(fd_, std::move(read_buf_)),
         [self](dojio::RingEngine&, dojio::Result<dojio::RecvResult<dojio::RegisteredBuffer>> r) {
@@ -308,18 +388,48 @@ struct HttpServer::Core::Conn {
       maybe_shutdown(self);
       return;
     }
-    cancel_timer();
     read_buf_ = std::move(r->buffer);
     feed(self, buffer_view(read_buf_)); // the parser copies what it keeps
     read_buf_.clear();                  // reset the chunk for the next recv
-    if (closed_) {
+    pump(self);
+  }
+
+  /// True while the connection must not read: the pipelining depth or the
+  /// outbound queue reached its watermark, so a slow reader cannot make the
+  /// server buffer without bound.
+  [[nodiscard]] bool reading_paused() const {
+    const std::uint64_t max_requests = server_->options_.max_pending_requests;
+    const std::uint64_t max_bytes = server_->options_.max_pending_write_bytes;
+    return (max_requests != 0 && pending_responses_.size() >= max_requests) ||
+           (max_bytes != 0 && pending_write_bytes_ >= max_bytes);
+  }
+
+  /// Resumes reading once the response/write queue drained below its
+  /// watermark, replaying the pipelined bytes that were already received.
+  void pump(const Ptr& self) {
+    if (pumping_ || closed_ || peer_eof_ || close_after_write_) {
       return;
     }
-    if (!close_after_write_) {
-      do_read(self);
-    } else {
-      maybe_shutdown(self);
+    if (reading_paused()) {
+      refresh_timer(self); // keep the paused deadline armed
+      return;
     }
+    pumping_ = true;
+    if (!deferred_input_.empty()) {
+      std::string data;
+      data.swap(deferred_input_);
+      feed(self, data);
+    }
+    pumping_ = false;
+    if (closed_ || peer_eof_ || close_after_write_) {
+      maybe_shutdown(self);
+      return;
+    }
+    if (!deferred_input_.empty() || reading_paused()) {
+      refresh_timer(self); // feed() paused again
+      return;
+    }
+    do_read(self);
   }
 
   void feed(const Ptr& self, std::string_view data) {
@@ -328,6 +438,12 @@ struct HttpServer::Core::Conn {
     bool drive_body = false; // after a Head step, complete the body even with no more bytes (Content-Length: 0)
     while ((!data.empty() || drive_body) && !closed_ && !close_after_write_) {
       drive_body = false;
+      if (reading_paused()) {
+        // the rest belongs to a pipelined request whose predecessor is not sent
+        // yet: keep it for pump() instead of dropping it
+        deferred_input_.assign(data);
+        return;
+      }
       auto fr = parser_.feed(data);
       data = fr.rest;
       switch (fr.step) {
@@ -337,7 +453,22 @@ struct HttpServer::Core::Conn {
         parser_.reset();
         send_error(self, fr.error);
         return;
-      case RequestParser::Step::Head:
+      case RequestParser::Step::Head: {
+        // the per-route body limit applies before any body byte is buffered, so
+        // an oversized message is refused instead of being read into memory
+        if (server_->options_.body_limit) {
+          const std::uint64_t route_limit =
+              server_->options_.body_limit(to_string(parser_.request().method), parser_.request().target);
+          const std::uint64_t global_limit = server_->options_.max_body_size;
+          const std::uint64_t limit =
+              route_limit == 0 || (global_limit != 0 && route_limit > global_limit) ? global_limit : route_limit;
+          parser_.set_max_body_size(limit);
+          if (limit != 0 && parser_.framing() == RequestParser::Framing::ContentLength &&
+              parser_.content_length() > limit) {
+            send_error(self, ParseError::BodyTooLarge);
+            return;
+          }
+        }
         // the body is still pending: honor Expect: 100-continue (RFC 9112 section 10.1.1)
         if (parser_.framing() != RequestParser::Framing::None && parser_.request().expect_continue()) {
           queue_write(fmt::format("{} 100 Continue\r\n\r\n", to_string(parser_.request().version)));
@@ -347,6 +478,7 @@ struct HttpServer::Core::Conn {
           drive_body = true; // re-drive the parser so a zero-length body completes
         }
         break;
+      }
       case RequestParser::Step::Message: {
         Request req = parser_.take_request();
         parser_.reset();
@@ -385,28 +517,33 @@ struct HttpServer::Core::Conn {
     kick_writer(self);
     if (close_after_write_) {
       maybe_shutdown(self);
-    } else {
-      arm_timer(self);
+      return;
     }
+    pump(self);
   }
 
   void handle_request(const Ptr& self, Request req) {
-    // decode a compressed request body (Content-Encoding, RFC 9110 section 8.4)
-    if (const auto ce = req.header("content-encoding"); ce.has_value() && !ce->empty()) {
-      const auto enc = parse_encoding(*ce);
-      if (!enc.has_value()) {
-        send_error(self, ParseError::UnsupportedContentEncoding); // 415
-        return;
-      }
-      if (*enc != Encoding::Identity) {
-        auto dec = decompress(*enc, req.body, server_->options_.max_body_size);
-        if (!dec.has_value()) {
-          send_error(self, ParseError::BadRequestLine); // 400: corrupt encoded body
+    // Request decompression is opt-in (Content-Encoding, RFC 9110 section 8.4):
+    // inflating on the engine thread is a denial of service vector, and a server
+    // that does not need encoded requests must not decode them at all.
+    if (server_->options_.decompress_requests) {
+      if (const auto ce = req.header("content-encoding"); ce.has_value() && !ce->empty()) {
+        const auto enc = parse_encoding(*ce);
+        if (!enc.has_value()) {
+          send_error(self, ParseError::UnsupportedContentEncoding); // 415
           return;
         }
-        req.body = std::move(*dec);
-        req.headers.erase("content-encoding");
-        req.headers.set("content-length", fmt::format("{}", req.body.size()));
+        if (*enc != Encoding::Identity) {
+          const std::uint64_t cap = server_->options_.max_decompressed_request_body_size;
+          auto dec = decompress(*enc, req.body, cap);
+          if (!dec.has_value()) {
+            send_error(self, ParseError::BadRequestLine); // 400: corrupt or oversized decoded body
+            return;
+          }
+          req.body = std::move(*dec);
+          req.headers.erase("content-encoding");
+          req.headers.set("content-length", fmt::format("{}", req.body.size()));
+        }
       }
     }
     // The handler completes the request now or later through the responder;
@@ -457,7 +594,10 @@ struct HttpServer::Core::Conn {
 
   // ---- writing ------------------------------------------------------------
 
-  void queue_write(std::string s) { pending_writes_.push_back(std::move(s)); }
+  void queue_write(std::string s) {
+    pending_write_bytes_ += static_cast<std::uint64_t>(s.size());
+    pending_writes_.push_back(std::move(s));
+  }
 
   void kick_writer(const Ptr& self) {
     if (!closed_ && !send_in_flight_ && !pending_writes_.empty()) {
@@ -474,6 +614,10 @@ struct HttpServer::Core::Conn {
   }
 
   void submit_send(const Ptr& self) {
+    // a write in flight suspends the connection deadline: a large response to a
+    // slow-but-steady reader must not be cut off mid-body. The outbound queue is
+    // bounded instead (max_pending_write_bytes), and the phase deadline is
+    // re-armed once the write completes.
     cancel_timer();
     // zero-copy view of the remaining bytes; send_buf_ outlives the operation
     const std::string_view view{send_buf_.data() + static_cast<std::size_t>(send_offset_),
@@ -500,6 +644,7 @@ struct HttpServer::Core::Conn {
       submit_send(self); // partial write: send the rest
       return;
     }
+    pending_write_bytes_ -= static_cast<std::uint64_t>(send_buf_.size());
     send_buf_.clear();
     send_offset_ = 0;
     if (!pending_writes_.empty()) {
@@ -510,7 +655,7 @@ struct HttpServer::Core::Conn {
       shutdown(self);
       return;
     }
-    arm_timer(self);
+    pump(self); // the outbound queue drained: resume a paused read
   }
 
   // ---- shutdown -----------------------------------------------------------
@@ -533,6 +678,8 @@ struct HttpServer::Core::Conn {
     closed_ = true;
     cancel_timer();
     pending_responses_.clear();
+    deferred_input_.clear();
+    pending_write_bytes_ = 0;
     if (recv_op_id_.value != 0) {
       server_->reactor_.cancel(recv_op_id_);
       recv_op_id_ = dojio::k_invalid_operation_id;
@@ -565,6 +712,10 @@ struct HttpServer::Core::Conn {
   dojio::RegisteredBuffer read_buf_;
   std::deque<std::string> pending_writes_;
   std::deque<std::shared_ptr<PendingResponse>> pending_responses_;
+  /// Pipelined bytes already received from the socket while reading was paused.
+  std::string deferred_input_;
+  std::uint64_t pending_write_bytes_ = 0;
+  std::uint64_t body_check_bytes_ = 0;
   std::string send_buf_;
   std::uint64_t send_offset_ = 0;
   bool send_in_flight_ = false;
@@ -572,6 +723,8 @@ struct HttpServer::Core::Conn {
   bool peer_eof_ = false;
   bool close_after_write_ = false;
   bool closed_ = false;
+  bool pumping_ = false;
+  TimeoutReason timer_reason_ = TimeoutReason::None;
   dojio::OperationId timer_id_{dojio::k_invalid_operation_id};
   std::uint64_t timer_generation_ = 0;
   dojio::OperationId recv_op_id_{dojio::k_invalid_operation_id};

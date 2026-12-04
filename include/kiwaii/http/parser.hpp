@@ -76,14 +76,18 @@ public:
   /// Consumes input starting at pos (advanced on return). On Complete, body()
   /// holds the decoded body; trailer fields of a chunked body are merged into
   /// trailer_sink when it is not null (framing fields are skipped).
+  /// max_trailer_bytes bounds the trailer section of a chunked body
+  /// cumulatively (0 = unlimited); over it a HeaderTooLarge error is reported.
   Step feed(std::string_view data, std::uint64_t& pos, std::uint64_t max_body_size, ParseError& error,
-            Headers* trailer_sink);
+            Headers* trailer_sink, std::uint64_t max_trailer_bytes);
 
   /// Completes a read-until-close body when the peer closed the connection.
   [[nodiscard]] Step feed_eof(ParseError& error);
 
   [[nodiscard]] const std::pmr::string& body() const { return body_; }
   [[nodiscard]] Framing framing() const { return framing_; }
+  /// Declared Content-Length that remains to be read (0 for other framings).
+  [[nodiscard]] std::uint64_t remaining() const { return remaining_; }
 
 private:
   enum class CState : std::uint8_t { Size, Data, DataEnd, Trailers };
@@ -96,6 +100,7 @@ private:
   CState cstate_ = CState::Size;
   std::pmr::string line_;
   std::uint64_t chunk_remaining_ = 0;
+  std::uint64_t trailer_bytes_ = 0;
 };
 
 } // namespace detail
@@ -127,8 +132,8 @@ public:
   /// resource backs the parsed request fields (target, headers, body).
   RequestParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0,
                 std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-      : max_header_size_(max_header_size), max_body_size_(max_body_size), request_(resource), body_reader_(resource),
-        line_(resource) {}
+      : max_header_size_(max_header_size), initial_max_body_size_(max_body_size), max_body_size_(max_body_size),
+        request_(resource), body_reader_(resource), line_(resource) {}
 
   [[nodiscard]] FeedResult feed(std::string_view data);
   /// The parsed request; valid from Step::Head on, complete at Step::Message.
@@ -138,6 +143,21 @@ public:
   [[nodiscard]] Request take_request() { return std::move(request_); }
   /// Framing of the body being read (valid from Step::Head on).
   [[nodiscard]] Framing framing() const { return body_reader_.framing(); }
+  /// Declared Content-Length of the body being read (0 when framed otherwise).
+  /// Valid from Step::Head on, i.e. before any body byte is consumed.
+  [[nodiscard]] std::uint64_t content_length() const { return body_reader_.remaining(); }
+  /// Overrides the body limit of the request currently being read (e.g. from a
+  /// per-route policy once the head is parsed). reset() restores the limit the
+  /// parser was constructed with.
+  void set_max_body_size(std::uint64_t max_body_size) { max_body_size_ = max_body_size; }
+  /// True while the request head is still being accumulated.
+  [[nodiscard]] bool head_pending() const { return state_ == State::Head; }
+  /// Bytes of the current request head received so far (0 = nothing yet).
+  [[nodiscard]] std::uint64_t head_bytes() const { return head_size_; }
+  /// Bytes of the body buffered so far.
+  [[nodiscard]] std::uint64_t body_bytes() const {
+    return static_cast<std::uint64_t>(body_reader_.body().size());
+  }
   /// Prepares the parser for the next request on the same connection.
   void reset();
 
@@ -148,6 +168,7 @@ private:
   [[nodiscard]] ParseError validate_head();
 
   std::uint64_t max_header_size_;
+  std::uint64_t initial_max_body_size_;
   std::uint64_t max_body_size_;
   State state_ = State::Head;
   Request request_;

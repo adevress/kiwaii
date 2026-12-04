@@ -46,6 +46,22 @@ struct ServerOptions {
   /// Maximum accepted decoded body size in bytes (0 = unlimited). Over the
   /// limit the server answers 413 and closes the connection.
   std::uint64_t max_body_size = 0;
+  /// Per-request body limit chosen from the request-line, called on the engine
+  /// thread as soon as a request head is parsed, before any body byte is
+  /// buffered. It returns the maximum body size for that request (0 = no
+  /// route-specific limit, i.e. max_body_size applies). The limit is bounded by
+  /// max_body_size: the parser rejects a message over either limit.
+  std::function<std::uint64_t(std::string_view method, std::string_view target)> body_limit;
+  /// Decode request bodies carrying Content-Encoding: gzip/deflate/x-gzip.
+  /// Off by default: inflating a request body on the engine thread is a denial
+  /// of service vector (decompression bombs, event-loop stalls), so only a
+  /// server that really needs it should opt in.
+  bool decompress_requests = false;
+  /// Maximum accepted size of a decoded (decompressed) request body in bytes
+  /// (0 = unlimited). Also applies to a body decoded with decompress_requests:
+  /// a bomb is rejected with 400 before it can be buffered. Ignored when
+  /// decompress_requests is false.
+  std::uint64_t max_decompressed_request_body_size = 1 * 1024 * 1024;
   /// listen(2) backlog.
   std::int32_t backlog = 128;
   /// Size of the per-connection read buffer, i.e. the size of every chunk of
@@ -63,6 +79,25 @@ struct ServerOptions {
   std::int32_t compression_level = 6;
   /// Idle keep-alive timeout; 0 disables it.
   std::chrono::milliseconds keep_alive_timeout{75000};
+  /// Total time a client is given to deliver one request head (request-line +
+  /// header section). The deadline is armed when the first byte of the head
+  /// arrives and is never extended by partial reads, so a slow-trickle client
+  /// cannot hold a connection slot. 0 disables it.
+  std::chrono::milliseconds header_read_timeout{10000};
+  /// Window over which a body being received must make progress (see
+  /// min_body_read_rate). A body that does not advance inside the window is
+  /// dropped. 0 disables both the window and the rate check.
+  std::chrono::milliseconds body_read_timeout{20000};
+  /// Minimum body read rate in bytes per second, enforced over each
+  /// body_read_timeout window; 0 disables the rate check.
+  std::uint64_t min_body_read_rate = 4096;
+  /// Maximum number of requests of one connection whose response is still
+  /// being built (pipelining) before reading pauses. Default 8 (0 = unbounded).
+  std::uint64_t max_pending_requests = 8;
+  /// High-water mark of the outbound queue of one connection, in bytes: over
+  /// it reading pauses until the writes drain (a slow reader cannot grow the
+  /// write queue without bound). Default 4 MiB (0 = unbounded).
+  std::uint64_t max_pending_write_bytes = 4 * 1024 * 1024;
   /// Value of the automatic Server response header.
   std::string server_name = "kiwaii/0.1";
   /// Set SO_REUSEPORT on the listening socket (multi-engine, share-nothing setups).
