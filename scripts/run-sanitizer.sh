@@ -3,7 +3,8 @@
 #
 # The script is meant to run inside the flake development shell
 # (`nix develop .#default`), which provides clang 18, the sanitizer runtimes,
-# cmake, ninja and every FetchContent dependency. It exits non-zero as soon as
+# cmake, ninja, the pkg-config dependencies (a non-LTO dojio, fmt, zlib,
+# OpenSSL) and every FetchContent test dependency. It exits non-zero as soon as
 # the configure, the build or any test fails, so it can gate CI.
 #
 # usage: scripts/run-sanitizer.sh <address|undefined>
@@ -37,7 +38,6 @@ cmake -G Ninja -S . -B "$build_dir" \
   -DCMAKE_BUILD_TYPE="$build_type" \
   "$sanitizer_flag" \
   -DKIWAII_LTO_OPT=OFF \
-  -DDOJIO_LTO_OPT=OFF \
   -DCMAKE_C_COMPILER=clang \
   -DCMAKE_CXX_COMPILER=clang++
 cmake --build "$build_dir"

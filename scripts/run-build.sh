@@ -3,9 +3,10 @@
 # command line.
 #
 # The script is meant to run inside the flake development shell
-# (`nix develop .#default`), which provides both compilers, cmake, ninja and
-# every FetchContent dependency. It exits non-zero as soon as the configure,
-# the build, a test or a benchmark fails, so it can gate CI.
+# (`nix develop .#default`), which provides both compilers, cmake, ninja, the
+# pkg-config dependencies (dojio, fmt, zlib, OpenSSL) and every FetchContent
+# test dependency. It exits non-zero as soon as the configure, the build, a test
+# or a benchmark fails, so it can gate CI.
 #
 # usage: scripts/run-build.sh <cc> <cxx> [build_type]
 set -euo pipefail
@@ -23,7 +24,6 @@ build_dir="build/ci-${cc}"
 cmake -G Ninja -S . -B "$build_dir" \
   -DCMAKE_BUILD_TYPE="$build_type" \
   -DKIWAII_LTO_OPT=OFF \
-  -DDOJIO_LTO_OPT=OFF \
   -DCMAKE_C_COMPILER="$cc" \
   -DCMAKE_CXX_COMPILER="$cxx"
 cmake --build "$build_dir"

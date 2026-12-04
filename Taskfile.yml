@@ -2,9 +2,9 @@ version: '3'
 
 # The `nix-*` tasks are thin wrappers around the flake: they enter the
 # development shell defined in flake.nix (`nix develop .#default`), which
-# provides clang-format 18, cmake, ninja, gcc, clang, zlib, openssl and every
-# FetchContent dependency. Prefer running the plain tasks from inside
-# `nix develop`.
+# provides clang-format 18, cmake, ninja, gcc, clang, dojio, fmt, zlib, openssl
+# and every FetchContent test dependency. Prefer running the plain tasks from
+# inside `nix develop`.
 tasks:
   format:
     cmds:

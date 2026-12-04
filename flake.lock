@@ -1,5 +1,26 @@
 {
   "nodes": {
+    "dojio": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796413250,
+        "narHash": "sha256-UAEs7eAJd9xdOuMfLiMJKPQU0cBdy4zKgTCuGeM311Q=",
+        "owner": "radiostreams",
+        "repo": "dojio",
+        "rev": "ca0e0cb86e1f5a86262a8630056da16a7ede6671",
+        "type": "github"
+      },
+      "original": {
+        "owner": "radiostreams",
+        "repo": "dojio",
+        "rev": "ca0e0cb86e1f5a86262a8630056da16a7ede6671",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1782847189,
@@ -18,6 +39,7 @@
     },
     "root": {
       "inputs": {
+        "dojio": "dojio",
         "nixpkgs": "nixpkgs"
       }
     }

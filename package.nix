@@ -1,12 +1,12 @@
 # Nix derivation for kiwaii.
 #
-# kiwaii is built around CMake FetchContent. Dependencies that are already
-# packaged in nixpkgs (fmt, doctest, nanobench, tl::expected, cxxopts) are taken
-# from the nixpkgs instance passed to this recipe; dojio, which is not packaged
-# in nixpkgs, is passed in by the caller (default.nix / flake.nix) after being
-# resolved from GitHub. Every source is handed to CMake through the standard
-# FETCHCONTENT_SOURCE_DIR_<NAME> overrides, so the sandboxed configure step
-# never touches the network.
+# Runtime and public dependencies are taken from nixpkgs (zlib, OpenSSL, fmt,
+# tl::expected) and linked through pkg-config/CMake. dojio is not part of
+# nixpkgs: the caller (default.nix / flake.nix) passes the pre-built derivation
+# produced by dojio's own upstream nix recipe, so kiwaii never builds dojio
+# from source. Test and benchmark only sources (doctest, nanobench, cxxopts)
+# are handed to CMake through the standard FETCHCONTENT_SOURCE_DIR_<NAME>
+# overrides, so the sandboxed configure step never touches the network.
 #
 # The optional `sanitizer` argument selects one of the CMake sanitizer switches
 # so the flake can expose address/undefined sanitizer packages (`nix build
@@ -19,14 +19,16 @@
   pkg-config,
   zlib,
   openssl,
-  # dojio source, resolved by the caller (default.nix / flake.nix)
+  # dojio derivation (the asynchronous io_uring runtime), built by dojio's
+  # upstream nix recipe and passed in by the caller.
   dojio,
-  # dependencies already packaged in nixpkgs: their sources are handed to CMake
-  # FetchContent instead of being fetched again
+  # public/runtime dependencies from nixpkgs
   fmt,
+  tl-expected,
+  # test and benchmark only dependencies: their sources are handed to CMake
+  # FetchContent instead of being fetched again
   doctest,
   nanobench,
-  tl-expected,
   cxxopts,
   sanitizer ? null,
 }:
@@ -35,11 +37,8 @@ let
   # exposed through passthru so the dev shell can point CMake at the same
   # read-only sources instead of hitting the network
   fetchContentSources = {
-    inherit dojio;
-    fmt = fmt.src;
     doctest = doctest.src;
     nanobench = nanobench.src;
-    tl_expected = tl-expected.src;
     cxxopts = cxxopts.src;
   };
 
@@ -73,26 +72,24 @@ stdenv.mkDerivation (finalAttrs: {
   buildInputs = [
     zlib
     openssl
+    dojio
+    fmt
+    tl-expected
   ];
 
   cmakeFlags = [
-    # both LTO switches are off: dojio is a FetchContent subproject and its
-    # own DOJIO_LTO_OPT would otherwise emit LTO objects that are linked
-    # without the LTO plugin, producing "undefined reference" failures
+    # LTO is disabled to avoid potential toolchain mismatches with the
+    # pre-built dojio dependency.
     "-DKIWAII_LTO_OPT=OFF"
-    "-DDOJIO_LTO_OPT=OFF"
     # the nixpkgs CMake hook passes absolute install dirs, which dojio's and
     # kiwaii's relocatable .pc templates join into a broken `${prefix}//...`;
     # keep them relative so the generated pkg-config files are valid
     "-DCMAKE_INSTALL_LIBDIR=lib"
     "-DCMAKE_INSTALL_INCLUDEDIR=include"
     "-DCMAKE_INSTALL_BINDIR=bin"
-    "-DFETCHCONTENT_SOURCE_DIR_DOJIO=${fetchContentSources.dojio}"
     "-DFETCHCONTENT_SOURCE_DIR_CXXOPTS=${fetchContentSources.cxxopts}"
-    "-DFETCHCONTENT_SOURCE_DIR_FMT=${fetchContentSources.fmt}"
     "-DFETCHCONTENT_SOURCE_DIR_DOCTEST=${fetchContentSources.doctest}"
     "-DFETCHCONTENT_SOURCE_DIR_NANOBENCH=${fetchContentSources.nanobench}"
-    "-DFETCHCONTENT_SOURCE_DIR_TL_EXPECTED=${fetchContentSources.tl_expected}"
   ]
   ++ lib.optionals (sanitizer != null) sanitizerFlags.${sanitizer};
 

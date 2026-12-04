@@ -7,21 +7,30 @@
 # set, e.g. from the flake); otherwise the pinned collection is imported.
 {
   system ? builtins.currentSystem,
-  nixpkgs ? builtins.fetchTarball "https://github.com/NixOS/nixpkgs/archive/refs/heads/nixos-25.11.tar.gz",
+  # pinned nixos-25.11 revision, the same one locked by flake.nix
+  nixpkgs ? builtins.fetchTarball {
+    url = "https://github.com/NixOS/nixpkgs/archive/b6018f87da91d19d0ab4cf979885689b469cdd41.tar.gz";
+    sha256 = "sha256-twXPFqFsrrY5r28Zh7Homgcp2gUMBgQ6WDS98Q/3xFI=";
+  },
   pkgs ? import nixpkgs { inherit system; },
+  # Pre-built dojio derivation. The flake passes the package produced by
+  # dojio's upstream recipe; non-flake users can pass it explicitly or import
+  # dojio's flake as an overlay so that pkgs.dojio exists. dojio is not part of
+  # nixpkgs and is never built from a source checkout here.
+  dojio ? null,
 }:
 {
   inherit pkgs;
 
-  # dojio is not packaged in nixpkgs: fall back to the last version on GitHub
   dojio =
-    if pkgs ? dojio then
+    if dojio != null then
+      dojio
+    else if pkgs ? dojio then
       pkgs.dojio
     else
-      pkgs.fetchFromGitHub {
-        owner = "radiostreams";
-        repo = "dojio";
-        rev = "af71d1b31d5ac776011ac86de5a2de25b9ee0a5b";
-        hash = "sha256-tWZhaM4Yt2OHmBEAJlcNX2ThYuJ9f2iynt2AVZFXzDE=";
-      };
+      throw ''
+        dojio is not available in the selected nixpkgs.
+        Use the flake, import dojio's flake as an overlay so pkgs.dojio exists,
+        or pass the upstream dojio package explicitly (--arg dojio <path>).
+      '';
 }
