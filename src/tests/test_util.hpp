@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -55,6 +56,9 @@ struct RawConn {
 
   [[nodiscard]] bool ok() const { return fd >= 0; }
 
+  /// Overall deadline for a whole read_until_eof()/read_http_response() call.
+  static constexpr std::int64_t k_read_deadline_ms = 10'000;
+
   void set_recv_timeout(std::int64_t ms) {
     timeval tv{};
     tv.tv_sec = static_cast<time_t>(ms / 1000);                                         // C API boundary
@@ -74,41 +78,73 @@ struct RawConn {
     return true;
   }
 
-  /// One recv() with the current timeout; empty on timeout/EOF.
-  std::string read_some() {
-    char buf[65536];
-    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0); // C API boundary
-    if (n <= 0) {
-      return {};
+  /// Outcome of one recv() attempt.
+  enum class RecvOutcome { Data, EndOfStream, TimedOut, Failed };
+
+  /// One recv() with the current timeout, retrying on EINTR so a signal never
+  /// looks like an end of stream.
+  RecvOutcome recv_once(std::string& out) {
+    for (;;) {
+      char buf[65536];
+      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0); // C API boundary
+      if (n > 0) {
+        out.assign(buf, static_cast<std::size_t>(n));
+        return RecvOutcome::Data;
+      }
+      if (n == 0) {
+        return RecvOutcome::EndOfStream;
+      }
+      if (errno == EINTR) {
+        continue; // interrupted by a signal: retry instead of reporting EOF
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        return RecvOutcome::TimedOut;
+      }
+      return RecvOutcome::Failed;
     }
-    return std::string(buf, static_cast<std::size_t>(n));
   }
 
-  /// Read until the peer closes.
-  std::string read_until_eof() {
-    std::string out;
+  /// Appends the next chunk to out. Returns false on end of stream, on a socket
+  /// error or once the overall deadline is reached. A per-recv timeout (which
+  /// SO_RCVTIMEO reports as EAGAIN) is retried until then, so a transient stall
+  /// on a loaded CI runner does not truncate an otherwise valid response.
+  bool read_more(std::string& out, std::chrono::steady_clock::time_point deadline) {
     for (;;) {
-      const auto chunk = read_some();
-      if (chunk.empty()) {
+      std::string chunk;
+      switch (recv_once(chunk)) {
+      case RecvOutcome::Data:
+        out += chunk;
+        return true;
+      case RecvOutcome::EndOfStream:
+      case RecvOutcome::Failed:
+        return false;
+      case RecvOutcome::TimedOut:
+        if (std::chrono::steady_clock::now() >= deadline) {
+          return false;
+        }
         break;
       }
-      out += chunk;
+    }
+  }
+
+  /// Read until the peer closes (bounded by a generous overall deadline).
+  std::string read_until_eof() {
+    std::string out;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{k_read_deadline_ms};
+    for (;;) {
+      if (!read_more(out, deadline)) {
+        break;
+      }
     }
     return out;
   }
 
   /// Read one full HTTP response (head + body per Content-Length / chunked /
-  /// read-until-close), tolerating fragmentation.
+  /// read-until-close), tolerating fragmentation and slow peers.
   std::string read_http_response() {
     std::string out;
-    auto more = [&]() {
-      const auto chunk = read_some();
-      if (chunk.empty()) {
-        return false;
-      }
-      out += chunk;
-      return true;
-    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{k_read_deadline_ms};
+    auto more = [&]() { return read_more(out, deadline); };
     while (out.find("\r\n\r\n") == std::string::npos) {
       if (!more()) {
         return out;
@@ -197,16 +233,18 @@ struct RunningServer {
   }
 
   void stop() {
-    if (thread.joinable()) {
-      if (port != 0) {
-        RawConn c{port};
-        if (c.ok()) {
-          c.send_all("GET /__stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-          c.read_until_eof();
-        }
-      }
-      thread.join();
+    if (!thread.joinable()) {
+      return;
     }
+    RawConn c{port};
+    if (c.ok()) {
+      c.send_all("GET /__stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    }
+    // Keep the client socket alive until the server thread has exited so the stop
+    // request is delivered, but do not wait for the response: Core::stop() stops
+    // the engine as soon as the handler returns, so the connection may never be
+    // closed and waiting for EOF would just burn the recv timeout.
+    thread.join();
     port = 0;
   }
 };
