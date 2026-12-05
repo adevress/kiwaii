@@ -28,6 +28,10 @@
  - Create build directory `mkdir -p build-agent`
  - Run `cd build-agent && cmake -G Ninja ../ && ninja -v`
 
+## Dependency resolution
+
+- Read @misc/PACKAGING_GUIDELINES.md for dependency resolution
+
 ## Test instructions
  - Run `ctest -V`
 

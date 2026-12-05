@@ -20,4 +20,4 @@ Requires: dojio
 # needs: the archive leaves deflate/inflate and the OpenSSL symbols to the final
 # link. A shared consumer would get them through their DT_NEEDED entries and can
 # use `pkg-config --libs` instead.
-Requires.private: zlib libssl libcrypto
+Requires.private: fmt zlib libssl libcrypto

@@ -42,10 +42,12 @@ cmake -G Ninja ../
 ninja -v
 ```
 
-dojio is pulled automatically with CMake `FetchContent`. When a sibling
-`../dojio` checkout exists it is reused as the FetchContent source directory, so
-the build also works offline. To link an already installed dojio through
-pkg-config instead, pass `-DKIWAII_EXTERNAL_DOJII=ON`.
+dojio, fmt, zlib and OpenSSL are resolved through pkg-config, so an installed
+dojio is required. The Nix workflow (`nix develop` or `nix build`) provides it
+automatically; otherwise install dojio from its own repository (for example
+with `nix build .#dojio` there). The test-only dependencies (doctest, nanobench
+and cxxopts) are still fetched with CMake `FetchContent`, and a sibling
+`../dojio` checkout's already fetched sources are reused when present.
 
 ### Tests and benchmarks
 
@@ -71,17 +73,49 @@ task nix-sanitizer-undefined
 
 ## Nix
 
-Every CI job runs inside Nix shells pinned to a single nixpkgs revision (see
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) and `Taskfile.yml`), so
-gcc, clang and the sanitizer builds are reproducible without a global
-toolchain:
+The repository ships a Nix flake (`flake.nix`, `package.nix`, `default.nix`)
+based on the **nixos-25.11** package collection. `dependencies.nix` owns the
+pinned nixpkgs point and `package.nix` only receives dependencies as lambda
+arguments. dojio 0.4.0 is consumed as a pre-built dependency from its own
+upstream flake recipe (`dojio.packages.<system>.dojio`), not rebuilt from a
+source checkout here. The clang-based packages use the upstream
+`dojio-clang` variant, whose non-LTO objects are linkable by clang. Neither the
+flake nor the CI hard-codes a list of `nix shell` packages.
 
 ```sh
-nix shell github:NixOS/nixpkgs/5646423bfac84ec68dfc60f2a322e627ef0d6a95#gcc \
-           github:NixOS/nixpkgs/5646423bfac84ec68dfc60f2a322e627ef0d6a95#cmake \
-           github:NixOS/nixpkgs/5646423bfac84ec68dfc60f2a322e627ef0d6a95#ninja \
-           github:NixOS/nixpkgs/5646423bfac84ec68dfc60f2a322e627ef0d6a95#git \
-           --command sh -c 'cmake -G Ninja -S . -B build-agent && cmake --build build-agent && ctest --test-dir build-agent --output-on-failure'
+# build the library with the default (gcc) toolchain
+nix build .#kiwaii
+
+# clang and sanitizer variants (all built with clang)
+nix build .#kiwaii-clang
+nix build .#kiwaii-asan
+nix build .#kiwaii-ubsan
+
+# development shell: gcc, clang, clang-format, cmake, ninja, zlib, OpenSSL and
+# every FetchContent dependency (exported through FETCHCONTENT_SOURCE_DIR_*)
+nix develop
+```
+
+From inside the development shell the usual tasks are available:
+
+```sh
+task check-format
+bash scripts/run-build.sh gcc g++
+bash scripts/run-build.sh clang clang++
+bash scripts/run-sanitizer.sh address
+bash scripts/run-sanitizer.sh undefined
+```
+
+For non-flake workflows, `default.nix` returns the union of the nixpkgs package
+collection with the locally defined `kiwaii` target added on top, so the same
+`kiwaii` derivation as the flake is available together with every nixpkgs
+package. Since dojio is not part of nixpkgs, pass the pre-built derivation from
+dojio's upstream recipe explicitly (or import dojio's flake as an overlay so
+that `pkgs.dojio` exists):
+
+```sh
+nix-build -A kiwaii --arg dojio /path/to/dojio-result
+nix-build -A kiwaii --arg nixpkgs /path/to/nixpkgs --arg dojio /path/to/dojio-result
 ```
 
 ## Formatting
