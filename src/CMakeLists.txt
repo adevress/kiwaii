@@ -14,12 +14,12 @@ function(kiwaii_add_library target_name)
             $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     )
 
-    # dojio is a public dependency: the public kiwaii headers use dojio types
-    # (RingEngine, Result, FileDescriptor, Ipv4Endpoint, RegisteredBuffer). fmt
-    # is used in header-only mode inside the library; zlib backs the content
-    # codings.
-    target_link_libraries(${target_name} PUBLIC ${KIWAII_DOJIO_TARGET} ${LIB_PUBLIC_LIBS} ${KIWAII_COMMON_LINK_FLAGS})
-    target_link_libraries(${target_name} PRIVATE fmt::fmt ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto ${LIB_PRIVATE_LIBS})
+    # dojio and tl::expected are public dependencies: the public kiwaii headers
+    # use dojio types (RingEngine, Result, FileDescriptor, Ipv4Endpoint,
+    # RegisteredBuffer) and <tl/expected.hpp>. fmt is used by the implementation
+    # only; zlib backs the content codings.
+    target_link_libraries(${target_name} PUBLIC ${KIWAII_DOJIO_TARGET} ${KIWAII_TL_EXPECTED_TARGET} ${LIB_PUBLIC_LIBS} ${KIWAII_COMMON_LINK_FLAGS})
+    target_link_libraries(${target_name} PRIVATE ${KIWAII_FMT_TARGET} ${KIWAII_ZLIB_TARGET} ${KIWAII_OPENSSL_TARGET} ${LIB_PRIVATE_LIBS})
 
     target_compile_options(${target_name} PRIVATE ${KIWAII_COMMON_FLAGS})
 endfunction()
@@ -86,18 +86,18 @@ kiwaii_add_test(kiwaii_unit_tests
         "tests/test_dns_name.cpp"
         "tests/test_dns_message.cpp"
         "tests/test_dns_resolver.cpp"
-    LIBS kiwaii fmt::fmt OpenSSL::SSL OpenSSL::Crypto
+    LIBS kiwaii ${KIWAII_FMT_TARGET} ${KIWAII_OPENSSL_TARGET}
 )
 
 # benchmarks (nanobench)
 kiwaii_add_bench(kiwaii_benchmarks
     SOURCES "benches/bench_kiwaii.cpp"
-    LIBS kiwaii fmt::fmt
+    LIBS kiwaii ${KIWAII_FMT_TARGET}
 )
 
 # the kwi command line tool: fetch (HTTP client) and serve (HTTP server) plus
 # the DNS resolution used by fetch
 add_executable(kwi)
 target_sources(kwi PRIVATE "kwi/main.cpp")
-target_link_libraries(kwi PRIVATE kiwaii fmt::fmt cxxopts Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
+target_link_libraries(kwi PRIVATE kiwaii ${KIWAII_FMT_TARGET} cxxopts Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
 target_compile_options(kwi PRIVATE ${KIWAII_COMMON_FLAGS})

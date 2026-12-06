@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Configure, build and run the kiwaii test suite under one sanitizer, using a
-# pinned nixpkgs toolchain. The script exits non-zero as soon as the configure,
-# the build or any test fails, so it can gate CI.
+# Configure, build and run the kiwaii test suite under one sanitizer.
+#
+# The script is meant to run inside the flake development shell
+# (`nix develop .#default`), which provides clang 18, the sanitizer runtimes,
+# cmake, ninja, the pkg-config dependencies (a non-LTO dojio, fmt, zlib,
+# OpenSSL) and every FetchContent test dependency. It exits non-zero as soon as
+# the configure, the build or any test fails, so it can gate CI.
 #
 # usage: scripts/run-sanitizer.sh <address|undefined>
-#
-# Environment (defaults match the ones pinned in Taskfile.yml and the CI):
-#   NIXPKGS_REV  nixpkgs revision used by the address/undefined builds
-
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
@@ -17,63 +17,40 @@ fi
 
 sanitizer="$1"
 build_type="RelWithDebInfo"
-nixpkgs_rev="${NIXPKGS_REV:-5646423bfac84ec68dfc60f2a322e627ef0d6a95}"
-
-run_address() {
-  local build_dir="build/sanitizer-address"
-  export build_dir build_type
-  nix shell \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#llvmPackages_18.clang" \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#cmake" \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#ninja" \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#git" \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#cacert" \
-    --command sh -c '
-      set -e
-      cmake -G Ninja -S . -B "$build_dir" \
-        -DCMAKE_BUILD_TYPE="$build_type" \
-        -DKIWAII_SANITIZER_ADDRESS=ON \
-        -DKIWAII_LTO_OPT=OFF \
-        -DCMAKE_C_COMPILER=clang \
-        -DCMAKE_CXX_COMPILER=clang++
-      cmake --build "$build_dir"
-      ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1 \
-        ctest --test-dir "$build_dir" --output-on-failure
-    '
-}
-
-run_undefined() {
-  local build_dir="build/sanitizer-undefined"
-  export build_dir build_type
-  nix shell \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#llvmPackages_18.clang" \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#cmake" \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#ninja" \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#git" \
-    "github:NixOS/nixpkgs/${nixpkgs_rev}#cacert" \
-    --command sh -c '
-      set -e
-      cmake -G Ninja -S . -B "$build_dir" \
-        -DCMAKE_BUILD_TYPE="$build_type" \
-        -DKIWAII_SANITIZER_UNDEFINED=ON \
-        -DKIWAII_LTO_OPT=OFF \
-        -DCMAKE_C_COMPILER=clang \
-        -DCMAKE_CXX_COMPILER=clang++
-      cmake --build "$build_dir"
-      UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-        ctest --test-dir "$build_dir" --output-on-failure
-    '
-}
+build_dir="build/sanitizer-${sanitizer}"
 
 case "${sanitizer}" in
   address)
-    run_address
+    sanitizer_flag="-DKIWAII_SANITIZER_ADDRESS=ON"
+    test_env="ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1"
     ;;
   undefined)
-    run_undefined
+    sanitizer_flag="-DKIWAII_SANITIZER_UNDEFINED=ON"
+    test_env="UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
     ;;
   *)
     echo "unknown sanitizer: ${sanitizer} (expected address or undefined)" >&2
     exit 2
     ;;
 esac
+
+cmake -G Ninja -S . -B "$build_dir" \
+  -DCMAKE_BUILD_TYPE="$build_type" \
+  "$sanitizer_flag" \
+  -DKIWAII_LTO_OPT=OFF \
+  -DCMAKE_C_COMPILER=clang \
+  -DCMAKE_CXX_COMPILER=clang++
+cmake --build "$build_dir"
+
+# The kiwaii server tests register a 16 MiB io_uring buffer pool, which needs a
+# matching RLIMIT_MEMLOCK. Raise the soft limit when the hard limit allows it
+# and, on CI runners where the hard limit is too low for an unprivileged
+# process, re-run ctest through `sudo prlimit`. ctest is called by absolute path
+# so it is still found after `sudo` resets PATH to its secure_path.
+ctest_cmd=(env $test_env "$(command -v ctest)" --test-dir "$build_dir" --output-on-failure)
+if ! ulimit -l unlimited 2>/dev/null; then
+  if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    ctest_cmd=(sudo -n prlimit --memlock=unlimited:unlimited -- "${ctest_cmd[@]}")
+  fi
+fi
+"${ctest_cmd[@]}"
