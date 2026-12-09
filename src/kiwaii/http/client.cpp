@@ -34,8 +34,18 @@ struct HttpClient::State {
         parser_(options_.max_header_size, options_.max_body_size, options_.resource),
         read_buf_(static_cast<std::size_t>(options_.read_buffer_size), '\0') {}
 
+  /// Last-resort cleanup: when the last SharedValue handle drops, close the
+  /// descriptor synchronously if the connection was not shut down properly.
+  ~State() {
+    if (fd_) {
+      closed_ = true;
+      ::close(fd_.value()); // C API boundary
+      fd_ = dojio::FileDescriptor{-1};
+    }
+  }
+
   struct Pending {
-    HttpClient::RequestCallback cb;
+    dojio::BoxPtr<detail::ResponseCallback> cb;
     bool head = false;
   };
 
@@ -87,7 +97,7 @@ struct HttpClient::State {
       }
       auto cb = std::move(connect_cb_);
       if (cb) {
-        cb(tl::unexpected(r.error()));
+        (*cb)(reactor_, tl::unexpected(r.error()));
       }
       return;
     }
@@ -101,9 +111,13 @@ struct HttpClient::State {
     connected_ = true;
     auto cb = std::move(connect_cb_);
     if (cb) {
-      cb(dojio::Result<void>{});
+      (*cb)(reactor_, dojio::Result<void>{});
     }
-    do_read(self);
+    // a callback that started a TLS upgrade has set options_.tls: the handshake
+    // drives the reads and the writer stays parked until it completes
+    if (!options_.tls) {
+      do_read(self);
+    }
     kick_writer(self); // flush requests queued while connecting
   }
 
@@ -143,7 +157,7 @@ struct HttpClient::State {
       {
         auto cb = std::move(connect_cb_);
         if (cb) {
-          cb(dojio::Result<void>{});
+          (*cb)(reactor_, dojio::Result<void>{});
         }
       }
       do_read(self);
@@ -203,7 +217,7 @@ struct HttpClient::State {
     connecting_ = false;
     auto cb = std::move(connect_cb_);
     if (cb) {
-      cb(tl::unexpected(error));
+      (*cb)(reactor_, tl::unexpected(error));
     }
     fail_all(error);
     shutdown();
@@ -417,7 +431,9 @@ struct HttpClient::State {
       if (const auto enc = parse_encoding(*ce); enc.has_value() && *enc != Encoding::Identity) {
         auto dec = decompress(*enc, res.body, options_.max_body_size);
         if (!dec.has_value()) {
-          p.cb(tl::unexpected(dojio::IoError{-EBADMSG}));
+          if (p.cb) {
+            (*p.cb)(reactor_, tl::unexpected(dojio::IoError{-EBADMSG}));
+          }
           return;
         }
         res.body = std::move(*dec);
@@ -428,7 +444,9 @@ struct HttpClient::State {
     if (!keep_alive) {
       server_close_ = true; // the server will close after this response
     }
-    p.cb(dojio::Result<Response>{std::move(res)});
+    if (p.cb) {
+      (*p.cb)(reactor_, dojio::Result<Response>{std::move(res)});
+    }
   }
 
   void feed(const Ptr& self, std::string_view data) {
@@ -540,7 +558,7 @@ struct HttpClient::State {
   // ---- writing ------------------------------------------------------------
 
   void kick_writer(const Ptr& self) {
-    if (!closed_ && connected_ && !send_in_flight_ && !write_busy_ && !write_queue_.empty()) {
+    if (!closed_ && connected_ && !connecting_ && !send_in_flight_ && !write_busy_ && !write_queue_.empty()) {
       do_write(self);
     }
   }
@@ -599,12 +617,16 @@ struct HttpClient::State {
   void fail_all(dojio::ErrorCode error) {
     if (connect_cb_ && connecting_) {
       auto cb = std::move(connect_cb_);
-      cb(tl::unexpected(error));
+      if (cb) {
+        (*cb)(reactor_, tl::unexpected(error));
+      }
     }
     while (!pending_.empty()) {
       auto p = std::move(pending_.front());
       pending_.pop_front();
-      p.cb(tl::unexpected(error));
+      if (p.cb) {
+        (*p.cb)(reactor_, tl::unexpected(error));
+      }
     }
   }
 
@@ -653,7 +675,7 @@ struct HttpClient::State {
   bool connected_ = false;
   bool closed_ = false;
   bool server_close_ = false;
-  HttpClient::ConnectCallback connect_cb_;
+  dojio::BoxPtr<detail::ConnectCallback> connect_cb_;
   std::deque<Pending> pending_;
   ResponseParser parser_;
   std::string read_buf_;
@@ -683,47 +705,91 @@ struct HttpClient::State {
 // ---------------------------------------------------------------- HttpClient
 
 HttpClient::HttpClient(dojio::RingEngine& reactor, ClientOptions options)
-    : state_(dojio::SharedValue<State>::make(std::pmr::new_delete_resource(), reactor, std::move(options))) {}
+    : state_(dojio::SharedValue<State>::make_with_allocator(std::pmr::new_delete_resource(), reactor,
+                                                            std::move(options))) {}
 
-HttpClient::~HttpClient() {
-  // last-resort cleanup: normally close() is called and the reactor is drained first
-  if (state_ && state_->fd_) {
-    state_->closed_ = true;
-    ::close(state_->fd_.value()); // C API boundary
-    state_->fd_ = dojio::FileDescriptor{-1};
-  }
-}
+HttpClient::HttpClient(dojio::SharedValue<State> state) : state_(std::move(state)) {}
 
-void HttpClient::connect(dojio::Ipv4Endpoint endpoint, ConnectCallback callback) {
+HttpClient::~HttpClient() = default;
+
+HttpClient::HttpClient(HttpClient&& other) noexcept = default;
+HttpClient& HttpClient::operator=(HttpClient&& other) noexcept = default;
+
+dojio::OperationId HttpClient::connect(dojio::Ipv4Endpoint endpoint,
+                                       dojio::BoxPtr<detail::ConnectCallback> callback) const {
   auto& s = *state_;
   if (s.closed_ || s.connected_ || s.connecting_) {
-    callback(tl::unexpected(dojio::IoError{-EALREADY}));
-    return;
+    if (callback) {
+      (*callback)(s.reactor_, tl::unexpected(dojio::IoError{-EALREADY}));
+    }
+    return dojio::k_invalid_operation_id;
   }
   auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
                                    dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
   if (!sock.has_value()) {
-    callback(tl::unexpected(sock.error()));
-    return;
+    if (callback) {
+      (*callback)(s.reactor_, tl::unexpected(sock.error()));
+    }
+    return dojio::k_invalid_operation_id;
   }
   s.fd_ = *sock;
   s.endpoint_ = endpoint;
   s.connecting_ = true;
   s.connect_cb_ = std::move(callback);
   s.arm_timer(state_); // connect timeout
-  s.reactor_.submit(dojio::connect(s.fd_, endpoint),
-                    [self = state_](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) {
-                      self->on_connect(self, std::move(r));
-                    });
+  return s.reactor_.submit(dojio::connect(s.fd_, endpoint),
+                           [self = state_](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) {
+                             self->on_connect(self, std::move(r));
+                           });
 }
 
-void HttpClient::request(Request request, RequestCallback callback) {
+dojio::OperationId HttpClient::start_tls(dojio::SharedValue<tls::Context> context, ClientOptions options,
+                                         dojio::BoxPtr<detail::ConnectCallback> callback) const {
+  auto& s = *state_;
+  if (s.closed_ || !s.connected_ || s.connecting_ || s.options_.tls) {
+    if (callback) {
+      (*callback)(s.reactor_, tl::unexpected(dojio::IoError{-EALREADY}));
+    }
+    return dojio::k_invalid_operation_id;
+  }
+  s.options_.tls = true;
+  s.options_.server_name = std::move(options.server_name);
+  s.options_.ca_file = std::move(options.ca_file);
+  s.options_.verify_peer = options.verify_peer;
+  s.connect_cb_ = std::move(callback);
+  s.connecting_ = true;
+  s.tls_context_ = std::move(context);
+  if (!s.tls_context_ || s.options_.server_name.empty()) {
+    s.tls_fail_connect(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+    return dojio::k_invalid_operation_id;
+  }
+  auto session = tls::Session::create(*s.tls_context_, s.options_.server_name);
+  if (!session.has_value()) {
+    s.tls_fail_connect(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+    return dojio::k_invalid_operation_id;
+  }
+  s.tls_ = std::move(*session);
+  s.tls_handshake_step(state_);
+  return dojio::k_invalid_operation_id;
+}
+
+void HttpClient::connect(dojio::Ipv4Endpoint endpoint, ConnectCallback callback) {
+  connect(endpoint, kiwaii::detail::make_callback<dojio::Result<void>>(
+                        std::pmr::get_default_resource(),
+                        [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<void> result) {
+                          callback(std::move(result));
+                        }));
+}
+
+dojio::OperationId HttpClient::request(Request request, dojio::BoxPtr<detail::ResponseCallback> callback) const {
   auto& s = *state_;
   // requests may be queued while the connect is still in flight (pipelining);
   // they are written once on_connect() fires
   if (s.closed_ || (!s.connected_ && !s.connecting_)) {
-    callback(tl::unexpected(dojio::IoError{-ENOTCONN}));
-    return;
+    if (callback) {
+      (*callback)(s.reactor_, tl::unexpected(dojio::IoError{-ENOTCONN}));
+    }
+    return dojio::k_invalid_operation_id;
   }
   // fill the defaults the client owns
   if (!request.headers.contains("host")) {
@@ -747,20 +813,46 @@ void HttpClient::request(Request request, RequestCallback callback) {
   s.pending_.push_back({std::move(callback), request.method == Method::Head});
   s.write_queue_.push_back(serialize_request(request));
   s.arm_timer(state_);
-  if (s.connected_) {
+  if (s.connected_ && !s.connecting_) {
     s.kick_writer(state_);
   }
+  return dojio::k_invalid_operation_id;
+}
+
+void HttpClient::request(Request request, RequestCallback callback) {
+  this->request(std::move(request),
+                kiwaii::detail::make_callback<dojio::Result<Response>>(
+                    std::pmr::get_default_resource(),
+                    [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<Response> result) {
+                      callback(std::move(result));
+                    }));
 }
 
 bool HttpClient::is_open() const { return state_->connected_ && !state_->closed_; }
 
-void HttpClient::close() {
+ClientConnection HttpClient::share() const { return ClientConnection{state_}; }
+
+void HttpClient::close() const {
   auto& s = *state_;
   if (s.closed_) {
     return;
   }
   s.fail_all(dojio::Cancelled{}); // pending requests fail with Cancelled
   s.shutdown();
+}
+
+TcpStreamOp prepare_tcp_stream(dojio::Ipv4Endpoint endpoint, ClientOptions options,
+                               std::pmr::memory_resource* resource) {
+  return TcpStreamOp{endpoint, std::move(options), resource};
+}
+
+TlsStreamOp prepare_tls_stream(ClientConnection stream, dojio::SharedValue<tls::Context> context, ClientOptions options,
+                               std::pmr::memory_resource* resource) {
+  return TlsStreamOp{std::move(stream), std::move(context), std::move(options), resource};
+}
+
+RequestOp prepare_request(Request request, std::pmr::memory_resource* resource) {
+  return RequestOp{std::move(request), resource};
 }
 
 Request make_request(Method method, const Url& url, std::string_view body, std::string_view content_type,

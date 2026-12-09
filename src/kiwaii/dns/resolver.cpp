@@ -33,7 +33,8 @@ public:
   using Ptr = dojio::SharedValue<Query>;
 
   Query(dojio::RingEngine& engine, const ResolverOptions& options, std::vector<dojio::Ipv4Endpoint> servers,
-        std::vector<std::string> candidates, RecordType type, ResolveCallback callback, std::uint16_t id)
+        std::vector<std::string> candidates, RecordType type, dojio::BoxPtr<detail::ResolveContinuation> callback,
+        std::uint16_t id)
       : engine_(engine), options_(options), servers_(std::move(servers)), candidates_(std::move(candidates)),
         type_(type), callback_(std::move(callback)), id_(id) {}
 
@@ -312,8 +313,10 @@ private:
     done_ = true;
     cancel_timer();
     close_fd();
-    ResolveCallback callback = std::move(callback_);
-    callback(std::move(result));
+    auto callback = std::move(callback_);
+    if (callback) {
+      (*callback)(engine_, std::move(result));
+    }
   }
 
   dojio::RingEngine& engine_;
@@ -321,7 +324,7 @@ private:
   std::vector<dojio::Ipv4Endpoint> servers_;
   std::vector<std::string> candidates_;
   RecordType type_;
-  ResolveCallback callback_;
+  dojio::BoxPtr<detail::ResolveContinuation> callback_;
   std::uint16_t id_;
   std::uint64_t candidate_index_ = 0;
   std::uint64_t server_index_ = 0;
@@ -371,7 +374,8 @@ tl::expected<Resolver, dojio::DojioError> Resolver::create(dojio::RingEngine& en
   return Resolver(engine, std::move(options), std::move(servers));
 }
 
-void Resolver::resolve(std::string_view name, RecordType type, ResolveCallback callback) {
+dojio::OperationId Resolver::resolve(std::string_view name, RecordType type,
+                                     dojio::BoxPtr<detail::ResolveContinuation> callback) const {
   const std::string normalized = normalize_name(name);
   const bool fully_qualified = !name.empty() && name.back() == '.';
 
@@ -400,9 +404,24 @@ void Resolver::resolve(std::string_view name, RecordType type, ResolveCallback c
 
   const std::uint16_t id = next_id_;
   next_id_ = static_cast<std::uint16_t>(next_id_ + 1);
-  auto query = dojio::SharedValue<Query>::make(std::pmr::new_delete_resource(), *engine_, options_, nameservers_,
-                                               std::move(candidates), type, std::move(callback), id);
+  auto query =
+      dojio::SharedValue<Query>::make_with_allocator(std::pmr::new_delete_resource(), *engine_, options_, nameservers_,
+                                                     std::move(candidates), type, std::move(callback), id);
   query->start(query);
+  return dojio::k_invalid_operation_id;
+}
+
+void Resolver::resolve(std::string_view name, RecordType type, ResolveCallback callback) const {
+  resolve(name, type,
+          kiwaii::detail::make_callback<dojio::Result<std::vector<ResourceRecord>>>(
+              std::pmr::new_delete_resource(),
+              [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<std::vector<ResourceRecord>> result) {
+                callback(std::move(result));
+              }));
+}
+
+ResolveOp prepare_resolve(std::string_view name, RecordType type, std::pmr::memory_resource* resource) {
+  return ResolveOp{std::string{name}, type, resource};
 }
 
 } // namespace kiwaii::dns

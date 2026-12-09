@@ -97,7 +97,7 @@ dojio::SharedValue<Context> Context::create(std::string_view ca_file, bool verif
   if (!verify_peer) {
     // accept any peer certificate, self-signed included (curl -k / --insecure)
     SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_NONE, nullptr); // C API boundary
-    return dojio::SharedValue<Context>::make(std::pmr::new_delete_resource(), std::move(impl));
+    return dojio::SharedValue<Context>::make_with_allocator(std::pmr::new_delete_resource(), std::move(impl));
   }
   SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_PEER, nullptr); // C API boundary
   const bool trust_loaded = ca_file.empty()
@@ -109,7 +109,7 @@ dojio::SharedValue<Context> Context::create(std::string_view ca_file, bool verif
     SSL_CTX_free(impl->ctx); // C API boundary
     return {};
   }
-  return dojio::SharedValue<Context>::make(std::pmr::new_delete_resource(), std::move(impl));
+  return dojio::SharedValue<Context>::make_with_allocator(std::pmr::new_delete_resource(), std::move(impl));
 }
 
 Session::Session(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}

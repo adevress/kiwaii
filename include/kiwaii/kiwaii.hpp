@@ -11,6 +11,7 @@
 #include <kiwaii/http/message.hpp>
 #include <kiwaii/http/multipart.hpp>
 #include <kiwaii/http/parser.hpp>
+#include <kiwaii/http/router.hpp>
 #include <kiwaii/http/server.hpp>
 #include <kiwaii/http/url.hpp>
 #include <kiwaii/siphash.hpp>

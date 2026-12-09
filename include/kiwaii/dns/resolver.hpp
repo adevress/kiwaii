@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,9 +18,11 @@
 #include <tl/expected.hpp>
 
 #include <dojio/error.hpp>
+#include <dojio/operation_id.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/socket.hpp>
 
+#include <kiwaii/detail/callback.hpp>
 #include <kiwaii/dns/message.hpp>
 
 namespace kiwaii::dns {
@@ -45,9 +48,16 @@ struct ResolverOptions {
 };
 
 /// Result of a successful resolve: the answer records (A / AAAA / CNAME / TXT
-/// or raw rdata for other types). std::function type-erases the public callback;
-/// the dojio submissions themselves always take concrete lambdas (rule #4).
+/// or raw rdata for other types). The std::function type is the legacy callback;
+/// the operation API uses submit() with a concrete lambda.
 using ResolveCallback = std::function<void(dojio::Result<std::vector<ResourceRecord>>)>;
+
+namespace detail {
+
+/// Type-erased completion of a resolve (dojio::Result<records>).
+using ResolveContinuation = kiwaii::detail::Callback<dojio::Result<std::vector<ResourceRecord>>>;
+
+} // namespace detail
 
 /// Asynchronous DNS resolver.
 class Resolver {
@@ -66,7 +76,11 @@ public:
 
   /// Asynchronously resolves name / type. The callback fires exactly once with
   /// the answer records or an error.
-  void resolve(std::string_view name, RecordType type, ResolveCallback callback);
+  void resolve(std::string_view name, RecordType type, ResolveCallback callback) const;
+
+  /// Operation API entry point: same as above with a type-erased continuation.
+  dojio::OperationId resolve(std::string_view name, RecordType type,
+                             dojio::BoxPtr<detail::ResolveContinuation> callback) const;
 
   /// The nameservers this resolver queries, in order.
   [[nodiscard]] const std::vector<dojio::Ipv4Endpoint>& nameservers() const noexcept { return nameservers_; }
@@ -81,7 +95,32 @@ private:
   ResolverOptions options_;
   std::vector<dojio::Ipv4Endpoint> nameservers_;
   /// Monotonic query id source (one resolver per engine thread).
-  std::uint16_t next_id_ = 1;
+  mutable std::uint16_t next_id_ = 1;
 };
+
+/// Operation resolving one name / record type through a Resolver session.
+struct ResolveOp {
+  std::string name;
+  RecordType type = RecordType::A;
+  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  using result_value = std::vector<ResourceRecord>;
+  using result = dojio::Result<result_value>;
+};
+
+/// Builds a ResolveOp for name / type. resource backs the completion callback.
+[[nodiscard]] ResolveOp prepare_resolve(std::string_view name, RecordType type,
+                                        std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+
+/// Submits a resolve on resolver. The callback is invoked as
+/// callback(RingEngine&, dojio::Result<std::vector<ResourceRecord>>).
+template <class Callback>
+dojio::OperationId submit(dojio::RingEngine& engine, const Resolver& resolver, ResolveOp op, Callback callback) {
+  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, ResolveOp::result>,
+                "callback must be invocable as callback(RingEngine&, Result<records>)");
+  (void)engine;
+  return resolver.resolve(
+      op.name, op.type,
+      kiwaii::detail::make_callback<dojio::Result<std::vector<ResourceRecord>>>(op.resource, std::move(callback)));
+}
 
 } // namespace kiwaii::dns

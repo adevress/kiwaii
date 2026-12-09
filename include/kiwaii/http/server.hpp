@@ -16,23 +16,36 @@
 /// request head is read into one pre-registered, cache-line aligned chunk, so
 /// the I/O path performs no per-request allocation for request parsing.
 ///
+/// The primary API follows the dojio operation model:
+///  - prepare_listen() / prepare_accept() / prepare_reply() build value
+///    operations;
+///  - submit(engine, operation, callback) drives them; the callback is invoked
+///    as callback(dojio::RingEngine&, dojio::Result<...>).
+/// A request handler receives a ResponseSlot identifying the request to answer;
+/// submit(engine, slot, prepare_reply(response), callback) sends the reply.
+///
 /// NOT THREAD SAFE (the engine is not): one HttpServer per engine thread.
 
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include <tl/expected.hpp>
 
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/memory_pool.hpp>
+#include <dojio/operation_id.hpp>
+#include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/socket.hpp>
 
+#include <kiwaii/detail/callback.hpp>
 #include <kiwaii/http/message.hpp>
 
 namespace kiwaii::http {
@@ -44,8 +57,9 @@ struct ServerOptions {
   /// the server answers 431 and closes the connection.
   std::uint64_t max_header_size = 64 * 1024;
   /// Maximum accepted decoded body size in bytes (0 = unlimited). Over the
-  /// limit the server answers 413 and closes the connection.
-  std::uint64_t max_body_size = 0;
+  /// limit the server answers 413 and closes the connection. Default 16 MiB:
+  /// an unbounded default would let one connection buffer an arbitrary body.
+  std::uint64_t max_body_size = 16 * 1024 * 1024;
   /// Per-request body limit chosen from the request-line, called on the engine
   /// thread as soon as a request head is parsed, before any body byte is
   /// buffered. It returns the maximum body size for that request (0 = no
@@ -107,10 +121,90 @@ struct ServerOptions {
   std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 };
 
+namespace detail {
+
+/// Internal server-connection state machine (defined in server.cpp).
+struct ServerConnState;
+/// Internal factory of ResponseSlot (defined in server.cpp).
+struct ServerAccess;
+
+/// Type-erased completion of a server lifecycle step (bind/listen/accept).
+using ServerCallback = kiwaii::detail::Callback<dojio::Result<void>>;
+/// Type-erased completion of a reply.
+using ReplyCallback = kiwaii::detail::Callback<dojio::Result<void>>;
+
+} // namespace detail
+
+/// Identifies one request awaiting its response on a server connection.
+///
+/// The handler receives a ResponseSlot by value and answers it with
+/// submit(engine, slot, prepare_reply(response), callback). A handler that
+/// completes a request later moves the slot into its continuation. The slot
+/// keeps the connection alive (a dojio::SharedValue reference) and replies in
+/// request order even when completions happen out of order.
+class ResponseSlot {
+public:
+  ResponseSlot() = default;
+  ~ResponseSlot();
+
+  ResponseSlot(ResponseSlot&& other) noexcept;
+  ResponseSlot& operator=(ResponseSlot&& other) noexcept;
+  ResponseSlot(const ResponseSlot& other) noexcept;
+  ResponseSlot& operator=(const ResponseSlot& other) noexcept;
+
+  /// True when the slot identifies a live pending request.
+  [[nodiscard]] bool valid() const noexcept;
+
+  /// Sends response for the request this slot identifies. Returns the dojio
+  /// operation id of the underlying send when one was started.
+  dojio::OperationId reply(Response response, dojio::BoxPtr<detail::ReplyCallback> callback);
+
+private:
+  friend struct detail::ServerAccess;
+  ResponseSlot(dojio::SharedValue<detail::ServerConnState> state, std::uint64_t sequence);
+
+  dojio::SharedValue<detail::ServerConnState> state_;
+  std::uint64_t sequence_ = 0;
+};
+
+namespace detail {
+
+/// Type-erased per-request server handler: invoked once per complete request
+/// with the slot identifying it. Concrete handlers are wrapped in a model so
+/// the server never uses std::function.
+struct RequestHandlerBase {
+  RequestHandlerBase() = default;
+  RequestHandlerBase(const RequestHandlerBase&) = delete;
+  RequestHandlerBase& operator=(const RequestHandlerBase&) = delete;
+  virtual ~RequestHandlerBase() = default;
+
+  virtual void call(dojio::RingEngine& ring, ResponseSlot slot, const Request& request) = 0;
+};
+
+template <class Function> struct RequestHandlerModel final : RequestHandlerBase {
+  explicit RequestHandlerModel(Function function) : function_(std::move(function)) {}
+
+  void call(dojio::RingEngine& ring, ResponseSlot slot, const Request& request) override {
+    function_(ring, std::move(slot), request);
+  }
+
+  Function function_;
+};
+
+/// Wraps function into a BoxPtr-allocated RequestHandlerBase allocated from resource.
+template <class Function>
+[[nodiscard]] dojio::BoxPtr<RequestHandlerBase> make_request_handler(std::pmr::memory_resource* resource,
+                                                                     Function function) {
+  std::pmr::polymorphic_allocator<RequestHandlerModel<Function>> allocator{resource};
+  return dojio::BoxPtr<RequestHandlerModel<Function>>::make_with_allocator(allocator, std::move(function));
+}
+
+} // namespace detail
+
 /// Called synchronously (on the engine thread) for each complete request;
 /// fills the response. Exceptions are caught and answered with 500. The
-/// type-erased handler is an API convenience: every callback handed to dojio is
-/// a concrete lambda (dojio rule #4).
+/// type-erased handler is a legacy API convenience: the operation API wraps
+/// concrete lambdas instead (dojio rule #4).
 using RequestHandler = std::function<void(const Request& request, Response& response)>;
 
 /// Completes a request handled asynchronously: pass the response once it is
@@ -128,39 +222,140 @@ using AsyncRequestHandler = std::function<void(const Request& request, RequestRe
 
 /// Asynchronous HTTP/1.1 server on top of a dojio::RingEngine.
 ///
-/// Usage: construct with an engine, an endpoint and a handler; call start()
-/// (binds, listens and arms the accept loop), then run the engine with
-/// process(ProcessMode::Forever). stop() interrupts the engine from a handler.
+/// The operation API creates a listener with prepare_listen() + submit(), then
+/// installs a handler and arms the accept loop with prepare_accept() + submit().
+/// The legacy constructors take a handler directly and start() binds, listens
+/// and arms the accept loop synchronously.
 class HttpServer {
 public:
+  /// Operation API: creates the listener state without binding yet. Use
+  /// submit(engine, prepare_listen(...), callback).
+  HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, ServerOptions options = {});
+  /// Legacy API: a server whose handler completes each request synchronously.
   HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, RequestHandler handler,
              ServerOptions options = {});
-  /// Constructs a server whose handler may complete each request later, on the
-  /// engine thread (e.g. from a dojio completion callback).
+  /// Legacy API: a server whose handler may complete each request later.
   HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, AsyncRequestHandler handler,
              ServerOptions options = {});
   ~HttpServer();
 
+  HttpServer(HttpServer&& other) noexcept;
+  HttpServer& operator=(HttpServer&& other) noexcept;
   HttpServer(const HttpServer&) = delete;
   HttpServer& operator=(const HttpServer&) = delete;
 
-  /// Creates the listening socket, binds, listens, creates the registered
-  /// memory pool and arms the accept loop. Returns false on failure (the error
-  /// is reported through fmt on stderr).
+  /// Returns another handle sharing this server's state.
+  [[nodiscard]] HttpServer share() const;
+
+  /// Binds, listens and creates the registered memory pool asynchronously; the
+  /// callback fires once with the outcome (on failure the server is unusable).
+  dojio::OperationId start_async(dojio::BoxPtr<detail::ServerCallback> callback) const;
+
+  /// Installs handler and arms the accept loop (the listener must be started).
+  /// completion fires when the accept loop stops or fails.
+  dojio::OperationId accept(dojio::BoxPtr<detail::RequestHandlerBase> handler,
+                            dojio::BoxPtr<detail::ServerCallback> completion) const;
+
+  /// Legacy API: creates the listening socket, binds, listens, creates the
+  /// registered memory pool and arms the accept loop synchronously. Returns
+  /// false on failure (the error is reported through fmt on stderr).
   [[nodiscard]] bool start();
   /// Actual bound port (useful when constructed with port 0).
   [[nodiscard]] std::uint16_t port() const;
   /// Stops the accept loop and interrupts the engine; call from the engine
   /// thread (e.g. from inside a handler).
-  void stop();
+  void stop() const;
 
 private:
-  /// Server internals (accept loop, registered pool, live connections). It is
-  /// held through a dojio::SharedValue so the accept callback can capture the
-  /// server by value (dojio rule #1/#2) instead of a bare `this`.
   struct Core;
-
+  friend struct detail::ServerConnState;
+  explicit HttpServer(dojio::SharedValue<Core> core);
   dojio::SharedValue<Core> core_;
+  /// True only for the handle that owns the server lifecycle: its destruction
+  /// shuts the server down. share()-created handles do not.
+  bool owner_ = false;
 };
+
+/// Operation creating a listener (bind + listen + registered pool).
+struct ListenOp {
+  dojio::Ipv4Endpoint endpoint{};
+  ServerOptions options{};
+  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  using result_value = HttpServer;
+  using result = dojio::Result<result_value>;
+};
+
+/// Builds a ListenOp for endpoint.
+[[nodiscard]] ListenOp prepare_listen(dojio::Ipv4Endpoint endpoint, ServerOptions options = {},
+                                      std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+
+/// Operation installing a handler and arming the accept loop.
+struct AcceptOp {
+  dojio::BoxPtr<detail::RequestHandlerBase> handler;
+  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  using result_value = void;
+  using result = dojio::Result<result_value>;
+};
+
+/// Builds an AcceptOp from a per-request handler invoked as
+/// handler(RingEngine&, ResponseSlot, const Request&).
+template <class Handler>
+[[nodiscard]] AcceptOp prepare_accept(Handler handler,
+                                      std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
+  return AcceptOp{detail::make_request_handler(resource, std::move(handler)), resource};
+}
+
+/// Operation sending one response on a server connection.
+struct ReplyOp {
+  Response response;
+  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  using result_value = void;
+  using result = dojio::Result<result_value>;
+};
+
+/// Builds a ReplyOp carrying response.
+[[nodiscard]] ReplyOp prepare_reply(Response response,
+                                    std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+
+/// Submits a listener creation. The callback is invoked as
+/// callback(RingEngine&, dojio::Result<HttpServer>).
+template <class Callback> dojio::OperationId submit(dojio::RingEngine& engine, ListenOp op, Callback callback) {
+  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, ListenOp::result>,
+                "callback must be invocable as callback(RingEngine&, Result<HttpServer>)");
+  HttpServer server{engine, op.endpoint, op.options};
+  HttpServer caller = server.share();
+  auto adapted = kiwaii::detail::make_callback<dojio::Result<void>>(
+      op.resource, [server = std::move(server), callback = std::move(callback)](dojio::RingEngine& ring,
+                                                                                dojio::Result<void> outcome) mutable {
+        if (outcome.has_value()) {
+          callback(ring, ListenOp::result{std::move(server)});
+        } else {
+          callback(ring, ListenOp::result{tl::unexpected(outcome.error())});
+        }
+      });
+  return caller.start_async(std::move(adapted));
+}
+
+/// Submits an accept-loop installation. The callback is invoked as
+/// callback(RingEngine&, dojio::Result<void>) when the loop stops.
+template <class Callback>
+dojio::OperationId submit(dojio::RingEngine& engine, const HttpServer& server, AcceptOp op, Callback callback) {
+  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, AcceptOp::result>,
+                "callback must be invocable as callback(RingEngine&, Result<void>)");
+  (void)engine;
+  return server.accept(std::move(op.handler),
+                       kiwaii::detail::make_callback<dojio::Result<void>>(op.resource, std::move(callback)));
+}
+
+/// Submits a reply on a response slot. The callback is invoked as
+/// callback(RingEngine&, dojio::Result<void>).
+template <class Callback>
+dojio::OperationId submit(dojio::RingEngine& engine, ResponseSlot slot, ReplyOp op, Callback callback) {
+  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, ReplyOp::result>,
+                "callback must be invocable as callback(RingEngine&, Result<void>)");
+  (void)engine;
+  return slot.reply(std::move(op.response),
+                    kiwaii::detail::make_callback<dojio::Result<void>>(op.resource, std::move(callback)));
+}
 
 } // namespace kiwaii::http
