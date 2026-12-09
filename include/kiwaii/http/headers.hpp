@@ -26,6 +26,17 @@ namespace kiwaii::http {
 /// Case-insensitive comparison of two HTTP header field names.
 [[nodiscard]] bool header_name_equals(std::string_view a, std::string_view b);
 
+/// True when name is a valid HTTP field name (a non-empty RFC 9110 section
+/// 5.6.2 token). Serializers must not emit a field whose name is not valid.
+[[nodiscard]] bool is_valid_header_name(std::string_view name);
+
+/// True when value is safe to put on the wire: no CR, LF or NUL, and every
+/// character is an RFC 9110 section 5.5 field-value character. Serializers must
+/// not emit a field whose value is not valid, otherwise an attacker-controlled
+/// value (e.g. reflected by a handler) could inject a header or split the
+/// response (response splitting / request smuggling).
+[[nodiscard]] bool is_valid_header_value(std::string_view value);
+
 /// Ordered collection of HTTP header fields.
 ///
 /// Field names are compared case-insensitively but stored with the case they

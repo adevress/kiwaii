@@ -14,12 +14,13 @@
 - For the rest, in C++ use a style similar to the CPP core guidelines
 
 ## Compilation instructions
- - dojio (the asynchronous io_uring runtime) is pulled with CMake FetchContent. When a
-   sibling `../dojio` checkout exists it is reused as the FetchContent source directory,
-   so the build also works offline; otherwise the pinned upstream repository is cloned.
-   Pass `-DKIWAII_EXTERNAL_DOJII=ON` to skip FetchContent for dojio and resolve it
-   through pkg-config instead (`pkg_check_modules(DOJIO IMPORTED_TARGET dojio)`);
-   fmt, doctest and nanobench are still fetched with FetchContent.
+ - dojio (the asynchronous io_uring runtime) is an external dependency resolved
+   through pkg-config (`pkg_check_modules(DOJIO REQUIRED IMPORTED_TARGET dojio)`),
+   like fmt, zlib and OpenSSL. The flake pins dojio to its latest tagged release
+   (0.7.2) and provides it through the development shell and the package
+   derivation, so no FetchContent clone of dojio is performed.
+   fmt, doctest and nanobench (test/benchmark only) are fetched with FetchContent;
+   a sibling `../dojio` checkout's already fetched sources are reused when present.
  - `cmake --install` ships the public headers, the library and `kiwaii.pc`, which
    declares `dojio` as a public requirement and `zlib`/`libssl`/`libcrypto` as
    private ones (resolved by `pkg-config --static`).

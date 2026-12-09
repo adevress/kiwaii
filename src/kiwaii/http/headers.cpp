@@ -38,6 +38,34 @@ bool header_name_equals(std::string_view a, std::string_view b) {
   return true;
 }
 
+bool is_valid_header_name(std::string_view name) {
+  if (name.empty()) {
+    return false;
+  }
+  for (const char c : name) {
+    // RFC 9110 section 5.6.2 tchar
+    const bool token = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' ||
+                       c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' ||
+                       c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+    if (!token) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool is_valid_header_value(std::string_view value) {
+  for (const char c : value) {
+    const auto u = static_cast<unsigned char>(c);
+    // field-value = VCHAR / SP / HTAB / obs-text, and never CR, LF or NUL
+    const bool field_value_char = (u >= 0x20 && u != 0x7F) || u == '\t' || u >= 0x80;
+    if (!field_value_char) {
+      return false;
+    }
+  }
+  return true;
+}
+
 namespace detail {
 
 std::uint32_t header_name_hash(std::string_view name) {

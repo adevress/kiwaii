@@ -155,9 +155,7 @@ public:
   /// Bytes of the current request head received so far (0 = nothing yet).
   [[nodiscard]] std::uint64_t head_bytes() const { return head_size_; }
   /// Bytes of the body buffered so far.
-  [[nodiscard]] std::uint64_t body_bytes() const {
-    return static_cast<std::uint64_t>(body_reader_.body().size());
-  }
+  [[nodiscard]] std::uint64_t body_bytes() const { return static_cast<std::uint64_t>(body_reader_.body().size()); }
   /// Prepares the parser for the next request on the same connection.
   void reset();
 

@@ -365,6 +365,11 @@ std::string serialize_request(const Request& request) {
   const bool has_te = request.headers.contains("transfer-encoding");
   for (const auto& [name, value, hash] : request.headers) {
     (void)hash;
+    // an untrusted field value (e.g. reflected by a caller) must never inject
+    // CRLF into the request head (request smuggling)
+    if (!is_valid_header_name(name) || !is_valid_header_value(value)) {
+      continue;
+    }
     out += name;
     out += ": ";
     out += value;

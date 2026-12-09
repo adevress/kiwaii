@@ -5,10 +5,9 @@
     # nixos-25.11 provides llvmPackages_18.clang-tools and go-task; the same
     # collection is the default of `nixpkgs` in default.nix
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
-    # dojio 0.4.0 release commit. The v0.4.0 tag points at an earlier commit
-    # whose recipe cannot parse its own version, so the release commit on main
-    # is pinned instead. Its upstream recipe provides packages.<system>.dojio.
-    dojio.url = "github:radiostreams/dojio/ca0e0cb86e1f5a86262a8630056da16a7ede6671";
+    # dojio 0.7.2, the latest tagged release. Its upstream recipe provides
+    # packages.<system>.dojio and packages.<system>.dojio-clang.
+    dojio.url = "github:radiostreams/dojio/v0.7.2";
     dojio.inputs.nixpkgs.follows = "nixpkgs";
   };
 

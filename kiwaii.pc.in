@@ -13,7 +13,7 @@ Libs: -L${libdir} -lkiwaii
 # dojio is part of the public API: the kiwaii headers include <dojio/...> and
 # <tl/expected.hpp>, which dojio installs next to its own headers. It is always
 # needed, whether kiwaii is linked statically or dynamically.
-Requires: dojio
+Requires: dojio >= 0.7.2
 
 # implementation-only dependencies, resolved through pkg-config. They are only
 # added by `pkg-config --static`, which is what linking the static libkiwaii.a

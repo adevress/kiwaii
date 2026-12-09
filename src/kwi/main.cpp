@@ -416,8 +416,8 @@ int run_fetch(int argc, char** argv) {
     return 1;
   }
 
-  dojio::SharedValue<Fetcher> fetcher = dojio::SharedValue<Fetcher>::make(std::pmr::new_delete_resource(), **engine,
-                                                                          *resolver, fetch_options, std::move(urls));
+  dojio::SharedValue<Fetcher> fetcher = dojio::SharedValue<Fetcher>::make_with_allocator(
+      std::pmr::new_delete_resource(), **engine, *resolver, fetch_options, std::move(urls));
   fetcher->run(fetcher);
   return fetcher->failed() ? 1 : 0;
 }
