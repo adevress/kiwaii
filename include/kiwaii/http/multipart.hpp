@@ -29,7 +29,7 @@ struct ContentType {
 
 /// One part of a multipart body: its header fields and its content.
 struct MultipartPart {
-  Headers headers;
+  HeadersWriter headers;
   std::string data;
 
   /// "name" parameter of the Content-Disposition field (form field name).

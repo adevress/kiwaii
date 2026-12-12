@@ -32,7 +32,7 @@ namespace kiwaii::http {
 namespace {
 
 /// Appends "accept-encoding" to a Vary header (creating it when absent), without duplicating it.
-void add_vary_accept_encoding(Headers& headers) {
+void add_vary_accept_encoding(HeadersWriter& headers) {
   const auto vary = headers.get("vary");
   if (!vary.has_value()) {
     headers.set("vary", "accept-encoding");

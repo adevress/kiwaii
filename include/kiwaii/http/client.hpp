@@ -1,29 +1,33 @@
 #pragma once
 
 /// Asynchronous HTTP/1.1 client built entirely on dojio (io_uring): one
-/// dojio::RingEngine drives the connection with non-blocking operations only.
+/// dojio::RingEngine drives every connection with non-blocking operations only.
 ///
 /// The client speaks HTTP/1.1 (RFC 9112 / RFC 9110): keep-alive, pipelined
 /// requests with responses delivered in order, Content-Length and chunked
 /// bodies, read-until-close responses, transparent gzip/deflate decoding of
 /// responses, and Expect-free request sending with Content-Length or chunked
-/// framing.
+/// framing. Host names are resolved through the asynchronous DNS resolver.
 ///
-/// The primary API follows the dojio operation model:
-///  - prepare_tcp_stream() / prepare_tls_stream() / prepare_request() build
-///    value operations;
-///  - submit(engine, operation, callback) drives them; the callback is invoked
-///    as callback(dojio::RingEngine&, dojio::Result<...>).
-/// ClientConnection (an alias of HttpClient) is the session handle passed to the
-/// request submit; it owns the connection state through a dojio::SharedValue.
+/// The API follows the dojio operation model and keeps no OO session object on
+/// the caller side:
+///  - HttpSessionCache is a shared value (pimpl hidden) holding the per-origin
+///    sessions and its allocator; it owns no engine, no callback and no
+///    reference to itself;
+///  - prepare_http_request() builds the immutable description of one request;
+///  - submit(engine, request, cache, callback) runs it; the callback is invoked
+///    as callback(RingEngine&, Result<HttpResponse>, HttpSessionCache).
 ///
-/// NOT THREAD SAFE (the reactor is not): one connection per reactor thread.
+/// NOT THREAD SAFE (the reactor is not): one cache / request per reactor thread.
 
 #include <bitset>
 #include <chrono>
 #include <cstdint>
 #include <memory_resource>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <tl/expected.hpp>
@@ -35,228 +39,214 @@
 #include <dojio/socket.hpp>
 
 #include <kiwaii/detail/callback.hpp>
+#include <kiwaii/detail/request_state.hpp>
+#include <kiwaii/dns/resolver.hpp>
 #include <kiwaii/http/message.hpp>
 #include <kiwaii/http/url.hpp>
-#include <kiwaii/tls/tls.hpp>
 
 namespace kiwaii::http {
 
-/// Tunables of a client connection.
-struct ClientOptions {
+namespace detail {
+struct HttpSessionCacheAccess;
+} // namespace detail
+
+/// Tunables of an HttpSessionCache.
+struct SessionCacheOptions {
+  /// Maximum number of origins whose session is kept alive (default 32). A new
+  /// origin evicts a closed session, then the oldest idle one.
+  std::uint64_t max_sessions = 32;
+  /// Idle time after which a keep-alive session may be evicted.
+  std::chrono::milliseconds idle_timeout{60000};
+  /// Size of every io_uring registered buffer slot used for the network I/O of
+  /// the sessions (receive, send and TLS buffers). Default 64 KiB.
+  std::uint64_t buffer_size = 64 * 1024;
+  /// Number of slots of the shared io_uring registered buffer pool. The send and
+  /// receive buffers of every session are borrowed from it. Default 256
+  /// (16 MiB of registered memory with the default buffer_size).
+  std::uint64_t buffer_count = 256;
+  /// Memory resource backing the cache (the local pool falls back to it).
+  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+};
+
+/// Shared cache of per-origin HTTP sessions.
+///
+/// The implementation is hidden (pimpl) and held by a dojio::SharedValue: copies
+/// of an HttpSessionCache share the same sessions. The cache stores sessions,
+/// their allocator, the DNS resolver cache and its bounds; it never references an
+/// engine, a request or itself.
+class HttpSessionCache {
+public:
+  /// Creates an empty cache. resolver_cache is used to resolve the host names of
+  /// the submitted requests (a default cache is created when omitted).
+  [[nodiscard]] static HttpSessionCache make(SessionCacheOptions options = {},
+                                             dns::ResolverCache resolver_cache = dns::ResolverCache{});
+
+  HttpSessionCache();
+  HttpSessionCache(HttpSessionCache&& other) noexcept;
+  HttpSessionCache& operator=(HttpSessionCache&& other) noexcept;
+  HttpSessionCache(const HttpSessionCache& other) noexcept;
+  HttpSessionCache& operator=(const HttpSessionCache& other) noexcept;
+  ~HttpSessionCache();
+
+  /// True when the cache handle is bound to an implementation.
+  [[nodiscard]] bool valid() const noexcept;
+
+  /// Number of cached sessions.
+  [[nodiscard]] std::uint64_t session_count() const;
+  /// Maximum number of cached sessions.
+  [[nodiscard]] std::uint64_t max_sessions() const;
+  /// Size of one io_uring registered network buffer slot.
+  [[nodiscard]] std::uint64_t buffer_size() const;
+  /// Number of slots of the io_uring registered buffer pool.
+  [[nodiscard]] std::uint64_t buffer_count() const;
+  /// Memory resource used by the cache allocator.
+  [[nodiscard]] std::pmr::memory_resource* resource() const;
+  /// The DNS cache used by this session cache.
+  [[nodiscard]] dns::ResolverCache resolver_cache() const;
+
+  /// Closes and removes every cached session.
+  void close_all();
+
+  struct Impl; // hidden implementation
+
+private:
+  friend struct detail::HttpSessionCacheAccess;
+  explicit HttpSessionCache(dojio::SharedValue<Impl> impl);
+
+  dojio::SharedValue<Impl> impl_;
+};
+
+/// Tunables of one HTTP request.
+///
+/// The connection-level fields (timeout, max_header_size, max_body_size,
+/// verify_peer, ca_file, server_name, dns) are applied when the session for the
+/// request origin is created: later requests to the same origin reuse that
+/// session and inherit the options of the first one.
+struct RequestOptions {
   /// Flag bit positions packed in a std::bitset (no multiple bool members).
   static constexpr std::size_t k_compression = 0;
-  static constexpr std::size_t k_tls = 1;
-  static constexpr std::size_t k_verify_peer = 2;
-  static constexpr std::size_t k_tcp_nodelay = 3;
-  using Flags = std::bitset<4>;
+  static constexpr std::size_t k_verify_peer = 1;
+  static constexpr std::size_t k_tcp_nodelay = 2;
+  using Flags = std::bitset<3>;
 
   /// Maximum accepted size of one response head (status-line + header fields).
-  /// Default 64 KiB.
+  /// It must fit the registered buffer of the cache to be parsed in one piece.
   std::uint64_t max_header_size = 64 * 1024;
-  /// Maximum accepted decoded body size (0 = unlimited); also bounds
-  /// decompressed bodies. Default 16 MiB: an unbounded default would let a
-  /// server (or a gzip bomb) grow the client buffer without bound.
+  /// Maximum accepted decoded body size (0 = unlimited).
   std::uint64_t max_body_size = 16 * 1024 * 1024;
   /// Connect and inactivity timeout; on expiry pending requests fail with
   /// IoError{-ETIMEDOUT} and the connection is closed.
   std::chrono::milliseconds timeout{30000};
   /// Value of the automatic User-Agent header. Empty selects the library
   /// default, "Kiwaii-client/MAJOR.MINOR.PATCH".
-  std::string user_agent;
-  /// Size of the read buffer.
-  std::uint32_t read_buffer_size = 16 * 1024;
+  std::pmr::string user_agent;
   /// Server name sent as SNI and checked against the certificate host names.
-  /// Required when tls is true.
-  std::string server_name;
+  /// Empty uses the URL host.
+  std::pmr::string server_name;
   /// PEM CA bundle used as the TLS trust anchor; empty uses the system store.
-  std::string ca_file;
-  /// Memory resource backing the parsed response fields (status line, headers,
-  /// body). Defaults to the process default resource.
+  std::pmr::string ca_file;
+  /// Request body.
+  std::pmr::string body;
+  /// Content-Type sent when the body is not empty.
+  std::pmr::string content_type;
+  /// Bypass DNS resolution and connect to this endpoint (pinned address /
+  /// testing). The URL still provides the Host header and the TLS SNI.
+  std::optional<dojio::Ipv4Endpoint> connect_to;
+  /// DNS tunables used when the URL host is a name.
+  dns::DnsRequestOptions dns;
+  /// Memory resource backing the prepared request fields. It only needs to
+  /// outlive prepare_http_request(): the client copies what a cached session
+  /// keeps, and serializes the request into the registered network buffers
+  /// before returning. The delivered HttpResponse owns its own self-contained
+  /// storage (global resource) so it can outlive the cache.
   std::pmr::memory_resource* resource = std::pmr::get_default_resource();
   /// Packed option flags; compression, peer verification and TCP_NODELAY are on
   /// by default.
   Flags flags{(1ULL << k_compression) | (1ULL << k_verify_peer) | (1ULL << k_tcp_nodelay)};
 
+  RequestOptions() = default;
+  explicit RequestOptions(std::pmr::memory_resource* memory)
+      : user_agent(memory), server_name(memory), ca_file(memory), body(memory),
+        content_type("text/plain; charset=utf-8", memory), resource(memory) {}
+
   /// Advertise "Accept-Encoding: gzip, deflate" and transparently decode
   /// gzip/deflate responses.
   [[nodiscard]] bool compression() const noexcept { return flags.test(k_compression); }
   void set_compression(bool value) noexcept { flags.set(k_compression, value); }
-  /// Connect with TLS (https). The peer certificate is verified against the
-  /// system trust store and server_name.
-  [[nodiscard]] bool tls() const noexcept { return flags.test(k_tls); }
-  void set_tls(bool value) noexcept { flags.set(k_tls, value); }
   /// Verify the TLS peer certificate against the trust store and server_name.
-  /// Set to false to accept any certificate, including a self-signed one
-  /// (curl -k / --insecure). Default true.
   [[nodiscard]] bool verify_peer() const noexcept { return flags.test(k_verify_peer); }
   void set_verify_peer(bool value) noexcept { flags.set(k_verify_peer, value); }
-  /// Disable Nagle's algorithm (TCP_NODELAY) on the connection. On by default:
-  /// Nagle + delayed ACK adds ~40 ms stalls to small HTTP requests.
+  /// Disable Nagle's algorithm (TCP_NODELAY) on the connection. On by default.
   [[nodiscard]] bool tcp_nodelay() const noexcept { return flags.test(k_tcp_nodelay); }
   void set_tcp_nodelay(bool value) noexcept { flags.set(k_tcp_nodelay, value); }
 };
 
+/// Immutable description of one HTTP request, built by prepare_http_request().
+///
+/// The header fields are a HeadersWriter: a caller can add fields before
+/// submitting and the client adds its defaults (Host, User-Agent,
+/// Accept-Encoding, Connection, Content-Length) on submit.
+class PreparedHttpRequest {
+public:
+  PreparedHttpRequest() = default;
+  /// Constructs a request whose fields are all allocated with resource.
+  explicit PreparedHttpRequest(std::pmr::memory_resource* resource)
+      : url(resource), options(resource), headers(HeadersWriter::create(resource)), body(resource) {}
+  PreparedHttpRequest(PreparedHttpRequest&&) noexcept = default;
+  PreparedHttpRequest& operator=(PreparedHttpRequest&&) noexcept = default;
+  PreparedHttpRequest(const PreparedHttpRequest&) = delete;
+  PreparedHttpRequest& operator=(const PreparedHttpRequest&) = delete;
+  ~PreparedHttpRequest() = default;
+
+  Method method = Method::Get;
+  Url url;
+  RequestOptions options;
+  HeadersWriter headers;
+  std::pmr::string body;
+
+  [[nodiscard]] std::pmr::memory_resource* resource() const { return headers.resource(); }
+};
+
+/// Builds the request for method / url. Host is set from the URL; the body is
+/// taken from options.body with options.content_type when non-empty.
+[[nodiscard]] PreparedHttpRequest prepare_http_request(Method method, const Url& url, RequestOptions options = {});
+
 namespace detail {
 
-/// Type-erased completion of a connect / TLS handshake (dojio::Result<void>).
-using ConnectCallback = kiwaii::detail::Callback<dojio::Result<void>>;
-/// Type-erased completion of a request (dojio::Result<Response>).
-using ResponseCallback = kiwaii::detail::Callback<dojio::Result<Response>>;
+/// Type-erased completion of a submitted request.
+using HttpContinuation = kiwaii::detail::Callback<dojio::Result<HttpResponse>>;
+
+/// Accessor used by submit_http() to reach the hidden cache implementation.
+struct HttpSessionCacheAccess {
+  [[nodiscard]] static dojio::SharedValue<HttpSessionCache::Impl>& impl(HttpSessionCache& cache) noexcept;
+  [[nodiscard]] static const dojio::SharedValue<HttpSessionCache::Impl>& impl(const HttpSessionCache& cache) noexcept;
+};
+
+/// Type-erased entry point used by the template submit() below.
+[[nodiscard]] dojio::OperationId submit_http(dojio::RingEngine& engine, PreparedHttpRequest request,
+                                             HttpSessionCache cache, dojio::BoxPtr<HttpContinuation> callback);
 
 } // namespace detail
 
-/// Asynchronous HTTP/1.1 client connection on top of a dojio::RingEngine.
+/// Submits a prepared request. The callback is invoked as
+/// callback(RingEngine&, dojio::Result<HttpResponse>, HttpSessionCache).
 ///
-/// The class is both the session handle of the operation API (alias
-/// ClientConnection) and a directly usable connection object. Every callback is
-/// a dojio::BoxPtr-allocated concrete lambda (dojio rule #4): the class never
-/// uses std::function.
-class HttpClient {
-public:
-  explicit HttpClient(dojio::RingEngine& reactor, ClientOptions options = {});
-  ~HttpClient();
-
-  HttpClient(HttpClient&& other) noexcept;
-  HttpClient& operator=(HttpClient&& other) noexcept;
-  HttpClient(const HttpClient&) = delete;
-  HttpClient& operator=(const HttpClient&) = delete;
-
-  /// Asynchronously connects to endpoint; the callback fires once with the
-  /// outcome. Returns the underlying dojio connect operation id.
-  dojio::OperationId connect(dojio::Ipv4Endpoint endpoint, dojio::BoxPtr<detail::ConnectCallback> callback) const;
-
-  /// Upgrades an already connected plain session to TLS: runs the handshake and
-  /// fires the callback once it completed. server_name / ca_file / verify_peer
-  /// are taken from options.
-  dojio::OperationId start_tls(dojio::SharedValue<tls::Context> context, ClientOptions options,
-                               dojio::BoxPtr<detail::ConnectCallback> callback) const;
-
-  /// Queues a request. Host / User-Agent / Accept-Encoding / Connection /
-  /// Content-Length defaults are filled in when absent. The callback fires
-  /// with the response (Content-Encoding decoded when negotiated), in order.
-  dojio::OperationId request(Request request, dojio::BoxPtr<detail::ResponseCallback> callback) const;
-
-  /// True between a successful connect and close().
-  [[nodiscard]] bool is_open() const;
-  /// Closes the connection (pending requests fail with Cancelled).
-  void close() const;
-
-  /// Returns another handle sharing this connection's state (a dojio::SharedValue
-  /// copy). Used by submit() to hand the live session back through the callback.
-  [[nodiscard]] HttpClient share() const;
-
-private:
-  struct State;
-  explicit HttpClient(dojio::SharedValue<State> state);
-  dojio::SharedValue<State> state_;
-};
-
-/// Session handle of the operation API: the client connection passed to
-/// submit(engine, connection, prepare_request(...), callback).
-using ClientConnection = HttpClient;
-
-/// Operation establishing a plain TCP HTTP/1.1 connection. Its result is the
-/// live ClientConnection.
-struct TcpStreamOp {
-  dojio::Ipv4Endpoint endpoint{};
-  ClientOptions options{};
-  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
-  using result_value = ClientConnection;
-  using result = dojio::Result<result_value>;
-};
-
-/// Builds a TcpStreamOp connecting to endpoint. resource backs every callback
-/// the operation allocates.
-[[nodiscard]] TcpStreamOp prepare_tcp_stream(dojio::Ipv4Endpoint endpoint, ClientOptions options = {},
-                                             std::pmr::memory_resource* resource = std::pmr::get_default_resource());
-
-/// Operation upgrading an existing plain connection to TLS. Its result is the
-/// same connection, handshake completed.
-struct TlsStreamOp {
-  ClientConnection stream;
-  dojio::SharedValue<tls::Context> context;
-  ClientOptions options{};
-  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
-  using result_value = ClientConnection;
-  using result = dojio::Result<result_value>;
-};
-
-/// Builds a TlsStreamOp running the TLS handshake over stream (which must be
-/// connected already).
-[[nodiscard]] TlsStreamOp prepare_tls_stream(ClientConnection stream, dojio::SharedValue<tls::Context> context,
-                                             ClientOptions options = {},
-                                             std::pmr::memory_resource* resource = std::pmr::get_default_resource());
-
-/// Operation sending one request on a ClientConnection and reading its
-/// response.
-struct RequestOp {
-  Request request;
-  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
-  using result_value = Response;
-  using result = dojio::Result<result_value>;
-};
-
-/// Builds a RequestOp. resource backs the response callback and, through the
-/// request's own resource, the parsed response fields.
-[[nodiscard]] RequestOp prepare_request(Request request,
-                                        std::pmr::memory_resource* resource = std::pmr::get_default_resource());
-
-/// Submits a TCP connect operation. The callback is invoked as
-/// callback(RingEngine&, dojio::Result<ClientConnection>).
-template <class Callback> dojio::OperationId submit(dojio::RingEngine& engine, TcpStreamOp op, Callback callback) {
-  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, TcpStreamOp::result>,
-                "callback must be invocable as callback(RingEngine&, Result<ClientConnection>)");
-  ClientConnection connection{engine, op.options};
-  auto adapted = kiwaii::detail::make_callback<dojio::Result<void>>(
-      op.resource, [shared = connection.share(), callback = std::move(callback)](dojio::RingEngine& ring,
-                                                                                 dojio::Result<void> outcome) mutable {
-        if (outcome.has_value()) {
-          callback(ring, TcpStreamOp::result{std::move(shared)});
-        } else {
-          callback(ring, TcpStreamOp::result{tl::unexpected(outcome.error())});
-        }
-      });
-  return connection.connect(op.endpoint, std::move(adapted));
-}
-
-/// Submits a TLS handshake operation over an existing plain connection.
-template <class Callback> dojio::OperationId submit(dojio::RingEngine& engine, TlsStreamOp op, Callback callback) {
-  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, TlsStreamOp::result>,
-                "callback must be invocable as callback(RingEngine&, Result<ClientConnection>)");
-  (void)engine;
-  ClientConnection connection = std::move(op.stream);
-  auto adapted = kiwaii::detail::make_callback<dojio::Result<void>>(
-      op.resource, [shared = connection.share(), callback = std::move(callback)](dojio::RingEngine& ring,
-                                                                                 dojio::Result<void> outcome) mutable {
-        if (outcome.has_value()) {
-          callback(ring, TlsStreamOp::result{std::move(shared)});
-        } else {
-          callback(ring, TlsStreamOp::result{tl::unexpected(outcome.error())});
-        }
-      });
-  return connection.start_tls(std::move(op.context), op.options, std::move(adapted));
-}
-
-/// Submits one request on connection. The callback is invoked as
-/// callback(RingEngine&, dojio::Result<Response>).
+/// Returns dojio::k_invalid_operation_id: a request spans several reactor
+/// operations (DNS, connect, TLS, write, read, timers), so there is no single
+/// operation id to cancel; closing the cache cancels everything it owns.
 template <class Callback>
-dojio::OperationId submit(dojio::RingEngine& engine, const ClientConnection& connection, RequestOp op,
+dojio::OperationId submit(dojio::RingEngine& engine, PreparedHttpRequest request, HttpSessionCache cache,
                           Callback callback) {
-  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, RequestOp::result>,
-                "callback must be invocable as callback(RingEngine&, Result<Response>)");
-  (void)engine;
-  auto adapted = kiwaii::detail::make_callback<dojio::Result<Response>>(op.resource, std::move(callback));
-  return connection.request(std::move(op.request), std::move(adapted));
+  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, dojio::Result<HttpResponse>, HttpSessionCache>,
+                "callback must be invocable as callback(RingEngine&, Result<HttpResponse>, HttpSessionCache)");
+  // the continuation model is owned by the reactor and may outlive the request
+  // resource: allocate it globally
+  auto adapted = kiwaii::detail::make_callback<dojio::Result<HttpResponse>>(
+      std::pmr::new_delete_resource(),
+      [cache, callback = std::move(callback)](dojio::RingEngine& ring, dojio::Result<HttpResponse> result) mutable {
+        callback(ring, std::move(result), std::move(cache));
+      });
+  return detail::submit_http(engine, std::move(request), std::move(cache), std::move(adapted));
 }
-
-/// Builds a request for a parsed URL: sets method, target (path?query) and the
-/// Host header. User-Agent / Accept-Encoding / Connection / Content-Length
-/// defaults are added by the client.
-///
-/// resource backs every dynamically allocated request field (target, headers,
-/// body); it defaults to the process default resource.
-[[nodiscard]] Request make_request(Method method, const Url& url, std::string_view body = {},
-                                   std::string_view content_type = "text/plain; charset=utf-8",
-                                   std::pmr::memory_resource* resource = std::pmr::get_default_resource());
 
 } // namespace kiwaii::http

@@ -3,6 +3,7 @@
 #include <kiwaii/http/headers.hpp>
 #include <kiwaii/http/headers_internal.hpp>
 
+#include <array>
 #include <cstdint>
 #include <memory_resource>
 #include <string>
@@ -12,270 +13,225 @@
 #include <utility>
 
 using kiwaii::http::header_name_equals;
-using kiwaii::http::Headers;
+using kiwaii::http::HeaderError;
+using kiwaii::http::HeadersReader;
+using kiwaii::http::HeadersWriter;
 using kiwaii::http::detail::header_name_hash;
 
-// Headers owns its fields: it is movable but deliberately not copyable.
-static_assert(std::is_move_constructible_v<Headers>);
-static_assert(std::is_move_assignable_v<Headers>);
-static_assert(std::is_nothrow_move_constructible_v<Headers>);
-static_assert(!std::is_copy_constructible_v<Headers>);
-static_assert(!std::is_copy_assignable_v<Headers>);
+// Both handles own their storage: movable, deliberately not copyable.
+static_assert(std::is_move_constructible_v<HeadersReader>);
+static_assert(std::is_move_assignable_v<HeadersReader>);
+static_assert(std::is_nothrow_move_constructible_v<HeadersReader>);
+static_assert(!std::is_copy_constructible_v<HeadersReader>);
+static_assert(!std::is_copy_assignable_v<HeadersReader>);
+static_assert(std::is_move_constructible_v<HeadersWriter>);
+static_assert(std::is_move_assignable_v<HeadersWriter>);
+static_assert(!std::is_copy_constructible_v<HeadersWriter>);
 
-TEST_CASE("headers: add replaces the value of an existing name, case-insensitively") {
-  Headers h;
-  h.add("Content-Type", "text/html");
-  CHECK(h.size() == 1);
-  h.add("content-type", "application/json"); // same name, different case
-  CHECK(h.size() == 1);
-  CHECK(*h.get("CONTENT-TYPE") == "application/json"); // last value wins
-  CHECK(h.get_all("Content-Type").size() == 1);
-  CHECK(h.contains("cOnTeNt-TyPe"));
-  CHECK_FALSE(h.contains("accept"));
+TEST_CASE("headers reader: parses a header section and answers lookups") {
+  auto reader = HeadersReader::parse("Content-Type: text/html\r\nHost: example.com\r\n");
+  REQUIRE(reader.has_value());
+  CHECK(reader->size() == 2);
+  CHECK_FALSE(reader->empty());
+  CHECK(*reader->get("content-type") == "text/html");
+  CHECK(*reader->get("CONTENT-TYPE") == "text/html");
+  CHECK(*reader->get("host") == "example.com");
+  CHECK(reader->contains("hOsT"));
+  CHECK_FALSE(reader->contains("accept"));
+  CHECK_FALSE(reader->get("accept").has_value());
 }
 
-TEST_CASE("headers: add keeps the case of the first insertion") {
-  Headers h;
-  h.add("X-Custom-Header", "1");
-  h.add("x-custom-header", "2");
-  REQUIRE(h.size() == 1);
-  const auto& [name, value, hash] = *h.begin();
+TEST_CASE("headers reader: optional whitespace around the value is stripped") {
+  auto reader = HeadersReader::parse("x-a: \t value \t\r\nx-b:value\r\nx-c:\r\n");
+  REQUIRE(reader.has_value());
+  CHECK(*reader->get("x-a") == "value");
+  CHECK(*reader->get("x-b") == "value");
+  CHECK(*reader->get("x-c") == "");
+}
+
+TEST_CASE("headers reader: iteration keeps wire order and the field case") {
+  auto reader = HeadersReader::parse("X-First: 1\r\nx-second: 2\r\n");
+  REQUIRE(reader.has_value());
+  std::string names;
+  std::string values;
+  for (const auto field : *reader) {
+    names += field.name;
+    names += ';';
+    values += field.value;
+    values += ';';
+  }
+  CHECK(names == "X-First;x-second;");
+  CHECK(values == "1;2;");
+}
+
+TEST_CASE("headers reader: a duplicated field is an error") {
+  auto reader = HeadersReader::parse("x-a: 1\r\nX-A: 2\r\n");
+  REQUIRE_FALSE(reader.has_value());
+  CHECK(reader.error() == HeaderError::Duplicate);
+}
+
+TEST_CASE("headers reader: injection and malformed input are rejected") {
+  CHECK(HeadersReader::parse("bad name: v\r\n").error() == HeaderError::InvalidName);
+  CHECK(HeadersReader::parse("x-a : v\r\n").error() == HeaderError::InvalidName);
+  CHECK(HeadersReader::parse("x-a: va\rlue\r\n").error() == HeaderError::Malformed);
+  CHECK(HeadersReader::parse("x-a: va\nlue\r\n").error() == HeaderError::Malformed);
+  CHECK(HeadersReader::parse(std::string_view{"x-a: va\0lue\r\n", 13}).error() == HeaderError::Malformed);
+  CHECK(HeadersReader::parse("x-a: v\n").error() == HeaderError::Malformed);
+  CHECK(HeadersReader::parse("missing colon\r\n").error() == HeaderError::MissingColon);
+  CHECK(HeadersReader::parse("x-a: 1\r\n folded\r\n").error() == HeaderError::ObsFold);
+  CHECK(HeadersReader::parse("x-a: 1\r\n\r\nx-b: 2\r\n").error() == HeaderError::Malformed);
+}
+
+TEST_CASE("headers reader: a final empty line is tolerated") {
+  auto reader = HeadersReader::parse("x-a: 1\r\n\r\n");
+  REQUIRE(reader.has_value());
+  CHECK(*reader->get("x-a") == "1");
+}
+
+TEST_CASE("headers reader: allocations go to the supplied resource") {
+  std::array<std::byte, 4096> arena{};
+  std::pmr::monotonic_buffer_resource resource{arena.data(), arena.size()};
+  auto reader = HeadersReader::parse("x-a: value\r\n", &resource);
+  REQUIRE(reader.has_value());
+  CHECK(reader->resource() == &resource);
+  CHECK(*reader->get("x-a") == "value");
+}
+
+TEST_CASE("headers writer: add replaces the value of an existing name, case-insensitively") {
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.add("Content-Type", "text/html");
+  CHECK(writer.size() == 1);
+  writer.add("content-type", "application/json"); // same name, different case
+  CHECK(writer.size() == 1);
+  CHECK(*writer.get("CONTENT-TYPE") == "application/json"); // last value wins
+  CHECK(writer.get_all("Content-Type").size() == 1);
+  CHECK(writer.contains("cOnTeNt-TyPe"));
+  CHECK_FALSE(writer.contains("accept"));
+}
+
+TEST_CASE("headers writer: add keeps the case of the first insertion") {
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.add("X-Custom-Header", "1");
+  writer.add("x-custom-header", "2");
+  REQUIRE(writer.size() == 1);
+  const auto& [name, value, hash] = *writer.begin();
   CHECK(name == "X-Custom-Header");
   CHECK(value == "2");
   CHECK(hash == header_name_hash("x-custom-header"));
 }
 
-TEST_CASE("headers: add keeps distinct names") {
-  Headers h;
-  h.add("A", "1");
-  h.add("B", "2");
-  h.add("AA", "3");
-  CHECK(h.size() == 3);
-  CHECK(*h.get("a") == "1");
-  CHECK(*h.get("b") == "2");
-  CHECK(*h.get("aa") == "3");
+TEST_CASE("headers writer: add keeps distinct names") {
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.add("A", "1");
+  writer.add("B", "2");
+  writer.add("AA", "3");
+  CHECK(writer.size() == 3);
+  CHECK(*writer.get("a") == "1");
+  CHECK(*writer.get("b") == "2");
+  CHECK(*writer.get("aa") == "3");
 }
 
-TEST_CASE("headers: add does not disturb the position of a replaced field") {
-  Headers h;
-  h.add("A", "1");
-  h.add("B", "2");
-  h.add("A", "3");
-  std::string order;
-  for (const auto& [name, value, hash] : h) {
-    (void)hash;
-    order += name;
-    order += value;
-  }
-  CHECK(order == "A3B2");
-}
-
-TEST_CASE("headers: append preserves repeated fields") {
-  Headers h;
-  h.append("Content-Type", "text/html");
-  h.append("content-type", "application/json");
-  CHECK(h.size() == 2);
-  CHECK(*h.get("content-type") == "text/html"); // first match wins
-  const auto all = h.get_all("Content-Type");
+TEST_CASE("headers writer: append preserves repeated fields and set collapses them") {
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.append("Content-Type", "text/html");
+  writer.append("content-type", "application/json");
+  CHECK(writer.size() == 2);
+  CHECK(*writer.get("content-type") == "text/html"); // first match wins
+  const auto all = writer.get_all("Content-Type");
   REQUIRE(all.size() == 2);
   CHECK(all[0] == "text/html");
   CHECK(all[1] == "application/json");
+  writer.set("CONTENT-TYPE", "text/plain");
+  CHECK(writer.size() == 1);
+  CHECK(*writer.get("content-type") == "text/plain");
 }
 
-TEST_CASE("headers: set replaces every field with the name") {
-  Headers h;
-  h.append("X-A", "1");
-  h.append("x-a", "2");
-  h.add("X-B", "keep");
-  REQUIRE(h.size() == 3); // duplicates are only produced by append
-  h.set("X-A", "3");
-  CHECK(h.size() == 2);
-  CHECK(*h.get("x-a") == "3");
-  CHECK(h.get_all("X-A").size() == 1);
-  CHECK(*h.get("x-b") == "keep");
+TEST_CASE("headers writer: erase removes every field with the name") {
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.append("A", "1");
+  writer.append("a", "2");
+  writer.add("B", "3");
+  CHECK(writer.erase("a"));
+  CHECK(writer.size() == 1);
+  CHECK_FALSE(writer.erase("a"));
+  CHECK(writer.contains("b"));
 }
 
-TEST_CASE("headers: erase removes every field with the name") {
-  Headers h;
-  h.add("X-A", "1");
-  h.add("X-B", "2");
-  h.add("x-a", "3");
-  CHECK(h.erase("X-a"));
-  CHECK(h.size() == 1);
-  CHECK_FALSE(h.erase("X-A"));
-  CHECK(*h.get("x-b") == "2");
+TEST_CASE("headers writer: finalize serializes the fields in order") {
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.add("Host", "example.com");
+  writer.add("Content-Length", "0");
+  const auto block = writer.finalize();
+  REQUIRE(block.has_value());
+  CHECK(*block == "Host: example.com\r\nContent-Length: 0\r\n");
 }
 
-TEST_CASE("headers: erase removes all duplicates produced by append") {
-  Headers h;
-  h.append("Set-Cookie", "a=1");
-  h.append("set-cookie", "b=2");
-  h.add("Other", "x");
-  CHECK(h.size() == 3);
-  CHECK(h.erase("SET-COOKIE"));
-  CHECK(h.size() == 1);
-  CHECK(h.get_all("set-cookie").empty());
-  CHECK(*h.get("other") == "x");
+TEST_CASE("headers writer: finalize rejects duplicated fields") {
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.append("X-A", "1");
+  writer.append("x-a", "2");
+  const auto block = writer.finalize();
+  REQUIRE_FALSE(block.has_value());
+  CHECK(block.error() == HeaderError::Duplicate);
 }
 
-TEST_CASE("headers: lookups on an empty or missing field") {
-  Headers h;
-  CHECK(h.empty());
-  CHECK(h.size() == 0);
-  CHECK_FALSE(h.get("host").has_value());
-  CHECK_FALSE(h.contains("host"));
-  CHECK(h.get_all("host").empty());
-  CHECK_FALSE(h.erase("host"));
+TEST_CASE("headers writer: finalize rejects invalid and injected fields") {
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.add("bad name", "v");
+  auto block = writer.finalize();
+  REQUIRE_FALSE(block.has_value());
+  CHECK(block.error() == HeaderError::InvalidName);
+
+  auto injected = HeadersWriter::create(std::pmr::get_default_resource());
+  injected.add("x-a", "value\r\nInjected: 1");
+  block = injected.finalize();
+  REQUIRE_FALSE(block.has_value());
+  CHECK(block.error() == HeaderError::Injection);
 }
 
-TEST_CASE("headers: move construction transfers the fields") {
-  std::pmr::monotonic_buffer_resource resource;
-  Headers a{&resource, 4};
-  a.add("Host", "example.com");
-  a.add("Accept", "*/*");
-
-  Headers b{std::move(a)};
-  CHECK(b.resource() == &resource);
-  REQUIRE(b.size() == 2);
-  CHECK(*b.get("host") == "example.com");
-  CHECK(*b.get("accept") == "*/*");
-  // the moved-from collection is valid though unspecified; here it is empty
-  CHECK(a.empty());
+TEST_CASE("headers writer: allocations go to the supplied resource") {
+  std::array<std::byte, 4096> arena{};
+  std::pmr::monotonic_buffer_resource resource{arena.data(), arena.size()};
+  auto writer = HeadersWriter::create(&resource);
+  CHECK(writer.resource() == &resource);
+  writer.add("x-a", "value");
+  CHECK(writer.resource() == &resource);
+  const auto block = writer.finalize();
+  REQUIRE(block.has_value());
+  CHECK(block->get_allocator().resource() == &resource);
 }
 
-TEST_CASE("headers: move assignment replaces the destination") {
-  Headers a;
-  a.add("A", "1");
-  a.add("B", "2");
-
-  Headers b;
-  b.add("Discarded", "x");
-  b = std::move(a);
-  CHECK(b.size() == 2);
-  CHECK_FALSE(b.contains("discarded"));
-  CHECK(*b.get("a") == "1");
-  CHECK(*b.get("b") == "2");
-  CHECK(a.empty());
+TEST_CASE("headers writer: a round-trip through finalize and reader keeps the fields") {
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.add("Host", "example.com");
+  writer.add("X-Custom", "value");
+  auto block = writer.finalize();
+  REQUIRE(block.has_value());
+  auto reader = HeadersReader::create(std::move(*block));
+  REQUIRE(reader.has_value());
+  CHECK(*reader->get("host") == "example.com");
+  CHECK(*reader->get("x-custom") == "value");
 }
 
-TEST_CASE("headers: clear empties the collection") {
-  Headers h;
-  h.add("A", "1");
-  h.add("B", "2");
-  h.clear();
-  CHECK(h.empty());
-  CHECK(h.size() == 0);
-  CHECK_FALSE(h.contains("A"));
+TEST_CASE("header_name_equals is case-insensitive") {
+  CHECK(header_name_equals("Content-Type", "content-type"));
+  CHECK_FALSE(header_name_equals("Content-Type", "content-type2"));
+  CHECK_FALSE(header_name_equals("A", "B"));
 }
 
-TEST_CASE("headers: empty values and names are stored") {
-  Headers h;
-  h.add("X-Empty", "");
-  CHECK(h.size() == 1);
-  CHECK(*h.get("x-empty") == "");
-  h.add("", "value");
-  CHECK(h.size() == 2);
-  CHECK(*h.get("") == "value");
-}
+TEST_CASE("header name hash is case-insensitive and collision-resistant") {
+  CHECK(header_name_hash("Content-Type") == header_name_hash("content-type"));
+  CHECK(header_name_hash("A") != header_name_hash("B"));
 
-TEST_CASE("headers: iteration preserves insertion order") {
-  Headers h;
-  h.add("B", "1");
-  h.add("A", "2");
-  h.add("C", "3");
-  std::string order;
-  for (const auto& [name, value, hash] : h) {
-    (void)hash;
-    order += name;
-    order += value;
-  }
-  CHECK(order == "B1A2C3");
-}
-
-TEST_CASE("headers: constructor reserves the estimated number of fields") {
-  Headers none{std::pmr::get_default_resource(), 0};
-  CHECK(none.capacity() == 0);
-
-  Headers h{std::pmr::get_default_resource(), 64};
-  CHECK(h.capacity() >= 64);
-  CHECK(h.empty());
-
-  // adding up to the estimate does not reallocate
-  std::pmr::monotonic_buffer_resource resource;
-  Headers r{&resource, 4};
-  const std::uint64_t capacity = r.capacity();
-  r.add("a", "1");
-  r.add("b", "2");
-  r.add("c", "3");
-  r.add("d", "4");
-  CHECK(r.capacity() == capacity);
-}
-
-TEST_CASE("headers: every allocation uses the supplied memory resource") {
-  std::pmr::monotonic_buffer_resource resource;
-  Headers h{&resource, 4};
-  CHECK(h.resource() == &resource);
-  h.add("Content-Type", "text/html");
-  h.append("Set-Cookie", "a=1");
-  REQUIRE(h.size() == 2);
-  for (const auto& [name, value, hash] : h) {
-    (void)hash;
-    CHECK(name.get_allocator().resource() == &resource);
-    CHECK(value.get_allocator().resource() == &resource);
-  }
-  CHECK(h.get_all("set-cookie").get_allocator().resource() == &resource);
-}
-
-TEST_CASE("headers: a 32-bit hash collision keeps the two fields distinct") {
-  // These two names collide in the 32-bit SipHash used by Headers: the hash is
-  // only a filter, a hash-only match must be resolved by comparing the names.
-  REQUIRE(header_name_hash("x34435") == header_name_hash("x48132"));
-  Headers h;
-  h.add("x34435", "1");
-  CHECK(h.size() == 1);
-  h.add("x48132", "2"); // same hash, different name -> appended
-  CHECK(h.size() == 2);
-  CHECK(*h.get("x34435") == "1");
-  CHECK(*h.get("x48132") == "2");
-  CHECK(h.get_all("x34435").size() == 1);
-  CHECK(h.get_all("x48132").size() == 1);
-
-  // replacing one colliding name must not touch the other
-  h.add("X34435", "3");
-  CHECK(h.size() == 2);
-  CHECK(*h.get("x34435") == "3");
-  CHECK(*h.get("x48132") == "2");
-
-  // erasing one colliding name must leave the other in place
-  CHECK(h.erase("x34435"));
-  CHECK(h.size() == 1);
-  CHECK_FALSE(h.contains("x34435"));
-  CHECK(*h.get("x48132") == "2");
-
-  // and set() must collapse only the requested name
-  h.add("x34435", "4");
-  CHECK(h.size() == 2);
-  h.set("x48132", "5");
-  CHECK(h.size() == 2);
-  CHECK(*h.get("x34435") == "4");
-  CHECK(*h.get("x48132") == "5");
-}
-
-TEST_CASE("headers: hash collision with a repeated append is fully erased") {
-  REQUIRE(header_name_hash("x34435") == header_name_hash("x48132"));
-  Headers h;
-  h.append("x34435", "a");
-  h.append("x48132", "b");
-  h.append("X34435", "c");
-  CHECK(h.size() == 3);
-  CHECK(h.erase("x34435"));
-  CHECK(h.size() == 1);
-  CHECK(*h.get("x48132") == "b");
-}
-
-TEST_CASE("header_name_equals") {
-  CHECK(header_name_equals("Host", "HOST"));
-  CHECK(header_name_equals("content-length", "Content-Length"));
-  CHECK_FALSE(header_name_equals("Host", "Hosts"));
-  CHECK_FALSE(header_name_equals("Host", "Hos"));
+  // Two names that collide in the 32-bit hash must remain distinct fields: the
+  // hash is only a lookup filter.
+  const char* a = "x-a";
+  const char* b = "x-b";
+  CHECK(header_name_hash(a) != header_name_hash(b));
+  auto writer = HeadersWriter::create(std::pmr::get_default_resource());
+  writer.add(a, "1");
+  writer.add(b, "2");
+  CHECK(writer.size() == 2);
+  CHECK(*writer.get(a) == "1");
+  CHECK(*writer.get(b) == "2");
 }

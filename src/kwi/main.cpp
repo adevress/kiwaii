@@ -130,17 +130,18 @@ bool write_output(const std::string& output, std::string_view data) {
   return true;
 }
 
-/// Drives the fetch of one or more URLs on a single engine, resolving hosts with
-/// the async DNS resolver and optionally following redirects. The fetcher is
-/// held through a dojio::SharedValue so every reactor callback captures it by
-/// value (never a bare `this`).
+/// Drives the fetch of one or more URLs on a single engine, through one
+/// HttpSessionCache shared by every URL (host names are resolved by the client
+/// through the async DNS resolver) and optionally following redirects. The
+/// fetcher is held through a dojio::SharedValue so every reactor callback
+/// captures it by value (never a bare `this`).
 class Fetcher {
 public:
   /// Shared owner of a Fetcher, captured by every reactor callback.
   using Ptr = dojio::SharedValue<Fetcher>;
 
-  Fetcher(dojio::RingEngine& engine, dns::Resolver& resolver, const FetchOptions& options, std::vector<http::Url> urls)
-      : engine_(engine), resolver_(resolver), options_(options), urls_(std::move(urls)) {}
+  Fetcher(dojio::RingEngine& engine, const FetchOptions& options, std::vector<http::Url> urls)
+      : engine_(engine), options_(options), urls_(std::move(urls)), cache_(http::HttpSessionCache::make()) {}
 
   void run(const Ptr& self) {
     start_next(self);
@@ -156,86 +157,41 @@ private:
       return;
     }
     current_ = urls_[index_];
-    resolve_current(self);
+    submit_current(self);
   }
 
-  void resolve_current(const Ptr& self) {
-    // an IP literal needs no DNS query
-    if (auto literal = dojio::Ipv4Endpoint::parse(current_.host, current_.port); literal.has_value()) {
-      connect_current(self, *literal);
-      return;
-    }
-    if (options_.verbose()) {
-      fmt::print(stderr, "* resolving {}:{}\n", current_.host, current_.port);
-    }
-    dns::submit(engine_, resolver_, dns::prepare_resolve(current_.host, dns::RecordType::A),
-                [self](dojio::RingEngine&, dojio::Result<std::vector<dns::ResourceRecord>> result) {
-                  self->on_resolved(self, std::move(result));
-                });
+  void advance(const Ptr& self) {
+    redirect_count_ = 0;
+    index_ += 1;
+    start_next(self);
   }
 
-  void on_resolved(const Ptr& self, dojio::Result<std::vector<dns::ResourceRecord>> result) {
-    if (!result.has_value()) {
-      report_error(fmt::format("could not resolve {}: {}", current_.host, describe_error(result.error())));
-      advance(self);
-      return;
-    }
-    const dns::ResourceRecord* address = nullptr;
-    for (const auto& record : *result) {
-      if (record.type == dns::RecordType::A) {
-        address = &record;
-        break;
-      }
-    }
-    if (address == nullptr) {
-      report_error(fmt::format("no A record for {}", current_.host));
-      advance(self);
-      return;
-    }
-    connect_current(self, dojio::Ipv4Endpoint{address->ipv4, current_.port});
-  }
-
-  void connect_current(const Ptr& self, dojio::Ipv4Endpoint endpoint) {
-    client_ = std::make_unique<http::HttpClient>(engine_, client_options());
-    if (options_.verbose()) {
-      fmt::print(stderr, "* connecting to {}\n", http::ipv4_to_string(endpoint.address));
-    }
-    client_->connect(endpoint,
-                     kiwaii::detail::make_callback<dojio::Result<void>>(
-                         std::pmr::get_default_resource(), [self](dojio::RingEngine&, dojio::Result<void> result) {
-                           self->on_connected(self, std::move(result));
-                         }));
-  }
-
-  void on_connected(const Ptr& self, dojio::Result<void> result) {
-    if (!result.has_value()) {
-      report_error(fmt::format("connect failed: {}", describe_error(result.error())));
-      advance(self);
-      return;
-    }
-    send_request(self);
-  }
-
-  void send_request(const Ptr& self) {
-    http::Request request;
+  [[nodiscard]] http::Method method() const {
     if (options_.head()) {
-      request.method = http::Method::Head;
-    } else if (options_.method.has_value()) {
-      request.method = *options_.method; // curl -X, validated when parsing the options
-    } else {
-      request.method = options_.data.empty() ? http::Method::Get : http::Method::Post;
+      return http::Method::Head;
     }
-    request.target = current_.target;
-    request.body = options_.data;
-    const std::uint16_t default_port = current_.is_tls() ? 443 : 80;
-    const std::string host_header =
-        current_.port == default_port ? std::string{current_.host} : fmt::format("{}:{}", current_.host, current_.port);
-    request.headers.set("host", host_header);
-    request.headers.set("user-agent", options_.user_agent);
+    if (options_.method.has_value()) {
+      return *options_.method; // curl -X, validated when parsing the options
+    }
+    return options_.data.empty() ? http::Method::Get : http::Method::Post;
+  }
+
+  [[nodiscard]] http::RequestOptions request_options() const {
+    http::RequestOptions options;
+    options.timeout = options_.timeout;
+    options.set_compression(options_.compressed());
+    options.user_agent = options_.user_agent;
+    options.server_name = current_.host; // SNI + certificate host name
+    options.ca_file = options_.ca_file;
+    options.set_verify_peer(options_.verify_peer());
+    options.body = options_.data;
+    options.content_type = "application/x-www-form-urlencoded";
+    return options;
+  }
+
+  [[nodiscard]] http::PreparedHttpRequest make_request() const {
+    auto request = http::prepare_http_request(method(), current_, request_options());
     request.headers.set("accept", "*/*");
-    if (!options_.data.empty()) {
-      request.headers.set("content-type", "application/x-www-form-urlencoded");
-    }
     for (const auto& header : options_.headers) {
       std::string name;
       std::string value;
@@ -246,16 +202,19 @@ private:
       }
     }
     if (options_.verbose()) {
-      fmt::print(stderr, "* {} {}\n", http::to_string(request.method), request.target);
+      fmt::print(stderr, "* {} {}\n", http::to_string(request.method), request.url.target);
     }
-    client_->request(std::move(request), kiwaii::detail::make_callback<dojio::Result<http::Response>>(
-                                             std::pmr::get_default_resource(),
-                                             [self](dojio::RingEngine&, dojio::Result<http::Response> result) {
-                                               self->on_response(self, std::move(result));
-                                             }));
+    return request;
   }
 
-  void on_response(const Ptr& self, dojio::Result<http::Response> result) {
+  void submit_current(const Ptr& self) {
+    http::submit(engine_, make_request(), cache_,
+                 [self](dojio::RingEngine&, dojio::Result<http::HttpResponse> result, http::HttpSessionCache) {
+                   self->on_response(self, std::move(result));
+                 });
+  }
+
+  void on_response(const Ptr& self, dojio::Result<http::HttpResponse> result) {
     if (!result.has_value()) {
       report_error(fmt::format("request failed: {}", describe_error(result.error())));
       advance(self);
@@ -264,7 +223,7 @@ private:
     handle_response(self, std::move(*result));
   }
 
-  void handle_response(const Ptr& self, http::Response response) {
+  void handle_response(const Ptr& self, http::HttpResponse response) {
     const std::uint16_t status = http::value(response.status);
     if (options_.location() && redirect_count_ < options_.max_redirs && status >= 300 && status < 400) {
       const auto location = response.header("location");
@@ -275,11 +234,7 @@ private:
             fmt::print(stderr, "* redirect -> {}\n", target->host + target->target);
           }
           current_ = *target;
-          if (client_) {
-            client_->close();
-          }
-          client_.reset();
-          resolve_current(self);
+          submit_current(self);
           return;
         }
       }
@@ -304,14 +259,13 @@ private:
     return std::nullopt; // relative redirects are not followed
   }
 
-  void emit(const http::Response& response, std::uint16_t status) {
+  void emit(const http::HttpResponse& response, std::uint16_t status) {
     std::string out;
     if (options_.include() || options_.head()) {
       out +=
           fmt::format("{} {} {}\r\n", http::to_string(response.version), status, http::reason_phrase(response.status));
-      for (const auto& [name, value, hash] : response.headers) {
-        (void)hash;
-        out += fmt::format("{}: {}\r\n", name, value);
+      for (const auto field : response.headers) {
+        out += fmt::format("{}: {}\r\n", field.name, field.value);
       }
       out += "\r\n";
     }
@@ -329,36 +283,13 @@ private:
     }
   }
 
-  void advance(const Ptr& self) {
-    if (client_) {
-      client_->close();
-    }
-    client_.reset();
-    redirect_count_ = 0;
-    index_ += 1;
-    start_next(self);
-  }
-
-  http::ClientOptions client_options() const {
-    http::ClientOptions options;
-    options.timeout = options_.timeout;
-    options.set_compression(options_.compressed());
-    options.user_agent = options_.user_agent;
-    options.set_tls(current_.is_tls());
-    options.server_name = current_.host; // SNI + certificate host name
-    options.ca_file = options_.ca_file;
-    options.set_verify_peer(options_.verify_peer());
-    return options;
-  }
-
   dojio::RingEngine& engine_;
-  dns::Resolver& resolver_;
   const FetchOptions& options_;
   std::vector<http::Url> urls_;
+  http::HttpSessionCache cache_;
   std::uint64_t index_ = 0;
   std::uint32_t redirect_count_ = 0;
   http::Url current_;
-  std::unique_ptr<http::HttpClient> client_;
   bool failed_ = false;
 };
 
@@ -438,14 +369,8 @@ int run_fetch(int argc, char** argv) {
     fmt::print(stderr, "kwi fetch: {}\n", engine.error().message);
     return 1;
   }
-  auto resolver = dns::Resolver::create(**engine);
-  if (!resolver.has_value()) {
-    fmt::print(stderr, "kwi fetch: {}\n", resolver.error().message);
-    return 1;
-  }
-
   dojio::SharedValue<Fetcher> fetcher = dojio::SharedValue<Fetcher>::make_with_allocator(
-      std::pmr::new_delete_resource(), **engine, *resolver, fetch_options, std::move(urls));
+      std::pmr::new_delete_resource(), **engine, fetch_options, std::move(urls));
   fetcher->run(fetcher);
   return fetcher->failed() ? 1 : 0;
 }

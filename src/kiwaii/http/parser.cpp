@@ -1,5 +1,6 @@
 #include <kiwaii/http/parser.hpp>
 
+#include <array>
 #include <charconv>
 #include <span>
 #include <vector>
@@ -118,7 +119,7 @@ bool is_field_value_char(char c) {
   return c == '\t' || c == ' ' || (u >= 0x21 && u <= 0x7E) || u >= 0x80;
 }
 
-ParseError parse_header_line(std::string_view line, Headers& headers) {
+ParseError parse_header_line(std::string_view line, HeadersWriter& headers) {
   // obs-fold (line starting with SP/HTAB) is rejected, as RFC 9112 section 5.2 allows
   if (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
     return ParseError::BadHeader;
@@ -144,7 +145,7 @@ ParseError parse_header_line(std::string_view line, Headers& headers) {
     }
   }
   // append: the parser preserves repeated fields, they are meaningful on the wire
-  headers.append(std::string{name}, std::string{value});
+  headers.append(name, value);
   return ParseError::None;
 }
 
@@ -289,7 +290,7 @@ bool BodyReader::append(std::string_view chunk, std::uint64_t max_body_size, Par
 }
 
 BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std::uint64_t max_body_size,
-                                  ParseError& error, Headers* trailer_sink, std::uint64_t max_trailer_bytes) {
+                                  ParseError& error, HeadersWriter* trailer_sink, std::uint64_t max_trailer_bytes) {
   const std::uint64_t n = static_cast<std::uint64_t>(data.size());
   // a zero-length Content-Length body is complete without any input
   if (framing_ == Framing::ContentLength && remaining_ == 0) {
@@ -697,7 +698,6 @@ ParseError ResponseParser::parse_status_line(std::string_view line) {
   }
   response_.version = *version;
   response_.status = static_cast<Status>(static_cast<std::uint16_t>(code));
-  response_.headers.clear();
   // the reason phrase is not stored: kiwaii regenerates it from the status code
   return ParseError::None;
 }
@@ -710,14 +710,12 @@ ParseError ResponseParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::None, 0);
     return ParseError::None;
   }
-  const auto te_values = response_.headers.get_all("transfer-encoding");
-  if (!te_values.empty()) {
+  const auto te_value = response_.headers.get("transfer-encoding");
+  if (te_value.has_value()) {
     // Transfer-Encoding overrides Content-Length in a response (RFC 9112 section 6.3)
     std::vector<std::string_view> codings;
-    for (const auto& te : te_values) {
-      for (const auto& c : detail::split_commas(te)) {
-        codings.push_back(c);
-      }
+    for (const auto& c : detail::split_commas(*te_value)) {
+      codings.push_back(c);
     }
     if (codings.empty() || codings.back().empty()) {
       return ParseError::BadHeader;
@@ -737,9 +735,10 @@ ParseError ResponseParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::Chunked, 0);
     return ParseError::None;
   }
-  const auto cl_values = response_.headers.get_all("content-length");
-  if (!cl_values.empty()) {
+  const auto cl_value = response_.headers.get("content-length");
+  if (cl_value.has_value()) {
     std::uint64_t length = 0;
+    const std::array<std::string_view, 1> cl_values{*cl_value};
     const ParseError e = detail::parse_content_length_list(cl_values, length);
     if (e != ParseError::None) {
       return e;
@@ -756,7 +755,9 @@ ParseError ResponseParser::validate_head() {
 }
 
 void ResponseParser::reset_head() {
-  response_ = Response{};
+  response_ = HttpResponse{resource_};
+  response_.trailers = HeadersWriter::create(resource_);
+  header_blob_.clear();
   body_reader_.start(detail::BodyReader::Framing::None, 0);
   head_size_ = 0;
   line_.clear();
@@ -810,7 +811,10 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
           flags_.set(k_status_line_parsed);
         }
       } else {
-        e = detail::parse_header_line(line, response_.headers);
+        // keep the raw line: HeadersReader::create parses and validates the
+        // whole header section at once (duplicate fields are rejected there)
+        header_blob_ += line;
+        header_blob_ += "\r\n";
       }
       if (e != ParseError::None) {
         out.step = Step::Error;
@@ -823,6 +827,18 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
       out.step = Step::NeedMore;
       out.rest = {};
       return out;
+    }
+    // the head is complete: parse and validate the header section
+    {
+      auto reader = HeadersReader::create(std::move(header_blob_), resource_);
+      header_blob_ = std::pmr::string{resource_};
+      if (!reader.has_value()) {
+        out.step = Step::Error;
+        out.error = ParseError::BadHeader;
+        out.rest = {};
+        return out;
+      }
+      response_.headers = std::move(*reader);
     }
     const ParseError e = validate_head();
     if (e != ParseError::None) {
@@ -853,7 +869,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
   }
   // state_ == State::Body
   ParseError error = ParseError::None;
-  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &response_.headers, max_header_size_);
+  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &response_.trailers, max_header_size_);
   out.rest = data.substr(static_cast<std::size_t>(pos));
   if (step == detail::BodyReader::Step::Error) {
     out.step = Step::Error;

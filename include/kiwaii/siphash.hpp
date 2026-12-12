@@ -4,7 +4,7 @@
 ///
 /// SipHash is a keyed pseudo-random function designed for short inputs. kiwaii
 /// uses it to derive a stable 32-bit hash of an HTTP field name: field names are
-/// ASCII case-insensitive and are looked up by hash in Headers, so the hash of a
+/// ASCII case-insensitive and are looked up by hash in HeadersReader/HeadersWriter, so the hash of a
 /// lowercased name lets a lookup skip most of the stored fields.
 ///
 /// The implementation is constexpr: the reference test vectors can be checked

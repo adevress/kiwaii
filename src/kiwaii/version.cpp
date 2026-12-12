@@ -18,8 +18,7 @@
 namespace kiwaii {
 
 std::tuple<std::uint8_t, std::uint8_t, std::uint8_t> version() {
-  return {static_cast<std::uint8_t>(KIWAII_VERSION_MAJOR),
-          static_cast<std::uint8_t>(KIWAII_VERSION_MINOR),
+  return {static_cast<std::uint8_t>(KIWAII_VERSION_MAJOR), static_cast<std::uint8_t>(KIWAII_VERSION_MINOR),
           static_cast<std::uint8_t>(KIWAII_VERSION_PATCH)};
 }
 

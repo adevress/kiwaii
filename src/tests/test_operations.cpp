@@ -194,7 +194,7 @@ TEST_CASE("router: pattern validation rejects malformed routes") {
   CHECK(router.size() == before);
 }
 
-TEST_CASE("operations: client prepare_tcp_stream + prepare_request") {
+TEST_CASE("operations: client submit through a session cache") {
   OperationServer server;
   server.start([](http::Router& router) {
     router.add(http::Method::Get, "/hello",
@@ -207,28 +207,23 @@ TEST_CASE("operations: client prepare_tcp_stream + prepare_request") {
   auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64});
   REQUIRE(engine.has_value());
 
-  std::optional<dojio::Result<http::Response>> response;
-  std::optional<http::ClientConnection> connection;
+  std::optional<dojio::Result<http::HttpResponse>> response;
+  auto cache = http::HttpSessionCache::make();
   http::Url url;
   url.host = "127.0.0.1";
   url.port = server.port;
   url.target = "/hello";
 
-  submit(**engine, http::prepare_tcp_stream(dojio::Ipv4Endpoint::loopback(server.port)),
-         [&](dojio::RingEngine& ring, dojio::Result<http::ClientConnection> connected) {
-           REQUIRE(connected.has_value());
-           connection = std::move(*connected);
-           submit(ring, *connection, http::prepare_request(http::make_request(http::Method::Get, url)),
-                  [&](dojio::RingEngine& inner, dojio::Result<http::Response> result) {
-                    response = std::move(result);
-                    inner.request_stop();
-                  });
+  submit(**engine, http::prepare_http_request(http::Method::Get, url), cache,
+         [&](dojio::RingEngine& inner, dojio::Result<http::HttpResponse> result, http::HttpSessionCache) {
+           response = std::move(result);
+           inner.request_stop();
          });
   (**engine).process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(response.has_value());
   REQUIRE(response->has_value());
   CHECK((*response)->body == "hello world");
-  connection->close();
+  cache.close_all();
   (**engine).process(dojio::RingEngine::ProcessMode::Batch);
 }

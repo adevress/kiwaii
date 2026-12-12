@@ -56,7 +56,7 @@ namespace detail {
 /// Parses one header field line (line terminator already stripped) into headers.
 /// obs-fold (line starting with SP/HTAB) is rejected, as allowed by RFC 9112
 /// section 5.2. Returns ParseError::None on success.
-[[nodiscard]] ParseError parse_header_line(std::string_view line, Headers& headers);
+[[nodiscard]] ParseError parse_header_line(std::string_view line, HeadersWriter& headers);
 
 /// Parses an HTTP version token "HTTP/x.y". Returns nullopt when malformed;
 /// major_unsupported is set when the major version is not 1.
@@ -80,7 +80,7 @@ public:
   /// max_trailer_bytes bounds the trailer section of a chunked body
   /// cumulatively (0 = unlimited); over it a HeaderTooLarge error is reported.
   Step feed(std::string_view data, std::uint64_t& pos, std::uint64_t max_body_size, ParseError& error,
-            Headers* trailer_sink, std::uint64_t max_trailer_bytes);
+            HeadersWriter* trailer_sink, std::uint64_t max_trailer_bytes);
 
   /// Completes a read-until-close body when the peer closed the connection.
   [[nodiscard]] Step feed_eof(ParseError& error);
@@ -183,6 +183,10 @@ private:
 /// - Step::Interim: a 1xx response (other than 101) was parsed; the parser is
 ///   already reset for the next response, keep feeding rest.
 /// - feed_eof() completes a read-until-close body when the peer closes.
+///
+/// The header section is accumulated as a text blob and parsed by
+/// HeadersReader::create, so the returned HttpResponse exposes validated,
+/// immutable header fields (a duplicated field fails the parse).
 class ResponseParser {
 public:
   using Framing = detail::BodyReader::Framing;
@@ -196,8 +200,9 @@ public:
 
   ResponseParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0, bool head_request = false,
                  std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-      : max_header_size_(max_header_size), max_body_size_(max_body_size), response_(resource), body_reader_(resource),
-        line_(resource) {
+      : max_header_size_(max_header_size), max_body_size_(max_body_size), resource_(resource), response_(resource),
+        body_reader_(resource), line_(resource), header_blob_(resource) {
+    response_.trailers = HeadersWriter::create(resource);
     flags_.set(k_head_request, head_request);
   }
 
@@ -205,11 +210,11 @@ public:
   /// Signals that the peer closed the connection (end of a read-until-close body).
   [[nodiscard]] FeedResult feed_eof();
   /// The parsed response; valid at Step::Message / Step::Interim.
-  [[nodiscard]] const Response& response() const { return response_; }
+  [[nodiscard]] const HttpResponse& response() const { return response_; }
   /// Moves the parsed response out of the parser; call reset() (or keep feeding
   /// after an interim response) before the next one. Use this instead of
   /// copying response().
-  [[nodiscard]] Response take_response() { return std::move(response_); }
+  [[nodiscard]] HttpResponse take_response() { return std::move(response_); }
   [[nodiscard]] Framing framing() const { return body_reader_.framing(); }
   /// Whether the corresponding request was a HEAD (no response body expected).
   void set_head_request(bool head_request) { flags_.set(k_head_request, head_request); }
@@ -230,10 +235,12 @@ private:
 
   std::uint64_t max_header_size_;
   std::uint64_t max_body_size_;
+  std::pmr::memory_resource* resource_;
   State state_ = State::Head;
-  Response response_;
+  HttpResponse response_;
   detail::BodyReader body_reader_;
-  std::pmr::string line_; // accumulator for a head line split across feeds
+  std::pmr::string line_;        // accumulator for a head line split across feeds
+  std::pmr::string header_blob_; // raw header lines, parsed by HeadersReader::create
   std::uint64_t head_size_ = 0;
   Flags flags_{};
 };

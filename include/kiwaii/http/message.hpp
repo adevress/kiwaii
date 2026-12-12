@@ -1,7 +1,12 @@
 #pragma once
 
-/// Core HTTP/1.1 message types: Version, Status, Request, Response, and the
-/// helpers that derive message semantics (keep-alive, framing, serialization).
+/// Core HTTP/1.1 message types: Version, Status, Request, Response, HttpResponse
+/// and the helpers that derive message semantics (keep-alive, framing,
+/// serialization).
+///
+/// Request and Response are the messages a peer builds or mutates: their header
+/// fields are a HeadersWriter. HttpResponse is the message a client receives: its
+/// header fields are a validated, immutable HeadersReader.
 
 #include <cstdint>
 #include <memory_resource>
@@ -150,12 +155,13 @@ struct Request {
   Method method = Method::Get;
   std::pmr::string target; // request-target, origin-form ("/path?query")
   Version version = Version::Http11;
-  Headers headers;
+  HeadersWriter headers;
   std::pmr::string body;
 
   Request() = default;
   /// Constructs an empty request whose fields are allocated with resource.
-  explicit Request(std::pmr::memory_resource* resource) : target(resource), headers(resource), body(resource) {}
+  explicit Request(std::pmr::memory_resource* resource)
+      : target(resource), headers(HeadersWriter::create(resource)), body(resource) {}
 
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
@@ -179,12 +185,12 @@ struct Request {
 struct Response {
   Status status = Status::Ok;
   Version version = Version::Http11;
-  Headers headers;
+  HeadersWriter headers;
   std::pmr::string body;
 
   Response() = default;
   /// Constructs an empty response whose fields are allocated with resource.
-  explicit Response(std::pmr::memory_resource* resource) : headers(resource), body(resource) {}
+  explicit Response(std::pmr::memory_resource* resource) : headers(HeadersWriter::create(resource)), body(resource) {}
 
   /// Builds a simple response with the given status and body (and a Content-Type).
   static Response make(Status status, std::string_view body = {},
@@ -192,6 +198,37 @@ struct Response {
                        std::pmr::memory_resource* resource = std::pmr::get_default_resource());
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
+  /// Keep-alive semantics of this response.
+  [[nodiscard]] bool keep_alive() const { return keep_alive_for(version, header("connection").value_or("")); }
+};
+
+/// A response received by a client: its header fields are a validated reader.
+///
+/// The response parser creates it from the wire bytes, so a program that reads a
+/// response cannot observe a duplicated or injected header field.
+struct HttpResponse {
+  Status status = Status::Ok;
+  Version version = Version::Http11;
+  HeadersReader headers;
+  /// Trailer section of a chunked response (empty for other framings).
+  HeadersWriter trailers;
+  std::pmr::string body;
+
+  HttpResponse() = default;
+  /// Constructs an empty response whose body and trailer writer are allocated
+  /// with resource.
+  explicit HttpResponse(std::pmr::memory_resource* resource)
+      : trailers(HeadersWriter::create(resource)), body(resource) {}
+
+  /// First header value with the given name, if any (head fields first, then
+  /// the trailer fields of a chunked response).
+  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const {
+    const auto value = headers.get(name);
+    if (value.has_value()) {
+      return value;
+    }
+    return trailers.get(name);
+  }
   /// Keep-alive semantics of this response.
   [[nodiscard]] bool keep_alive() const { return keep_alive_for(version, header("connection").value_or("")); }
 };

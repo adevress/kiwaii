@@ -40,3 +40,15 @@
  - Prefer the usage of libfmt or std::format for formatting
  - Prefer dojio ( https://github.com/radiostreams/dojio ) if you can use asynchronous I/O
 
+
+# Memory allocation
+ - Do not use std::vector and std::string or any other type that do dynamic memory allocation in the critical path (e.g server/client sendingreceiving loop)
+  - If you do need string or a vector, prefer to use std::pmr::{string,vector} and associate them with a memory pool
+  - Always reserve() memory wit an heuristic of the usage necessary and an upper bound.
+ - Always try to get a hierachy of memory resources(pools) with the last resource in the chain bein the global allocator
+  - If your dynamic allocation are scoped, try to leverage `monotonic_buffer_resource` as a pool
+  - If your allocation are living only on a thread and never leaving it, try to leverage `unsynchronized_pool_resource`
+  - Size your pool to an allocation size that will cover 99% of the usage
+ - For anything that does memory or pool allocation, you SHOULD always have an upper bound value to mitigate the risk of DDOS attack based on resource exhaustion
+
+
