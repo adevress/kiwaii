@@ -36,13 +36,13 @@ constexpr std::string_view k_response = "HTTP/1.1 200 OK\r\n"
                                         "\r\n"
                                         "hello world\r\n";
 
-std::string make_big_body(std::size_t size) {
+std::string make_big_body(std::uint64_t size) {
   std::string body;
-  body.reserve(size);
-  while (body.size() < size) {
+  body.reserve(static_cast<std::size_t>(size));
+  while (static_cast<std::uint64_t>(body.size()) < size) {
     body += "kiwaii http/1.1 over io_uring line of compressible text\n";
   }
-  body.resize(size);
+  body.resize(static_cast<std::size_t>(size));
   return body;
 }
 
@@ -74,7 +74,7 @@ int main() {
     ankerl::nanobench::doNotOptimizeAway(value);
   });
 
-  const std::string big_body = make_big_body(64 * 1024);
+  const std::string big_body = make_big_body(64ULL * 1024);
   bench.run("gzip compress 64 KiB", [&] {
     const auto compressed = http::gzip_compress(big_body, 6);
     ankerl::nanobench::doNotOptimizeAway(compressed->size());

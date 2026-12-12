@@ -1,6 +1,7 @@
 #include <kiwaii/http/compression.hpp>
 
 #include <algorithm>
+#include <bitset>
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
@@ -38,10 +39,10 @@ class ZStream {
 public:
   ZStream() = default;
   ~ZStream() {
-    if (!inited_) {
+    if (!inited()) {
       return;
     }
-    if (deflate_) {
+    if (deflate_mode()) {
       deflateEnd(&zs_); // C API boundary
     } else {
       inflateEnd(&zs_); // C API boundary
@@ -56,8 +57,8 @@ public:
     if (deflateInit2(&zs_, level, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY) != Z_OK) { // C API boundary
       return false;
     }
-    inited_ = true;
-    deflate_ = true;
+    set_inited(true);
+    set_deflate_mode(true);
     return true;
   }
   [[nodiscard]] bool init_inflate(std::int32_t window_bits) {
@@ -65,16 +66,25 @@ public:
     if (inflateInit2(&zs_, window_bits) != Z_OK) { // C API boundary
       return false;
     }
-    inited_ = true;
+    set_inited(true);
     return true;
   }
 
   z_stream& get() { return zs_; }
 
 private:
+  /// Flag bit positions packed in a std::bitset (no multiple bool members).
+  static constexpr std::size_t k_inited = 0;
+  static constexpr std::size_t k_deflate_mode = 1;
+  using Flags = std::bitset<2>;
+
+  [[nodiscard]] bool inited() const noexcept { return flags_.test(k_inited); }
+  void set_inited(bool value) noexcept { flags_.set(k_inited, value); }
+  [[nodiscard]] bool deflate_mode() const noexcept { return flags_.test(k_deflate_mode); }
+  void set_deflate_mode(bool value) noexcept { flags_.set(k_deflate_mode, value); }
+
   z_stream zs_{};
-  bool inited_ = false;
-  bool deflate_ = false;
+  Flags flags_{};
 };
 
 /// One-shot compression: window_bits 15+16 = gzip, 15 = zlib (deflate coding).

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <string>
 #include <thread>
@@ -21,10 +22,18 @@ using kiwaii::test::RawConn;
 namespace {
 
 /// Runs an operation-API HttpServer (with a Router) in its own thread and its
-/// own dojio::RingEngine, on an ephemeral loopback port.
+/// own dojio::RingEngine, on an ephemeral loopback port. The engine and the
+/// server handle live in a dojio::SharedValue session captured by value by the
+/// listen callback (dojio rule #1: no `this`, no reference capture); the accept
+/// handler captures only the router, so no reference cycle forms with the
+/// server core that owns it.
 struct OperationServer {
-  std::unique_ptr<dojio::RingEngine> engine;
-  std::unique_ptr<http::HttpServer> server;
+  struct ServerSession {
+    using Ptr = dojio::SharedValue<ServerSession>;
+    std::unique_ptr<dojio::RingEngine> engine;
+    std::optional<http::HttpServer> server;
+  };
+
   std::thread thread;
   std::uint16_t port = 0;
 
@@ -33,47 +42,45 @@ struct OperationServer {
   OperationServer(const OperationServer&) = delete;
   OperationServer& operator=(const OperationServer&) = delete;
 
-  void start(std::function<void(http::Router&)> configure, http::ServerOptions options = {}) {
-    std::promise<std::uint16_t> promise;
-    auto future = promise.get_future();
-    thread = std::thread([this, configure = std::move(configure), options = std::move(options),
+  template <class Configure> void start(Configure configure, http::ServerOptions options = {}) {
+    auto promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
+    auto future = promise->get_future();
+    thread = std::thread([configure = std::move(configure), options = std::move(options),
                           promise = std::move(promise)]() mutable {
+      auto session = ServerSession::Ptr::make_with_allocator(std::pmr::new_delete_resource());
       auto created = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
       if (!created.has_value()) {
-        promise.set_value(0);
+        promise->set_value(0);
         return;
       }
-      engine = std::move(*created);
+      session->engine = std::move(*created);
       http::Router router;
       configure(router);
-      // the stop route runs on the engine thread, so calling stop() there is safe
-      router.add(
-          http::Method::Get, "/__stop",
-          [this](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams&) {
-            submit(ring, slot, http::prepare_reply(http::Response::make(http::Status::Ok, "bye\n")),
-                   [](dojio::RingEngine&, dojio::Result<void>) {});
-            if (server) {
-              server->stop();
-            }
-          });
-      submit(*engine, http::prepare_listen(dojio::Ipv4Endpoint::loopback(0), options),
-             [this, &promise, router = std::move(router)](dojio::RingEngine& ring,
-                                                          dojio::Result<http::HttpServer> result) mutable {
+      // the stop route runs on the engine thread, so stopping the ring there is safe
+      router.add(http::Method::Get, "/__stop",
+                 [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams&) {
+                   submit(ring, slot, http::prepare_reply(http::Response::make(http::Status::Ok, "bye\n")),
+                          [](dojio::RingEngine&, dojio::Result<void>) {});
+                   ring.request_stop();
+                 });
+      submit(*session->engine, http::prepare_listen(dojio::Ipv4Endpoint::loopback(0), std::move(options)),
+             [session, promise, router = std::move(router)](dojio::RingEngine& ring,
+                                                            dojio::Result<http::HttpServer> result) mutable {
                if (!result.has_value()) {
-                 promise.set_value(0);
+                 promise->set_value(0);
                  return;
                }
-               server = std::make_unique<http::HttpServer>(std::move(*result));
-               promise.set_value(server->port());
+               session->server.emplace(std::move(*result));
+               promise->set_value(session->server->port());
                submit(
-                   ring, *server,
+                   ring, *session->server,
                    http::prepare_accept([router = std::move(router)](dojio::RingEngine& inner, http::ResponseSlot slot,
                                                                      const http::Request& request) mutable {
                      router.dispatch(inner, std::move(slot), request);
                    }),
                    [](dojio::RingEngine&, dojio::Result<void>) {});
              });
-      engine->process(dojio::RingEngine::ProcessMode::Forever);
+      session->engine->process(dojio::RingEngine::ProcessMode::Forever);
     });
     port = future.get();
   }

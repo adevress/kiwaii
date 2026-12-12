@@ -5,12 +5,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -77,18 +77,17 @@ std::vector<std::uint8_t> truncated_response(const std::vector<std::uint8_t>& qu
   return out;
 }
 
-using DnsHandler = std::function<std::vector<std::uint8_t>(const std::vector<std::uint8_t>&)>;
-
 /// Blocking UDP DNS server in its own thread; an empty handler result sends no reply.
-struct RawUdpDnsServer {
+template <class Handler> struct RawUdpDnsServer {
   std::int32_t fd = -1;
   std::uint16_t port = 0;
   std::thread thread;
   std::atomic<bool> stopping{false};
-  DnsHandler handler;
+  Handler handler;
 
-  void start(DnsHandler h, std::uint16_t bind_port = 0) {
-    handler = std::move(h);
+  explicit RawUdpDnsServer(Handler h) : handler(std::move(h)) {}
+
+  void start(std::uint16_t bind_port = 0) {
     fd = static_cast<std::int32_t>(::socket(AF_INET, SOCK_DGRAM, 0)); // C API boundary
     const std::int32_t one = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
@@ -136,21 +135,22 @@ struct RawUdpDnsServer {
   }
 
   ~RawUdpDnsServer() { stop(); }
-  RawUdpDnsServer() = default;
   RawUdpDnsServer(const RawUdpDnsServer&) = delete;
   RawUdpDnsServer& operator=(const RawUdpDnsServer&) = delete;
 };
+template <class Handler> RawUdpDnsServer(Handler) -> RawUdpDnsServer<Handler>;
 
 /// Blocking TCP DNS server (length-prefixed messages) in its own thread.
-struct RawTcpDnsServer {
+template <class Handler> struct RawTcpDnsServer {
   std::int32_t lfd = -1;
   std::uint16_t port = 0;
   std::thread thread;
   std::atomic<bool> stopping{false};
-  DnsHandler handler;
+  Handler handler;
 
-  void start(DnsHandler h) {
-    handler = std::move(h);
+  explicit RawTcpDnsServer(Handler h) : handler(std::move(h)) {}
+
+  void start() {
     lfd = static_cast<std::int32_t>(::socket(AF_INET, SOCK_STREAM, 0)); // C API boundary
     const std::int32_t one = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
@@ -173,8 +173,8 @@ struct RawTcpDnsServer {
         if (cfd < 0) {
           continue;
         }
-        std::uint8_t length_bytes[2];
-        if (::recv(cfd, length_bytes, 2, MSG_WAITALL) == 2) { // C API boundary
+        std::array<std::uint8_t, 2> length_bytes{};
+        if (::recv(cfd, length_bytes.data(), 2, MSG_WAITALL) == 2) { // C API boundary
           const std::uint64_t length =
               (static_cast<std::uint64_t>(length_bytes[0]) << 8) | static_cast<std::uint64_t>(length_bytes[1]);
           std::vector<std::uint8_t> query(static_cast<std::size_t>(length));
@@ -206,10 +206,10 @@ struct RawTcpDnsServer {
   }
 
   ~RawTcpDnsServer() { stop(); }
-  RawTcpDnsServer() = default;
   RawTcpDnsServer(const RawTcpDnsServer&) = delete;
   RawTcpDnsServer& operator=(const RawTcpDnsServer&) = delete;
 };
+template <class Handler> RawTcpDnsServer(Handler) -> RawTcpDnsServer<Handler>;
 
 std::unique_ptr<dojio::RingEngine> make_engine() {
   return dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256}),
@@ -239,15 +239,29 @@ std::optional<std::string> query_name(const std::vector<std::uint8_t>& query) {
   return *name;
 }
 
+/// Adapts a void(Result) test callback to the operation-API signature and
+/// submits a resolve (the library API is BoxPtr-based, dojio rule #4).
+template <class Callback>
+dojio::OperationId resolve_async(dns::Resolver& resolver, std::string_view name, dns::RecordType type,
+                                 Callback callback) {
+  return resolver.resolve(name, type,
+                          kiwaii::detail::make_callback<dojio::Result<std::vector<dns::ResourceRecord>>>(
+                              std::pmr::get_default_resource(),
+                              [callback = std::move(callback)](
+                                  dojio::RingEngine&, dojio::Result<std::vector<dns::ResourceRecord>> result) mutable {
+                                callback(std::move(result));
+                              }));
+}
+
 /// Resolves name on the ring and returns the callback result.
 std::optional<dojio::Result<std::vector<dns::ResourceRecord>>>
 run_resolve(dns::Resolver& resolver, dojio::RingEngine& engine, std::string_view name, dns::RecordType type) {
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolver.resolve(name, type,
-                   [result_ptr = &result, engine_ptr = &engine](dojio::Result<std::vector<dns::ResourceRecord>> r) {
-                     *result_ptr = std::move(r);
-                     engine_ptr->request_stop();
-                   });
+  resolve_async(resolver, name, type,
+                [result_ptr = &result, engine_ptr = &engine](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+                  *result_ptr = std::move(r);
+                  engine_ptr->request_stop();
+                });
   engine.process(dojio::RingEngine::ProcessMode::Forever);
   return result;
 }
@@ -273,19 +287,18 @@ TEST_CASE("dns resolv.conf: parses nameservers, search and options") {
 }
 
 TEST_CASE("dns resolver: resolves an A record over UDP") {
-  RawUdpDnsServer server;
-  server.start([](const std::vector<std::uint8_t>& query) { return a_response(query, 0x5DB8D822u); });
+  RawUdpDnsServer server{[](const std::vector<std::uint8_t>& query) { return a_response(query, 0x5DB8D822u); }};
+  server.start();
   auto engine = make_engine();
   auto resolver = dns::Resolver::create(*engine, loopback_options(server.port));
   REQUIRE(resolver.has_value());
 
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolver->resolve(
-      "example.com", dns::RecordType::A,
-      [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
-        *result_ptr = std::move(r);
-        engine_ptr->request_stop();
-      });
+  resolve_async(*resolver, "example.com", dns::RecordType::A,
+                [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+                  *result_ptr = std::move(r);
+                  engine_ptr->request_stop();
+                });
   engine->process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(result.has_value());
@@ -297,22 +310,21 @@ TEST_CASE("dns resolver: resolves an A record over UDP") {
 }
 
 TEST_CASE("dns resolver: falls back to TCP when the UDP response is truncated") {
-  RawTcpDnsServer tcp;
-  tcp.start([](const std::vector<std::uint8_t>& query) { return a_response(query, 0x01020304u); });
-  RawUdpDnsServer udp;
-  udp.start([](const std::vector<std::uint8_t>& query) { return truncated_response(query); }, tcp.port);
+  RawTcpDnsServer tcp{[](const std::vector<std::uint8_t>& query) { return a_response(query, 0x01020304u); }};
+  tcp.start();
+  RawUdpDnsServer udp{[](const std::vector<std::uint8_t>& query) { return truncated_response(query); }};
+  udp.start(tcp.port);
 
   auto engine = make_engine();
   auto resolver = dns::Resolver::create(*engine, loopback_options(tcp.port));
   REQUIRE(resolver.has_value());
 
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolver->resolve(
-      "example.com", dns::RecordType::A,
-      [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
-        *result_ptr = std::move(r);
-        engine_ptr->request_stop();
-      });
+  resolve_async(*resolver, "example.com", dns::RecordType::A,
+                [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+                  *result_ptr = std::move(r);
+                  engine_ptr->request_stop();
+                });
   engine->process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(result.has_value());
@@ -324,19 +336,18 @@ TEST_CASE("dns resolver: falls back to TCP when the UDP response is truncated") 
 }
 
 TEST_CASE("dns resolver: a silent server yields a timeout error") {
-  RawUdpDnsServer server;
-  server.start([](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; });
+  RawUdpDnsServer server{[](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; }};
+  server.start();
   auto engine = make_engine();
   auto resolver = dns::Resolver::create(*engine, loopback_options(server.port, std::chrono::milliseconds{100}));
   REQUIRE(resolver.has_value());
 
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolver->resolve(
-      "example.com", dns::RecordType::A,
-      [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
-        *result_ptr = std::move(r);
-        engine_ptr->request_stop();
-      });
+  resolve_async(*resolver, "example.com", dns::RecordType::A,
+                [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
+                  *result_ptr = std::move(r);
+                  engine_ptr->request_stop();
+                });
   engine->process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(result.has_value());
@@ -351,8 +362,7 @@ TEST_CASE("dns resolver: an absolute multi-label name is tried before search dom
   // so a wildcard in a local search domain could answer before the real name.
   std::mutex asked_mutex;
   std::vector<std::string> asked;
-  RawUdpDnsServer server;
-  server.start([&](const std::vector<std::uint8_t>& query) {
+  RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
     const auto name = query_name(query);
     if (name.has_value()) {
       const std::lock_guard<std::mutex> lock(asked_mutex);
@@ -361,7 +371,8 @@ TEST_CASE("dns resolver: an absolute multi-label name is tried before search dom
     // The absolute name answers 1.2.3.4; any search-domain candidate answers
     // 10.10.10.10 so a wrong order shows up in the result as well as `asked`.
     return name.has_value() && *name == "example.com" ? a_response(query, 0x01020304u) : a_response(query, 0x0A0A0A0Au);
-  });
+  }};
+  server.start();
 
   auto engine = make_engine();
   auto options = loopback_options(server.port);
@@ -386,8 +397,7 @@ TEST_CASE("dns resolver: an absolute multi-label name is tried before search dom
 TEST_CASE("dns resolver: ndots defers the absolute name behind the search list") {
   std::mutex asked_mutex;
   std::vector<std::string> asked;
-  RawUdpDnsServer server;
-  server.start([&](const std::vector<std::uint8_t>& query) {
+  RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
     const auto name = query_name(query);
     if (name.has_value()) {
       const std::lock_guard<std::mutex> lock(asked_mutex);
@@ -395,7 +405,8 @@ TEST_CASE("dns resolver: ndots defers the absolute name behind the search list")
     }
     return name.has_value() && *name == "example.com.corp.example" ? a_response(query, 0x05060708u)
                                                                    : a_response(query, 0x01020304u);
-  });
+  }};
+  server.start();
 
   auto engine = make_engine();
   auto options = loopback_options(server.port);
@@ -420,15 +431,15 @@ TEST_CASE("dns resolver: ndots defers the absolute name behind the search list")
 TEST_CASE("dns resolver: a trailing dot disables search domains") {
   std::mutex asked_mutex;
   std::vector<std::string> asked;
-  RawUdpDnsServer server;
-  server.start([&](const std::vector<std::uint8_t>& query) {
+  RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
     const auto name = query_name(query);
     if (name.has_value()) {
       const std::lock_guard<std::mutex> lock(asked_mutex);
       asked.push_back(*name);
     }
     return a_response(query, 0x090A0B0Cu);
-  });
+  }};
+  server.start();
 
   auto engine = make_engine();
   auto options = loopback_options(server.port);

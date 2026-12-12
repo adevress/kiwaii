@@ -1,7 +1,9 @@
 #include <doctest/doctest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <string>
+#include <string_view>
 
 #include <kiwaii/http/compression.hpp>
 #include <kiwaii/http/multipart.hpp>
@@ -22,7 +24,7 @@ std::string big_text() {
   return out;
 }
 
-http::RequestHandler test_handler() {
+auto test_handler() {
   return [](const http::Request& req, http::Response& res) {
     const std::string_view path = req.path();
     if (path == "/hello") {
@@ -242,8 +244,8 @@ TEST_CASE("server: gzip/deflate response compression is negotiated") {
 TEST_CASE("server: compressed request body is decoded before the handler") {
   RunningServer srv;
   http::ServerOptions options;
-  options.decompress_requests = true; // request decoding is opt-in
-  srv.start(test_handler(), options);
+  options.set_decompress_requests(true); // request decoding is opt-in
+  srv.start(test_handler(), std::move(options));
   RawConn c{srv.port};
   REQUIRE(c.ok());
   const std::string payload = "compressed request payload, compressed request payload";
@@ -335,7 +337,7 @@ TEST_CASE("server: max_header_size is tunable") {
   kiwaii::http::ServerOptions options;
   options.max_header_size = 1024;
   RunningServer srv;
-  srv.start(test_handler(), options);
+  srv.start(test_handler(), std::move(options));
   SUBCASE("over the custom limit: 431") {
     RawConn c{srv.port};
     REQUIRE(c.ok());
@@ -358,7 +360,21 @@ TEST_CASE("server: max_body_size answers 413") {
   kiwaii::http::ServerOptions options;
   options.max_body_size = 8;
   RunningServer srv;
-  srv.start(test_handler(), options);
+  srv.start(test_handler(), std::move(options));
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"));
+  CHECK(c.read_until_eof().find("HTTP/1.1 413 Content Too Large\r\n") == 0);
+}
+
+TEST_CASE("server: the body_limit policy refuses an oversized route") {
+  kiwaii::http::ServerOptions options;
+  options.body_limit =
+      kiwaii::http::make_body_limit(options.resource, [](std::string_view, std::string_view target) -> std::uint64_t {
+        return target == "/echo" ? 4 : 0;
+      });
+  RunningServer srv;
+  srv.start(test_handler(), std::move(options));
   RawConn c{srv.port};
   REQUIRE(c.ok());
   REQUIRE(c.send_all("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"));
@@ -396,7 +412,7 @@ TEST_CASE("server: idle keep-alive connections are closed after the keep-alive t
   kiwaii::http::ServerOptions options;
   options.keep_alive_timeout = std::chrono::milliseconds{200};
   RunningServer srv;
-  srv.start(test_handler(), options);
+  srv.start(test_handler(), std::move(options));
   RawConn c{srv.port};
   REQUIRE(c.ok());
   c.set_recv_timeout(3000);

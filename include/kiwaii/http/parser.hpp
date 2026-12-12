@@ -7,6 +7,7 @@
 /// side, ResponseParser on the client side. Pipelining is supported by
 /// calling reset() and feed() again on the returned rest.
 
+#include <bitset>
 #include <cstdint>
 #include <memory_resource>
 #include <optional>
@@ -195,8 +196,10 @@ public:
 
   ResponseParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0, bool head_request = false,
                  std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-      : max_header_size_(max_header_size), max_body_size_(max_body_size), head_request_(head_request),
-        response_(resource), body_reader_(resource), line_(resource) {}
+      : max_header_size_(max_header_size), max_body_size_(max_body_size), response_(resource), body_reader_(resource),
+        line_(resource) {
+    flags_.set(k_head_request, head_request);
+  }
 
   [[nodiscard]] FeedResult feed(std::string_view data);
   /// Signals that the peer closed the connection (end of a read-until-close body).
@@ -209,7 +212,7 @@ public:
   [[nodiscard]] Response take_response() { return std::move(response_); }
   [[nodiscard]] Framing framing() const { return body_reader_.framing(); }
   /// Whether the corresponding request was a HEAD (no response body expected).
-  void set_head_request(bool head_request) { head_request_ = head_request; }
+  void set_head_request(bool head_request) { flags_.set(k_head_request, head_request); }
   /// Prepares the parser for the next response on the same connection.
   void reset();
 
@@ -220,15 +223,19 @@ private:
   [[nodiscard]] ParseError validate_head();
   void reset_head();
 
+  /// Flag bit positions packed in a std::bitset (no multiple bool members).
+  static constexpr std::size_t k_head_request = 0;
+  static constexpr std::size_t k_status_line_parsed = 1;
+  using Flags = std::bitset<2>;
+
   std::uint64_t max_header_size_;
   std::uint64_t max_body_size_;
-  bool head_request_;
   State state_ = State::Head;
   Response response_;
   detail::BodyReader body_reader_;
   std::pmr::string line_; // accumulator for a head line split across feeds
   std::uint64_t head_size_ = 0;
-  bool status_line_parsed_ = false;
+  Flags flags_{};
 };
 
 } // namespace kiwaii::http

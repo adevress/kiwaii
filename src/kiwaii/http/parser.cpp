@@ -706,7 +706,7 @@ ParseError ResponseParser::validate_head() {
   const Status status = response_.status;
   const std::uint16_t code = value(status);
   // framing (RFC 9112 section 6): HEAD responses, 1xx, 204 and 304 have no body
-  if (head_request_ || code == 101 || body_forbidden(status)) {
+  if (flags_.test(k_head_request) || code == 101 || body_forbidden(status)) {
     body_reader_.start(detail::BodyReader::Framing::None, 0);
     return ParseError::None;
   }
@@ -760,7 +760,7 @@ void ResponseParser::reset_head() {
   body_reader_.start(detail::BodyReader::Framing::None, 0);
   head_size_ = 0;
   line_.clear();
-  status_line_parsed_ = false;
+  flags_.reset(k_status_line_parsed);
   state_ = State::Head;
 }
 
@@ -797,17 +797,17 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
         return out;
       }
       if (line.empty()) {
-        if (!status_line_parsed_) {
+        if (!flags_.test(k_status_line_parsed)) {
           continue; // ignore empty lines before the status-line
         }
         head_done = true;
         break;
       }
       ParseError e = ParseError::None;
-      if (!status_line_parsed_) {
+      if (!flags_.test(k_status_line_parsed)) {
         e = parse_status_line(line);
         if (e == ParseError::None) {
-          status_line_parsed_ = true;
+          flags_.set(k_status_line_parsed);
         }
       } else {
         e = detail::parse_header_line(line, response_.headers);
@@ -838,7 +838,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
       out.step = Step::Interim;
       head_size_ = 0;
       line_.clear();
-      status_line_parsed_ = false;
+      flags_.reset(k_status_line_parsed);
       state_ = State::Head;
       return out;
     }

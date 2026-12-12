@@ -13,12 +13,12 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <bitset>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -62,21 +62,41 @@ std::string to_lower(std::string_view text) {
 // ---------------------------------------------------------------------------
 
 struct FetchOptions {
+  /// Flag bit positions packed in a std::bitset (no multiple bool members).
+  static constexpr std::size_t k_head = 0;
+  static constexpr std::size_t k_include = 1;
+  static constexpr std::size_t k_location = 2;
+  static constexpr std::size_t k_verbose = 3;
+  static constexpr std::size_t k_silent = 4;
+  static constexpr std::size_t k_compressed = 5;
+  static constexpr std::size_t k_verify_peer = 6;
+  using Flags = std::bitset<7>;
+
   std::optional<http::Method> method;
   std::vector<std::string> headers;
   std::string data;
   std::string output;
   std::string ca_file;
   std::string user_agent = "kwi/0.1";
-  bool head = false;
-  bool include = false;
-  bool location = false;
-  bool verbose = false;
-  bool silent = false;
-  bool compressed = true;
-  bool verify_peer = true;
   std::uint32_t max_redirs = 20;
   std::chrono::milliseconds timeout{30000};
+  /// Packed option flags; compression and peer verification are on by default.
+  Flags flags{(1ULL << k_compressed) | (1ULL << k_verify_peer)};
+
+  [[nodiscard]] bool head() const noexcept { return flags.test(k_head); }
+  void set_head(bool value) noexcept { flags.set(k_head, value); }
+  [[nodiscard]] bool include() const noexcept { return flags.test(k_include); }
+  void set_include(bool value) noexcept { flags.set(k_include, value); }
+  [[nodiscard]] bool location() const noexcept { return flags.test(k_location); }
+  void set_location(bool value) noexcept { flags.set(k_location, value); }
+  [[nodiscard]] bool verbose() const noexcept { return flags.test(k_verbose); }
+  void set_verbose(bool value) noexcept { flags.set(k_verbose, value); }
+  [[nodiscard]] bool silent() const noexcept { return flags.test(k_silent); }
+  void set_silent(bool value) noexcept { flags.set(k_silent, value); }
+  [[nodiscard]] bool compressed() const noexcept { return flags.test(k_compressed); }
+  void set_compressed(bool value) noexcept { flags.set(k_compressed, value); }
+  [[nodiscard]] bool verify_peer() const noexcept { return flags.test(k_verify_peer); }
+  void set_verify_peer(bool value) noexcept { flags.set(k_verify_peer, value); }
 };
 
 /// Splits "Name: value" into a header pair; returns false when malformed.
@@ -145,12 +165,13 @@ private:
       connect_current(self, *literal);
       return;
     }
-    if (options_.verbose) {
+    if (options_.verbose()) {
       fmt::print(stderr, "* resolving {}:{}\n", current_.host, current_.port);
     }
-    resolver_.resolve(
-        current_.host, dns::RecordType::A,
-        [self](dojio::Result<std::vector<dns::ResourceRecord>> result) { self->on_resolved(self, std::move(result)); });
+    dns::submit(engine_, resolver_, dns::prepare_resolve(current_.host, dns::RecordType::A),
+                [self](dojio::RingEngine&, dojio::Result<std::vector<dns::ResourceRecord>> result) {
+                  self->on_resolved(self, std::move(result));
+                });
   }
 
   void on_resolved(const Ptr& self, dojio::Result<std::vector<dns::ResourceRecord>> result) {
@@ -176,10 +197,14 @@ private:
 
   void connect_current(const Ptr& self, dojio::Ipv4Endpoint endpoint) {
     client_ = std::make_unique<http::HttpClient>(engine_, client_options());
-    if (options_.verbose) {
+    if (options_.verbose()) {
       fmt::print(stderr, "* connecting to {}\n", http::ipv4_to_string(endpoint.address));
     }
-    client_->connect(endpoint, [self](dojio::Result<void> result) { self->on_connected(self, std::move(result)); });
+    client_->connect(endpoint,
+                     kiwaii::detail::make_callback<dojio::Result<void>>(
+                         std::pmr::get_default_resource(), [self](dojio::RingEngine&, dojio::Result<void> result) {
+                           self->on_connected(self, std::move(result));
+                         }));
   }
 
   void on_connected(const Ptr& self, dojio::Result<void> result) {
@@ -193,7 +218,7 @@ private:
 
   void send_request(const Ptr& self) {
     http::Request request;
-    if (options_.head) {
+    if (options_.head()) {
       request.method = http::Method::Head;
     } else if (options_.method.has_value()) {
       request.method = *options_.method; // curl -X, validated when parsing the options
@@ -216,15 +241,18 @@ private:
       std::string value;
       if (parse_header_argument(header, name, value)) {
         request.headers.set(name, value);
-      } else if (!options_.silent) {
+      } else if (!options_.silent()) {
         fmt::print(stderr, "kwi: ignoring malformed header '{}'\n", header);
       }
     }
-    if (options_.verbose) {
+    if (options_.verbose()) {
       fmt::print(stderr, "* {} {}\n", http::to_string(request.method), request.target);
     }
-    client_->request(std::move(request),
-                     [self](dojio::Result<http::Response> result) { self->on_response(self, std::move(result)); });
+    client_->request(std::move(request), kiwaii::detail::make_callback<dojio::Result<http::Response>>(
+                                             std::pmr::get_default_resource(),
+                                             [self](dojio::RingEngine&, dojio::Result<http::Response> result) {
+                                               self->on_response(self, std::move(result));
+                                             }));
   }
 
   void on_response(const Ptr& self, dojio::Result<http::Response> result) {
@@ -238,12 +266,12 @@ private:
 
   void handle_response(const Ptr& self, http::Response response) {
     const std::uint16_t status = http::value(response.status);
-    if (options_.location && redirect_count_ < options_.max_redirs && status >= 300 && status < 400) {
+    if (options_.location() && redirect_count_ < options_.max_redirs && status >= 300 && status < 400) {
       const auto location = response.header("location");
       if (location.has_value()) {
         if (auto target = resolve_location(*location); target.has_value()) {
           redirect_count_ += 1;
-          if (options_.verbose) {
+          if (options_.verbose()) {
             fmt::print(stderr, "* redirect -> {}\n", target->host + target->target);
           }
           current_ = *target;
@@ -278,7 +306,7 @@ private:
 
   void emit(const http::Response& response, std::uint16_t status) {
     std::string out;
-    if (options_.include || options_.head) {
+    if (options_.include() || options_.head()) {
       out +=
           fmt::format("{} {} {}\r\n", http::to_string(response.version), status, http::reason_phrase(response.status));
       for (const auto& [name, value, hash] : response.headers) {
@@ -287,7 +315,7 @@ private:
       }
       out += "\r\n";
     }
-    if (!options_.head) {
+    if (!options_.head()) {
       out += response.body;
     }
     // -s only silences progress / error messages, not the response body
@@ -296,7 +324,7 @@ private:
 
   void report_error(const std::string& message) {
     failed_ = true;
-    if (!options_.silent) {
+    if (!options_.silent()) {
       fmt::print(stderr, "kwi: {}\n", message);
     }
   }
@@ -314,12 +342,12 @@ private:
   http::ClientOptions client_options() const {
     http::ClientOptions options;
     options.timeout = options_.timeout;
-    options.compression = options_.compressed;
+    options.set_compression(options_.compressed());
     options.user_agent = options_.user_agent;
-    options.tls = current_.is_tls();
+    options.set_tls(current_.is_tls());
     options.server_name = current_.host; // SNI + certificate host name
     options.ca_file = options_.ca_file;
-    options.verify_peer = options_.verify_peer;
+    options.set_verify_peer(options_.verify_peer());
     return options;
   }
 
@@ -386,13 +414,13 @@ int run_fetch(int argc, char** argv) {
   fetch_options.output = result.count("output") != 0U ? result["output"].as<std::string>() : std::string{};
   fetch_options.ca_file = result.count("cacert") != 0U ? result["cacert"].as<std::string>() : std::string{};
   fetch_options.user_agent = result["user-agent"].as<std::string>();
-  fetch_options.head = result.count("head") != 0U;
-  fetch_options.include = result.count("include") != 0U;
-  fetch_options.location = result.count("location") != 0U;
-  fetch_options.verbose = result.count("verbose") != 0U;
-  fetch_options.silent = result.count("silent") != 0U;
-  fetch_options.compressed = result["compressed"].as<bool>();
-  fetch_options.verify_peer = result.count("insecure") == 0U;
+  fetch_options.set_head(result.count("head") != 0U);
+  fetch_options.set_include(result.count("include") != 0U);
+  fetch_options.set_location(result.count("location") != 0U);
+  fetch_options.set_verbose(result.count("verbose") != 0U);
+  fetch_options.set_silent(result.count("silent") != 0U);
+  fetch_options.set_compressed(result["compressed"].as<bool>());
+  fetch_options.set_verify_peer(result.count("insecure") == 0U);
   fetch_options.timeout = std::chrono::seconds{result["max-time"].as<std::uint32_t>()};
 
   std::vector<http::Url> urls;
@@ -431,8 +459,16 @@ struct ServeOptions {
   std::string bind = "0.0.0.0";
   std::string directory = ".";
   std::uint32_t threads = 1;
-  bool verbose = false;
-  bool reuse_port = false;
+  /// Flag bit positions packed in a std::bitset (no multiple bool members).
+  static constexpr std::size_t k_verbose = 0;
+  static constexpr std::size_t k_reuse_port = 1;
+  using Flags = std::bitset<2>;
+  Flags flags{};
+
+  [[nodiscard]] bool verbose() const noexcept { return flags.test(k_verbose); }
+  void set_verbose(bool value) noexcept { flags.set(k_verbose, value); }
+  [[nodiscard]] bool reuse_port() const noexcept { return flags.test(k_reuse_port); }
+  void set_reuse_port(bool value) noexcept { flags.set(k_reuse_port, value); }
 };
 
 std::atomic<bool> g_stop_requested{false};
@@ -564,7 +600,7 @@ void serve_handler(const ServeOptions& options, const http::Request& request, ht
     response = http::Response::make(http::Status::NotFound, "not found\n");
     return;
   }
-  if (options.verbose) {
+  if (options.verbose()) {
     fmt::print(stderr, "{} {} -> {}\n", http::to_string(request.method), request.target, resolved);
   }
   response = http::Response::make(http::Status::Ok, std::move(body), content_type_for(resolved));
@@ -572,15 +608,16 @@ void serve_handler(const ServeOptions& options, const http::Request& request, ht
 
 /// Re-arms the SIGINT watchdog until g_stop_requested is set, then stops the
 /// server. A free function (not a std::function) so the recursive dojio timer
-/// callback stays a plain lambda and captures only values.
-void arm_watchdog(dojio::RingEngine& engine, http::HttpServer& server) {
+/// callback stays a plain lambda and captures only a value (a server handle),
+/// never a pointer or a reference (dojio rule #1).
+void arm_watchdog(dojio::RingEngine& engine, const http::HttpServer& server) {
   engine.submit(dojio::Timer{std::chrono::milliseconds{200}},
-                [server_ptr = &server](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
+                [handle = server.share()](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
                   if (g_stop_requested.load()) {
-                    server_ptr->stop();
+                    handle.stop();
                     return;
                   }
-                  arm_watchdog(ring, *server_ptr);
+                  arm_watchdog(ring, handle);
                 });
 }
 
@@ -594,16 +631,22 @@ void serve_thread(const ServeOptions& options, dojio::Ipv4Endpoint endpoint, std
     return;
   }
   http::ServerOptions server_options;
-  server_options.reuse_port = options.reuse_port;
-  http::HttpServer server{
-      **engine, endpoint,
-      [options](const http::Request& req, http::Response& res) { serve_handler(options, req, res); }, server_options};
+  server_options.set_reuse_port(options.reuse_port());
+  http::HttpServer server{**engine, endpoint, std::move(server_options)};
   if (!server.start()) {
     started.store(true);
     return;
   }
   bound_port.store(server.port());
   started.store(true);
+
+  submit(**engine, server,
+         http::prepare_accept([options](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request& req) {
+           http::Response response;
+           serve_handler(options, req, response);
+           submit(ring, slot, http::prepare_reply(std::move(response)), [](dojio::RingEngine&, dojio::Result<void>) {});
+         }),
+         [](dojio::RingEngine&, dojio::Result<void>) {});
 
   arm_watchdog(**engine, server);
   (**engine).process(dojio::RingEngine::ProcessMode::Forever);
@@ -639,8 +682,8 @@ int run_serve(int argc, char** argv) {
   serve_options.bind = result["bind"].as<std::string>();
   serve_options.directory = result["directory"].as<std::string>();
   serve_options.threads = result["threads"].as<std::uint32_t>();
-  serve_options.verbose = result.count("verbose") != 0U;
-  serve_options.reuse_port = result.count("reuse-port") != 0U || serve_options.threads > 1;
+  serve_options.set_verbose(result.count("verbose") != 0U);
+  serve_options.set_reuse_port(result.count("reuse-port") != 0U || serve_options.threads > 1);
 
   auto endpoint = dojio::Ipv4Endpoint::parse(serve_options.bind, serve_options.port);
   if (!endpoint.has_value()) {

@@ -1,12 +1,29 @@
 #include <kiwaii/http/message.hpp>
 
+#include <array>
 #include <charconv>
 #include <ctime>
-#include <fmt/format.h>
 
 namespace kiwaii::http {
 
 namespace {
+
+/// Appends the decimal representation of value to out (hot path: no fmt, no
+/// format-string parsing, no allocation).
+void append_uint(std::string& out, std::uint64_t value) {
+  char buf[20];
+  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+  (void)ec;
+  out.append(buf, static_cast<std::size_t>(end - buf));
+}
+
+/// Appends the lowercase hexadecimal representation of value to out.
+void append_hex(std::string& out, std::uint64_t value) {
+  char buf[16];
+  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value, 16);
+  (void)ec;
+  out.append(buf, static_cast<std::size_t>(end - buf));
+}
 
 [[nodiscard]] bool iequals_token(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) {
@@ -360,7 +377,12 @@ Response Response::make(Status status, std::string_view body, std::string_view c
 std::string serialize_request(const Request& request) {
   std::string out;
   out.reserve(request.body.size() + 256);
-  out += fmt::format("{} {} {}\r\n", to_string(request.method), request.target, to_string(request.version));
+  out += to_string(request.method);
+  out += ' ';
+  out += request.target;
+  out += ' ';
+  out += to_string(request.version);
+  out += "\r\n";
   const bool has_cl = request.headers.contains("content-length");
   const bool has_te = request.headers.contains("transfer-encoding");
   for (const auto& [name, value, hash] : request.headers) {
@@ -376,13 +398,16 @@ std::string serialize_request(const Request& request) {
     out += "\r\n";
   }
   if (!has_te && !has_cl) {
-    out += fmt::format("content-length: {}\r\n", request.body.size());
+    out += "content-length: ";
+    append_uint(out, static_cast<std::uint64_t>(request.body.size()));
+    out += "\r\n";
   }
   out += "\r\n";
   if (has_te) {
     // chunked framing
     if (!request.body.empty()) {
-      out += fmt::format("{:x}\r\n", request.body.size());
+      append_hex(out, static_cast<std::uint64_t>(request.body.size()));
+      out += "\r\n";
       out += request.body;
       out += "\r\n";
     }
@@ -397,9 +422,9 @@ std::string http_date_now() {
   const std::time_t now = std::time(nullptr);
   std::tm tm{};
   gmtime_r(&now, &tm); // C API boundary
-  char buf[64];
-  const std::size_t n = std::strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", &tm); // C API boundary
-  return std::string(buf, n);
+  std::array<char, 64> buf{};
+  const std::size_t n = std::strftime(buf.data(), buf.size(), "%a, %d %b %Y %H:%M:%S GMT", &tm); // C API boundary
+  return std::string(buf.data(), n);
 }
 
 } // namespace kiwaii::http

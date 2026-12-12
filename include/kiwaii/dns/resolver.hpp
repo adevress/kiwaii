@@ -9,7 +9,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -48,9 +47,7 @@ struct ResolverOptions {
 };
 
 /// Result of a successful resolve: the answer records (A / AAAA / CNAME / TXT
-/// or raw rdata for other types). The std::function type is the legacy callback;
-/// the operation API uses submit() with a concrete lambda.
-using ResolveCallback = std::function<void(dojio::Result<std::vector<ResourceRecord>>)>;
+/// or raw rdata for other types).
 
 namespace detail {
 
@@ -76,9 +73,6 @@ public:
 
   /// Asynchronously resolves name / type. The callback fires exactly once with
   /// the answer records or an error.
-  void resolve(std::string_view name, RecordType type, ResolveCallback callback) const;
-
-  /// Operation API entry point: same as above with a type-erased continuation.
   dojio::OperationId resolve(std::string_view name, RecordType type,
                              dojio::BoxPtr<detail::ResolveContinuation> callback) const;
 
