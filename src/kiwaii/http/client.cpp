@@ -5,14 +5,25 @@
 #include <cerrno>
 #include <cstddef>
 #include <deque>
+#include <iterator>
 #include <memory_resource>
 #include <span>
+#include <string_view>
 #include <utility>
 
 #include <fmt/format.h>
 
 #include <kiwaii/http/compression.hpp>
 #include <kiwaii/http/parser.hpp>
+#include <kiwaii/version.hpp>
+
+namespace {
+
+/// Capacity of the reusable default User-Agent buffer:
+/// "Kiwaii-client/" plus three up-to-3-digit version fields.
+constexpr std::uint32_t k_default_user_agent_capacity = 32;
+
+} // namespace
 
 namespace kiwaii::http {
 
@@ -30,9 +41,22 @@ struct HttpClient::State {
   using Ptr = dojio::SharedValue<State>;
 
   State(dojio::RingEngine& reactor, ClientOptions options)
-      : reactor_(reactor), options_(std::move(options)),
+      : reactor_(reactor), options_(std::move(options)), default_user_agent_(options_.resource),
         parser_(options_.max_header_size, options_.max_body_size, options_.resource),
-        read_buf_(static_cast<std::size_t>(options_.read_buffer_size), '\0') {}
+        read_buf_(static_cast<std::size_t>(options_.read_buffer_size), '\0') {
+    // format the default User-Agent once into a pre-allocated, reusable buffer
+    // instead of allocating a fresh std::string per options instance
+    if (options_.user_agent.empty()) {
+      default_user_agent_.reserve(k_default_user_agent_capacity);
+      const auto [major, minor, patch] = version();
+      fmt::format_to(std::back_inserter(default_user_agent_), "Kiwaii-client/{}.{}.{}", major, minor, patch);
+    }
+  }
+
+  /// User-Agent header value: the configured one, or the built-in version one.
+  [[nodiscard]] std::string_view user_agent() const {
+    return options_.user_agent.empty() ? std::string_view{default_user_agent_} : std::string_view{options_.user_agent};
+  }
 
   struct Pending {
     HttpClient::RequestCallback cb;
@@ -647,6 +671,7 @@ struct HttpClient::State {
 
   dojio::RingEngine& reactor_;
   ClientOptions options_;
+  std::pmr::string default_user_agent_;
   dojio::FileDescriptor fd_{-1};
   dojio::Ipv4Endpoint endpoint_{};
   bool connecting_ = false;
@@ -735,7 +760,7 @@ void HttpClient::request(Request request, RequestCallback callback) {
     request.headers.set("host", std::move(host));
   }
   if (!request.headers.contains("user-agent")) {
-    request.headers.set("user-agent", s.options_.user_agent);
+    request.headers.set("user-agent", s.user_agent());
   }
   if (s.options_.compression && !request.headers.contains("accept-encoding")) {
     request.headers.set("accept-encoding", "gzip, deflate");

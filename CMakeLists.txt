@@ -1,5 +1,17 @@
 cmake_minimum_required(VERSION 3.22)
-project(kiwaii VERSION 0.1.0 LANGUAGES CXX)
+
+# The library version lives in the top-level VERSION file, the single source of
+# truth shared by CMake (project()), the pkg-config file and kiwaii::version().
+# Only the first line is read and it must be a MAJOR.MINOR.PATCH triple.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" KIWAII_VERSION LIMIT_COUNT 1)
+if(NOT KIWAII_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
+    message(FATAL_ERROR "VERSION must be a MAJOR.MINOR.PATCH version, got '${KIWAII_VERSION}'")
+endif()
+set(KIWAII_VERSION_MAJOR "${CMAKE_MATCH_1}")
+set(KIWAII_VERSION_MINOR "${CMAKE_MATCH_2}")
+set(KIWAII_VERSION_PATCH "${CMAKE_MATCH_3}")
+
+project(kiwaii VERSION "${KIWAII_VERSION}" LANGUAGES CXX)
 
 include(CTest)
 include(FetchContent)

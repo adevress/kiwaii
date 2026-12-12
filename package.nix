@@ -50,7 +50,8 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "kiwaii" + lib.optionalString (sanitizer != null) "-${sanitizer}";
-  version = "0.1.0";
+  # single source of truth, shared with CMake (top-level VERSION file)
+  version = lib.removeSuffix "\n" (builtins.readFile ./VERSION);
 
   # keep .git, build/, buildA/, build-agent/, result*, ... out of the store
   src = lib.cleanSourceWith {

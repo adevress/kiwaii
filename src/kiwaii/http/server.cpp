@@ -10,8 +10,10 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <iterator>
 #include <memory>
 #include <memory_resource>
+#include <string_view>
 #include <utility>
 
 #include <fmt/format.h>
@@ -19,6 +21,7 @@
 #include <kiwaii/http/compression.hpp>
 #include <kiwaii/http/parser.hpp>
 #include <kiwaii/http/url.hpp>
+#include <kiwaii/version.hpp>
 
 namespace kiwaii::http {
 
@@ -81,6 +84,18 @@ struct HttpServer::Core {
 
   Core(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, AsyncRequestHandler handler, ServerOptions options)
       : reactor_(reactor), endpoint_(endpoint), handler_(std::move(handler)), options_(std::move(options)) {}
+
+  /// Server response header value: the configured one, or the built-in version
+  /// one, built on demand with the state's memory resource.
+  [[nodiscard]] std::pmr::string server_name() const {
+    if (!options_.server_name.empty()) {
+      return std::pmr::string{options_.server_name, options_.resource};
+    }
+    std::pmr::string name{options_.resource};
+    const auto [major, minor, patch] = version();
+    fmt::format_to(std::back_inserter(name), "Kiwaii-server/{}.{}.{}", major, minor, patch);
+    return name;
+  }
 
   /// Tears the server down: cancels the accept, shuts every connection down and
   /// drains the engine so no borrowed pool buffer is still held. Defined after
@@ -184,7 +199,7 @@ struct HttpServer::Core {
       res.headers.set("date", http_date_now());
     }
     if (!res.headers.contains("server")) {
-      res.headers.set("server", options_.server_name);
+      res.headers.set("server", server_name());
     }
     if (!content_length_forbidden(res.status)) {
       // for HEAD the Content-Length is the one a GET would have returned (RFC 9110 section 9.3.2)
@@ -446,11 +461,11 @@ struct HttpServer::Core::Conn {
     const std::string text{text_for_error(error)};
     const std::string body = fmt::format(
         "<html><head><title>{0} {1}</title></head><body><h1>{1}</h1><p>{2}</p><hr><address>{3}</address></body></html>",
-        value(status), reason, text, server_->options_.server_name);
+        value(status), reason, text, server_->server_name());
     std::string out = fmt::format(
         "HTTP/1.1 {} {}\r\nserver: {}\r\ndate: {}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: "
         "{}\r\nconnection: close\r\n\r\n{}",
-        value(status), reason, server_->options_.server_name, http_date_now(), body.size(), body);
+        value(status), reason, server_->server_name(), http_date_now(), body.size(), body);
     queue_write(std::move(out));
     kick_writer(self);
   }

@@ -22,6 +22,14 @@ function(kiwaii_add_library target_name)
     target_link_libraries(${target_name} PRIVATE ${KIWAII_FMT_TARGET} ${KIWAII_ZLIB_TARGET} ${KIWAII_OPENSSL_TARGET} ${LIB_PRIVATE_LIBS})
 
     target_compile_options(${target_name} PRIVATE ${KIWAII_COMMON_FLAGS})
+
+    # the version parsed from the top-level VERSION file is baked into the
+    # library so kiwaii::version() can report it (see kiwaii/version.cpp)
+    target_compile_definitions(${target_name} PRIVATE
+        KIWAII_VERSION_MAJOR=${KIWAII_VERSION_MAJOR}
+        KIWAII_VERSION_MINOR=${KIWAII_VERSION_MINOR}
+        KIWAII_VERSION_PATCH=${KIWAII_VERSION_PATCH}
+    )
 endfunction()
 
 function(kiwaii_add_test target_name)
@@ -54,6 +62,7 @@ endfunction()
 # asynchronous DNS resolver, all on top of dojio.
 kiwaii_add_library(kiwaii
     SOURCES
+        "kiwaii/version.cpp"
         "kiwaii/http/headers.cpp"
         "kiwaii/http/message.cpp"
         "kiwaii/http/url.cpp"
@@ -73,6 +82,7 @@ kiwaii_add_library(kiwaii
 kiwaii_add_test(kiwaii_unit_tests
     SOURCES
         "tests/entry_point_unit_test.cpp"
+        "tests/test_version.cpp"
         "tests/test_headers.cpp"
         "tests/test_message.cpp"
         "tests/test_url.cpp"

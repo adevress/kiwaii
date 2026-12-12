@@ -63,8 +63,9 @@ struct ServerOptions {
   std::int32_t compression_level = 6;
   /// Idle keep-alive timeout; 0 disables it.
   std::chrono::milliseconds keep_alive_timeout{75000};
-  /// Value of the automatic Server response header.
-  std::string server_name = "kiwaii/0.1";
+  /// Value of the automatic Server response header. Empty selects the library
+  /// default, "Kiwaii-server/MAJOR.MINOR.PATCH".
+  std::string server_name;
   /// Set SO_REUSEPORT on the listening socket (multi-engine, share-nothing setups).
   bool reuse_port = false;
   /// Memory resource backing the parsed request fields and the response handed

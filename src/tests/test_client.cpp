@@ -229,7 +229,7 @@ TEST_CASE("client: request defaults are sent on the wire") {
   }();
   CHECK(l.find("post /submit?x=1 http/1.1\r\n") == 0);
   CHECK(l.find("host: 127.0.0.1:") != std::string::npos);
-  CHECK(l.find("user-agent: kiwaii-http-client/0.1\r\n") != std::string::npos);
+  CHECK(l.find("user-agent: kiwaii-client/0.1.0\r\n") != std::string::npos);
   CHECK(l.find("accept-encoding: gzip, deflate\r\n") != std::string::npos);
   CHECK(l.find("content-length: 4\r\n") != std::string::npos);
   CHECK(l.find("connection: keep-alive\r\n") != std::string::npos);

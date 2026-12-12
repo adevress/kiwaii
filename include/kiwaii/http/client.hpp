@@ -43,8 +43,9 @@ struct ClientOptions {
   /// Connect and inactivity timeout; on expiry pending requests fail with
   /// IoError{-ETIMEDOUT} and the connection is closed.
   std::chrono::milliseconds timeout{30000};
-  /// Value of the automatic User-Agent header.
-  std::string user_agent = "kiwaii-http-client/0.1";
+  /// Value of the automatic User-Agent header. Empty selects the library
+  /// default, "Kiwaii-client/MAJOR.MINOR.PATCH".
+  std::string user_agent;
   /// Size of the read buffer.
   std::uint32_t read_buffer_size = 16 * 1024;
   /// Connect with TLS (https). The peer certificate is verified against the

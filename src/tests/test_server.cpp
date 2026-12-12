@@ -86,7 +86,7 @@ TEST_CASE("server: simple GET over a raw socket") {
   const std::string l = lower(raw);
   CHECK(l.find("content-length: 11\r\n") != std::string::npos);
   CHECK(l.find("connection: close\r\n") != std::string::npos);
-  CHECK(l.find("server: kiwaii/0.1\r\n") != std::string::npos);
+  CHECK(l.find("server: kiwaii-server/0.1.0\r\n") != std::string::npos);
   CHECK(l.find("date: ") != std::string::npos);
   CHECK(l.find("content-type: text/plain; charset=utf-8\r\n") != std::string::npos);
   CHECK(body_of(raw) == "hello world");
