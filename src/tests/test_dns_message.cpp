@@ -77,9 +77,9 @@ TEST_CASE("dns message: parse an A response") {
   const auto message = dns::parse_message(data);
   REQUIRE(message.has_value());
   CHECK(message->id == 0x1234);
-  CHECK(message->is_response);
-  CHECK(message->recursion_desired);
-  CHECK(message->recursion_available);
+  CHECK(message->is_response());
+  CHECK(message->recursion_desired());
+  CHECK(message->recursion_available());
   CHECK(message->rcode == dns::ResponseCode::NoError);
   REQUIRE(message->questions.size() == 1);
   CHECK(message->questions[0].name == "example.com");

@@ -2,19 +2,38 @@
 
 #include <unistd.h>
 
+#include <bitset>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <deque>
 #include <memory_resource>
 #include <span>
 #include <utility>
 
-#include <fmt/format.h>
-
 #include <kiwaii/http/compression.hpp>
 #include <kiwaii/http/parser.hpp>
 
+#include "socket_internal.hpp"
+
 namespace kiwaii::http {
+
+namespace {
+
+/// Formats value into buf and returns the view (hot path: no fmt).
+std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
+  const auto [end, ec] = std::to_chars(buf, buf + size, value);
+  (void)ec;
+  return std::string_view{buf, static_cast<std::size_t>(end - buf)};
+}
+
+/// Appends the decimal representation of value to out.
+void append_uint(std::string& out, std::uint64_t value) {
+  char buf[20];
+  out.append(format_uint(buf, sizeof(buf), value));
+}
+
+} // namespace
 
 /// Shared connection state; every reactor callback holds a dojio::SharedValue to
 /// it, so the state outlives the HttpClient handle itself. dojio::SharedValue is
@@ -38,7 +57,7 @@ struct HttpClient::State {
   /// descriptor synchronously if the connection was not shut down properly.
   ~State() {
     if (fd_) {
-      closed_ = true;
+      set_closed(true);
       ::close(fd_.value()); // C API boundary
       fd_ = dojio::FileDescriptor{-1};
     }
@@ -69,7 +88,7 @@ struct HttpClient::State {
                                     return;
                                   }
                                   self->timer_id_ = dojio::k_invalid_operation_id;
-                                  if (!r.has_value() || self->closed_) {
+                                  if (!r.has_value() || self->closed()) {
                                     return; // cancelled, or already closing
                                   }
                                   self->fail_all(dojio::IoError{-ETIMEDOUT});
@@ -89,8 +108,8 @@ struct HttpClient::State {
   void on_connect(const Ptr& self, dojio::Result<dojio::ConnectResult> r) {
     cancel_timer();
     if (!r.has_value()) {
-      connecting_ = false;
-      closed_ = true;
+      set_connecting(false);
+      set_closed(true);
       if (fd_) {
         ::close(fd_.value()); // C API boundary
         fd_ = dojio::FileDescriptor{-1};
@@ -101,21 +120,21 @@ struct HttpClient::State {
       }
       return;
     }
-    if (options_.tls) {
+    if (options_.tls()) {
       if (!start_tls(self)) {
         tls_fail_connect(dojio::ErrorCode{dojio::IoError{-EIO}});
       }
       return; // the connect callback fires once the handshake completes
     }
-    connecting_ = false;
-    connected_ = true;
+    set_connecting(false);
+    set_connected(true);
     auto cb = std::move(connect_cb_);
     if (cb) {
       (*cb)(reactor_, dojio::Result<void>{});
     }
     // a callback that started a TLS upgrade has set options_.tls: the handshake
     // drives the reads and the writer stays parked until it completes
-    if (!options_.tls) {
+    if (!options_.tls()) {
       do_read(self);
     }
     kick_writer(self); // flush requests queued while connecting
@@ -127,7 +146,7 @@ struct HttpClient::State {
     if (options_.server_name.empty()) {
       return false;
     }
-    tls_context_ = tls::Context::create(options_.ca_file, options_.verify_peer);
+    tls_context_ = tls::Context::create(options_.ca_file, options_.verify_peer());
     if (!tls_context_) {
       return false;
     }
@@ -141,19 +160,19 @@ struct HttpClient::State {
   }
 
   void tls_handshake_step(const Ptr& self) {
-    if (closed_) {
+    if (closed()) {
       return;
     }
     const auto status = tls_->handshake();
     switch (status) {
     case tls::Session::Status::Ok:
-      if (options_.verify_peer && !tls_->verify_ok()) {
+      if (options_.verify_peer() && !tls_->verify_ok()) {
         tls_fail_connect(dojio::ErrorCode{dojio::IoError{-EACCES}});
         return;
       }
-      tls_handshake_done_ = true;
-      connecting_ = false;
-      connected_ = true;
+      set_tls_handshake_done(true);
+      set_connecting(false);
+      set_connected(true);
       {
         auto cb = std::move(connect_cb_);
         if (cb) {
@@ -196,16 +215,16 @@ struct HttpClient::State {
       tls_handshake_step(self);
       return;
     }
-    send_in_flight_ = true;
+    set_send_in_flight(true);
     send_purpose_ = SendPurpose::Handshake;
     submit_socket_send(self);
   }
 
   void tls_read_handshake(const Ptr& self) {
-    if (recv_in_flight_) {
+    if (recv_in_flight()) {
       return;
     }
-    recv_in_flight_ = true;
+    set_recv_in_flight(true);
     read_purpose_ = ReadPurpose::Handshake;
     arm_timer(self);
     socket_buf_.resize(static_cast<std::size_t>(options_.read_buffer_size));
@@ -214,7 +233,7 @@ struct HttpClient::State {
 
   /// Fails the connect (handshake failure) and tears the connection down.
   void tls_fail_connect(dojio::ErrorCode error) {
-    connecting_ = false;
+    set_connecting(false);
     auto cb = std::move(connect_cb_);
     if (cb) {
       (*cb)(reactor_, tl::unexpected(error));
@@ -233,9 +252,9 @@ struct HttpClient::State {
   }
 
   void on_socket_send(const Ptr& self, dojio::Result<dojio::SendResult<std::string_view>> r) {
-    send_in_flight_ = false;
+    set_send_in_flight(false);
     send_op_id_ = dojio::k_invalid_operation_id;
-    if (closed_) {
+    if (closed()) {
       maybe_do_close(); // cancelled for shutdown
       return;
     }
@@ -246,7 +265,7 @@ struct HttpClient::State {
     }
     tls_out_offset_ += r->size;
     if (tls_out_offset_ < static_cast<std::uint64_t>(tls_out_buf_.size())) {
-      send_in_flight_ = true;
+      set_send_in_flight(true);
       submit_socket_send(self); // partial ciphertext write
       return;
     }
@@ -256,12 +275,12 @@ struct HttpClient::State {
       tls_handshake_step(self);
       return;
     }
-    if (resume_read_after_flush_) {
-      resume_read_after_flush_ = false;
+    if (resume_read_after_flush()) {
+      set_resume_read_after_flush(false);
       tls_drain_plaintext(self);
       return;
     }
-    if (write_busy_) {
+    if (write_busy()) {
       if (send_offset_ < static_cast<std::uint64_t>(send_buf_.size())) {
         tls_encrypt_and_send(self);
         return;
@@ -278,9 +297,9 @@ struct HttpClient::State {
   }
 
   void on_socket_recv(const Ptr& self, dojio::Result<dojio::RecvResult<std::string>> r) {
-    recv_in_flight_ = false;
+    set_recv_in_flight(false);
     recv_op_id_ = dojio::k_invalid_operation_id;
-    if (closed_) {
+    if (closed()) {
       maybe_do_close();
       return;
     }
@@ -322,14 +341,14 @@ struct HttpClient::State {
       if (n > 0) {
         feed(self,
              std::string_view{tls_plain_buf_.data(), static_cast<std::size_t>(n)}); // the parser copies what it keeps
-        if (closed_) {
+        if (closed()) {
           return;
         }
       }
       switch (status) {
       case tls::Session::Status::Ok:
         if (n == 0) {
-          if (server_close_ && pending_.empty()) {
+          if (server_close() && pending_.empty()) {
             shutdown();
             return;
           }
@@ -338,7 +357,7 @@ struct HttpClient::State {
         }
         break; // more plaintext may be buffered: decrypt again
       case tls::Session::Status::WantRead:
-        if (server_close_ && pending_.empty()) {
+        if (server_close() && pending_.empty()) {
           shutdown();
           return;
         }
@@ -346,7 +365,7 @@ struct HttpClient::State {
         return;
       case tls::Session::Status::WantWrite:
         // a TLS 1.3 key update: flush the control records, then resume reading
-        resume_read_after_flush_ = true;
+        set_resume_read_after_flush(true);
         tls_flush_output(self);
         return;
       case tls::Session::Status::Closed:
@@ -362,7 +381,7 @@ struct HttpClient::State {
 
   /// Encrypts as much of send_buf_ as possible and flushes the ciphertext.
   void tls_encrypt_and_send(const Ptr& self) {
-    if (closed_) {
+    if (closed()) {
       return;
     }
     if (tls_->pending_output() > 0) {
@@ -402,16 +421,16 @@ struct HttpClient::State {
         std::span<std::byte>(reinterpret_cast<std::byte*>(tls_out_buf_.data()), tls_out_buf_.size()));
     tls_out_buf_.resize(static_cast<std::size_t>(drained));
     tls_out_offset_ = 0;
-    send_in_flight_ = true;
+    set_send_in_flight(true);
     send_purpose_ = SendPurpose::App;
     submit_socket_send(self);
   }
 
   void finish_app_send(const Ptr& self) {
-    write_busy_ = false;
+    set_write_busy(false);
     send_buf_.clear();
     send_offset_ = 0;
-    if (closed_) {
+    if (closed()) {
       maybe_do_close();
       return;
     }
@@ -438,11 +457,12 @@ struct HttpClient::State {
         }
         res.body = std::move(*dec);
         res.headers.erase("content-encoding");
-        res.headers.set("content-length", fmt::format("{}", res.body.size()));
+        char len_buf[20];
+        res.headers.set("content-length", format_uint(len_buf, sizeof(len_buf), res.body.size()));
       }
     }
     if (!keep_alive) {
-      server_close_ = true; // the server will close after this response
+      set_server_close(true); // the server will close after this response
     }
     if (p.cb) {
       (*p.cb)(reactor_, dojio::Result<Response>{std::move(res)});
@@ -450,7 +470,7 @@ struct HttpClient::State {
   }
 
   void feed(const Ptr& self, std::string_view data) {
-    while (!data.empty() && !closed_) {
+    while (!data.empty() && !closed()) {
       if (pending_.empty()) {
         fail_all(dojio::IoError{-EBADMSG}); // response without a pending request
         shutdown();
@@ -488,12 +508,12 @@ struct HttpClient::State {
   // ---- reading ------------------------------------------------------------
 
   void do_read(const Ptr& self) {
-    if (closed_ || !connected_ || recv_in_flight_) {
+    if (closed() || !connected() || recv_in_flight()) {
       return;
     }
-    recv_in_flight_ = true;
+    set_recv_in_flight(true);
     arm_timer(self);
-    if (options_.tls) {
+    if (options_.tls()) {
       read_purpose_ = ReadPurpose::App;
       socket_buf_.resize(static_cast<std::size_t>(options_.read_buffer_size));
       submit_socket_recv(self);
@@ -507,9 +527,9 @@ struct HttpClient::State {
   }
 
   void on_recv(const Ptr& self, dojio::Result<dojio::RecvResult<std::string>> r) {
-    recv_in_flight_ = false;
+    set_recv_in_flight(false);
     recv_op_id_ = dojio::k_invalid_operation_id;
-    if (closed_) {
+    if (closed()) {
       maybe_do_close(); // the recv was cancelled for shutdown: close now that it completed
       return;
     }
@@ -527,10 +547,10 @@ struct HttpClient::State {
     const std::string_view data{read_buf_.data(), static_cast<std::size_t>(r->size)};
     feed(self, data); // the parser copies what it keeps
     read_buf_.resize(static_cast<std::size_t>(options_.read_buffer_size));
-    if (closed_) {
+    if (closed()) {
       return;
     }
-    if (server_close_ && pending_.empty()) {
+    if (server_close() && pending_.empty()) {
       shutdown();
     } else {
       do_read(self);
@@ -558,21 +578,26 @@ struct HttpClient::State {
   // ---- writing ------------------------------------------------------------
 
   void kick_writer(const Ptr& self) {
-    if (!closed_ && connected_ && !connecting_ && !send_in_flight_ && !write_busy_ && !write_queue_.empty()) {
+    if (!closed() && connected() && !connecting() && !send_in_flight() && !write_busy() && !write_queue_.empty()) {
       do_write(self);
     }
   }
 
   void do_write(const Ptr& self) {
-    send_buf_ = std::move(write_queue_.front());
-    write_queue_.pop_front();
+    // coalesce every queued request into one buffer (one send per batch instead
+    // of one send per request)
+    send_buf_.clear();
+    while (!write_queue_.empty()) {
+      send_buf_ += write_queue_.front();
+      write_queue_.pop_front();
+    }
     send_offset_ = 0;
-    if (options_.tls) {
-      write_busy_ = true;
+    if (options_.tls()) {
+      set_write_busy(true);
       tls_encrypt_and_send(self);
       return;
     }
-    send_in_flight_ = true;
+    set_send_in_flight(true);
     submit_send(self);
   }
 
@@ -587,9 +612,9 @@ struct HttpClient::State {
   }
 
   void on_send(const Ptr& self, dojio::Result<dojio::SendResult<std::string_view>> r) {
-    send_in_flight_ = false;
+    set_send_in_flight(false);
     send_op_id_ = dojio::k_invalid_operation_id;
-    if (closed_) {
+    if (closed()) {
       maybe_do_close(); // the send was cancelled for shutdown: close now that it completed
       return;
     }
@@ -615,7 +640,7 @@ struct HttpClient::State {
   // ---- shutdown -----------------------------------------------------------
 
   void fail_all(dojio::ErrorCode error) {
-    if (connect_cb_ && connecting_) {
+    if (connect_cb_ && connecting()) {
       auto cb = std::move(connect_cb_);
       if (cb) {
         (*cb)(reactor_, tl::unexpected(error));
@@ -636,10 +661,10 @@ struct HttpClient::State {
   /// the fd does not cancel it: in-flight ops are cancelled explicitly first
   /// (their cancellation completions then trigger do_close()).
   void shutdown() {
-    if (closed_) {
+    if (closed()) {
       return;
     }
-    closed_ = true;
+    set_closed(true);
     cancel_timer();
     if (recv_op_id_.value != 0) {
       reactor_.cancel(recv_op_id_);
@@ -653,7 +678,7 @@ struct HttpClient::State {
   }
 
   void maybe_do_close() {
-    if (!recv_in_flight_ && !send_in_flight_ && !write_busy_) {
+    if (!recv_in_flight() && !send_in_flight() && !write_busy()) {
       do_close();
     }
   }
@@ -671,10 +696,6 @@ struct HttpClient::State {
   ClientOptions options_;
   dojio::FileDescriptor fd_{-1};
   dojio::Ipv4Endpoint endpoint_{};
-  bool connecting_ = false;
-  bool connected_ = false;
-  bool closed_ = false;
-  bool server_close_ = false;
   dojio::BoxPtr<detail::ConnectCallback> connect_cb_;
   std::deque<Pending> pending_;
   ResponseParser parser_;
@@ -682,9 +703,6 @@ struct HttpClient::State {
   std::deque<std::string> write_queue_;
   std::string send_buf_;
   std::uint64_t send_offset_ = 0;
-  bool send_in_flight_ = false;
-  bool write_busy_ = false;
-  bool recv_in_flight_ = false;
   dojio::OperationId timer_id_{dojio::k_invalid_operation_id};
   std::uint64_t timer_generation_ = 0;
   dojio::OperationId recv_op_id_{dojio::k_invalid_operation_id};
@@ -692,14 +710,44 @@ struct HttpClient::State {
   // TLS state
   dojio::SharedValue<tls::Context> tls_context_;
   std::unique_ptr<tls::Session> tls_;
-  bool tls_handshake_done_ = false;
-  bool resume_read_after_flush_ = false;
   ReadPurpose read_purpose_ = ReadPurpose::Plain;
   SendPurpose send_purpose_ = SendPurpose::Plain;
   std::string socket_buf_;  // ciphertext received from the socket
   std::string tls_out_buf_; // ciphertext to send to the socket
   std::uint64_t tls_out_offset_ = 0;
   std::string tls_plain_buf_; // decrypted plaintext scratch
+
+  /// Flag bit positions packed in a std::bitset (no multiple bool members).
+  static constexpr std::size_t k_connecting = 0;
+  static constexpr std::size_t k_connected = 1;
+  static constexpr std::size_t k_closed = 2;
+  static constexpr std::size_t k_server_close = 3;
+  static constexpr std::size_t k_send_in_flight = 4;
+  static constexpr std::size_t k_write_busy = 5;
+  static constexpr std::size_t k_recv_in_flight = 6;
+  static constexpr std::size_t k_tls_handshake_done = 7;
+  static constexpr std::size_t k_resume_read_after_flush = 8;
+  using Flags = std::bitset<9>;
+  Flags flags_{};
+
+  [[nodiscard]] bool connecting() const noexcept { return flags_.test(k_connecting); }
+  void set_connecting(bool value) noexcept { flags_.set(k_connecting, value); }
+  [[nodiscard]] bool connected() const noexcept { return flags_.test(k_connected); }
+  void set_connected(bool value) noexcept { flags_.set(k_connected, value); }
+  [[nodiscard]] bool closed() const noexcept { return flags_.test(k_closed); }
+  void set_closed(bool value) noexcept { flags_.set(k_closed, value); }
+  [[nodiscard]] bool server_close() const noexcept { return flags_.test(k_server_close); }
+  void set_server_close(bool value) noexcept { flags_.set(k_server_close, value); }
+  [[nodiscard]] bool send_in_flight() const noexcept { return flags_.test(k_send_in_flight); }
+  void set_send_in_flight(bool value) noexcept { flags_.set(k_send_in_flight, value); }
+  [[nodiscard]] bool write_busy() const noexcept { return flags_.test(k_write_busy); }
+  void set_write_busy(bool value) noexcept { flags_.set(k_write_busy, value); }
+  [[nodiscard]] bool recv_in_flight() const noexcept { return flags_.test(k_recv_in_flight); }
+  void set_recv_in_flight(bool value) noexcept { flags_.set(k_recv_in_flight, value); }
+  [[nodiscard]] bool tls_handshake_done() const noexcept { return flags_.test(k_tls_handshake_done); }
+  void set_tls_handshake_done(bool value) noexcept { flags_.set(k_tls_handshake_done, value); }
+  [[nodiscard]] bool resume_read_after_flush() const noexcept { return flags_.test(k_resume_read_after_flush); }
+  void set_resume_read_after_flush(bool value) noexcept { flags_.set(k_resume_read_after_flush, value); }
 };
 
 // ---------------------------------------------------------------- HttpClient
@@ -718,7 +766,7 @@ HttpClient& HttpClient::operator=(HttpClient&& other) noexcept = default;
 dojio::OperationId HttpClient::connect(dojio::Ipv4Endpoint endpoint,
                                        dojio::BoxPtr<detail::ConnectCallback> callback) const {
   auto& s = *state_;
-  if (s.closed_ || s.connected_ || s.connecting_) {
+  if (s.closed() || s.connected() || s.connecting()) {
     if (callback) {
       (*callback)(s.reactor_, tl::unexpected(dojio::IoError{-EALREADY}));
     }
@@ -734,7 +782,8 @@ dojio::OperationId HttpClient::connect(dojio::Ipv4Endpoint endpoint,
   }
   s.fd_ = *sock;
   s.endpoint_ = endpoint;
-  s.connecting_ = true;
+  detail::set_tcp_nodelay(s.fd_.value(), s.options_.tcp_nodelay());
+  s.set_connecting(true);
   s.connect_cb_ = std::move(callback);
   s.arm_timer(state_); // connect timeout
   return s.reactor_.submit(dojio::connect(s.fd_, endpoint),
@@ -746,18 +795,18 @@ dojio::OperationId HttpClient::connect(dojio::Ipv4Endpoint endpoint,
 dojio::OperationId HttpClient::start_tls(dojio::SharedValue<tls::Context> context, ClientOptions options,
                                          dojio::BoxPtr<detail::ConnectCallback> callback) const {
   auto& s = *state_;
-  if (s.closed_ || !s.connected_ || s.connecting_ || s.options_.tls) {
+  if (s.closed() || !s.connected() || s.connecting() || s.options_.tls()) {
     if (callback) {
       (*callback)(s.reactor_, tl::unexpected(dojio::IoError{-EALREADY}));
     }
     return dojio::k_invalid_operation_id;
   }
-  s.options_.tls = true;
+  s.options_.set_tls(true);
   s.options_.server_name = std::move(options.server_name);
   s.options_.ca_file = std::move(options.ca_file);
-  s.options_.verify_peer = options.verify_peer;
+  s.options_.set_verify_peer(options.verify_peer());
   s.connect_cb_ = std::move(callback);
-  s.connecting_ = true;
+  s.set_connecting(true);
   s.tls_context_ = std::move(context);
   if (!s.tls_context_ || s.options_.server_name.empty()) {
     s.tls_fail_connect(dojio::ErrorCode{dojio::IoError{-EINVAL}});
@@ -773,19 +822,11 @@ dojio::OperationId HttpClient::start_tls(dojio::SharedValue<tls::Context> contex
   return dojio::k_invalid_operation_id;
 }
 
-void HttpClient::connect(dojio::Ipv4Endpoint endpoint, ConnectCallback callback) {
-  connect(endpoint, kiwaii::detail::make_callback<dojio::Result<void>>(
-                        std::pmr::get_default_resource(),
-                        [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<void> result) {
-                          callback(std::move(result));
-                        }));
-}
-
 dojio::OperationId HttpClient::request(Request request, dojio::BoxPtr<detail::ResponseCallback> callback) const {
   auto& s = *state_;
   // requests may be queued while the connect is still in flight (pipelining);
   // they are written once on_connect() fires
-  if (s.closed_ || (!s.connected_ && !s.connecting_)) {
+  if (s.closed() || (!s.connected() && !s.connecting())) {
     if (callback) {
       (*callback)(s.reactor_, tl::unexpected(dojio::IoError{-ENOTCONN}));
     }
@@ -794,16 +835,17 @@ dojio::OperationId HttpClient::request(Request request, dojio::BoxPtr<detail::Re
   // fill the defaults the client owns
   if (!request.headers.contains("host")) {
     std::string host = s.options_.server_name.empty() ? ipv4_to_string(s.endpoint_.address) : s.options_.server_name;
-    const std::uint16_t default_port = s.options_.tls ? 443 : 80;
+    const std::uint16_t default_port = s.options_.tls() ? 443 : 80;
     if (s.endpoint_.port != default_port) {
-      host += fmt::format(":{}", s.endpoint_.port);
+      host += ':';
+      append_uint(host, s.endpoint_.port);
     }
     request.headers.set("host", std::move(host));
   }
   if (!request.headers.contains("user-agent")) {
     request.headers.set("user-agent", s.options_.user_agent);
   }
-  if (s.options_.compression && !request.headers.contains("accept-encoding")) {
+  if (s.options_.compression() && !request.headers.contains("accept-encoding")) {
     request.headers.set("accept-encoding", "gzip, deflate");
   }
   if (!request.headers.contains("connection")) {
@@ -813,28 +855,19 @@ dojio::OperationId HttpClient::request(Request request, dojio::BoxPtr<detail::Re
   s.pending_.push_back({std::move(callback), request.method == Method::Head});
   s.write_queue_.push_back(serialize_request(request));
   s.arm_timer(state_);
-  if (s.connected_ && !s.connecting_) {
+  if (s.connected() && !s.connecting()) {
     s.kick_writer(state_);
   }
   return dojio::k_invalid_operation_id;
 }
 
-void HttpClient::request(Request request, RequestCallback callback) {
-  this->request(std::move(request),
-                kiwaii::detail::make_callback<dojio::Result<Response>>(
-                    std::pmr::get_default_resource(),
-                    [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<Response> result) {
-                      callback(std::move(result));
-                    }));
-}
-
-bool HttpClient::is_open() const { return state_->connected_ && !state_->closed_; }
+bool HttpClient::is_open() const { return state_->connected() && !state_->closed(); }
 
 ClientConnection HttpClient::share() const { return ClientConnection{state_}; }
 
 void HttpClient::close() const {
   auto& s = *state_;
-  if (s.closed_) {
+  if (s.closed()) {
     return;
   }
   s.fail_all(dojio::Cancelled{}); // pending requests fail with Cancelled
@@ -864,7 +897,10 @@ Request make_request(Method method, const Url& url, std::string_view body, std::
   if (url.port == default_port) {
     req.headers.set("host", url.host);
   } else {
-    req.headers.set("host", fmt::format("{}:{}", url.host, url.port));
+    std::string host{url.host};
+    host += ':';
+    append_uint(host, url.port);
+    req.headers.set("host", host);
   }
   if (!body.empty()) {
     req.headers.set("content-type", content_type);

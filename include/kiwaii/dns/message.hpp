@@ -5,6 +5,7 @@
 /// records, with name decompression.
 
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -83,17 +84,33 @@ struct ResourceRecord {
 
 /// A decoded DNS message.
 struct Message {
+  /// Flag bit positions packed in a std::bitset (no multiple bool members).
+  static constexpr std::size_t k_is_response = 0;
+  static constexpr std::size_t k_authoritative = 1;
+  static constexpr std::size_t k_truncated = 2;
+  static constexpr std::size_t k_recursion_desired = 3;
+  static constexpr std::size_t k_recursion_available = 4;
+  using Flags = std::bitset<5>;
+
   std::uint16_t id = 0;
-  bool is_response = false;
-  bool authoritative = false;
-  bool truncated = false;
-  bool recursion_desired = false;
-  bool recursion_available = false;
   ResponseCode rcode = ResponseCode::NoError;
   std::vector<Question> questions;
   std::vector<ResourceRecord> answers;
   std::vector<ResourceRecord> authority;
   std::vector<ResourceRecord> additional;
+  /// Packed header flags.
+  Flags flags{};
+
+  [[nodiscard]] bool is_response() const noexcept { return flags.test(k_is_response); }
+  void set_is_response(bool value) noexcept { flags.set(k_is_response, value); }
+  [[nodiscard]] bool authoritative() const noexcept { return flags.test(k_authoritative); }
+  void set_authoritative(bool value) noexcept { flags.set(k_authoritative, value); }
+  [[nodiscard]] bool truncated() const noexcept { return flags.test(k_truncated); }
+  void set_truncated(bool value) noexcept { flags.set(k_truncated, value); }
+  [[nodiscard]] bool recursion_desired() const noexcept { return flags.test(k_recursion_desired); }
+  void set_recursion_desired(bool value) noexcept { flags.set(k_recursion_desired, value); }
+  [[nodiscard]] bool recursion_available() const noexcept { return flags.test(k_recursion_available); }
+  void set_recursion_available(bool value) noexcept { flags.set(k_recursion_available, value); }
 };
 
 /// Builds a standard recursive query for one name and record type.

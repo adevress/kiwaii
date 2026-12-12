@@ -141,7 +141,7 @@ private:
       retry_or_fail(self, dojio::IoError{-EBADMSG});
       return;
     }
-    if (message->truncated) {
+    if (message->truncated()) {
       start_tcp(self); // retry over TCP (RFC 1035 section 4.2.2)
       return;
     }
@@ -409,15 +409,6 @@ dojio::OperationId Resolver::resolve(std::string_view name, RecordType type,
                                                      std::move(candidates), type, std::move(callback), id);
   query->start(query);
   return dojio::k_invalid_operation_id;
-}
-
-void Resolver::resolve(std::string_view name, RecordType type, ResolveCallback callback) const {
-  resolve(name, type,
-          kiwaii::detail::make_callback<dojio::Result<std::vector<ResourceRecord>>>(
-              std::pmr::new_delete_resource(),
-              [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<std::vector<ResourceRecord>> result) {
-                callback(std::move(result));
-              }));
 }
 
 ResolveOp prepare_resolve(std::string_view name, RecordType type, std::pmr::memory_resource* resource) {

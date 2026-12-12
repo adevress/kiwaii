@@ -231,11 +231,11 @@ dojio::Result<Message> parse_message(std::span<const std::uint8_t> data) {
   Message message;
   message.id = read_u16(data, 0);
   const std::uint16_t flags = read_u16(data, 2);
-  message.is_response = (flags & 0x8000) != 0;
-  message.authoritative = (flags & 0x0400) != 0;
-  message.truncated = (flags & 0x0200) != 0;
-  message.recursion_desired = (flags & 0x0100) != 0;
-  message.recursion_available = (flags & 0x0080) != 0;
+  message.set_is_response((flags & 0x8000) != 0);
+  message.set_authoritative((flags & 0x0400) != 0);
+  message.set_truncated((flags & 0x0200) != 0);
+  message.set_recursion_desired((flags & 0x0100) != 0);
+  message.set_recursion_available((flags & 0x0080) != 0);
   message.rcode = static_cast<ResponseCode>(flags & 0x000F);
   const std::uint16_t qdcount = read_u16(data, 4);
   const std::uint16_t ancount = read_u16(data, 6);

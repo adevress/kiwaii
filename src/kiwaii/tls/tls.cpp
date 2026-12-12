@@ -4,6 +4,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
+#include <array>
 #include <cstring>
 #include <utility>
 
@@ -18,12 +19,12 @@ std::string drain_error_queue() {
   std::string message;
   unsigned long code = 0;
   while ((code = ERR_get_error()) != 0) {
-    char buffer[256];
-    ERR_error_string_n(code, buffer, sizeof(buffer)); // C API boundary
+    std::array<char, 256> buffer{};
+    ERR_error_string_n(code, buffer.data(), buffer.size()); // C API boundary
     if (!message.empty()) {
       message += "; ";
     }
-    message += buffer;
+    message += buffer.data();
   }
   if (message.empty()) {
     message = "unknown TLS error";

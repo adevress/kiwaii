@@ -9,14 +9,15 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <future>
 #include <memory>
+#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -25,6 +26,30 @@
 #include <kiwaii/kiwaii.hpp>
 
 namespace kiwaii::test {
+
+/// Submits a client connect with a void(Result) test callback (the library API
+/// is BoxPtr-based, dojio rule #4: no std::function).
+template <class Callback>
+dojio::OperationId connect(kiwaii::http::HttpClient& client, dojio::Ipv4Endpoint endpoint, Callback callback) {
+  return client.connect(endpoint,
+                        kiwaii::detail::make_callback<dojio::Result<void>>(
+                            std::pmr::get_default_resource(),
+                            [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<void> result) mutable {
+                              callback(std::move(result));
+                            }));
+}
+
+/// Submits a client request with a void(Result) test callback.
+template <class Callback>
+dojio::OperationId request(kiwaii::http::HttpClient& client, kiwaii::http::Request req, Callback callback) {
+  return client.request(
+      std::move(req),
+      kiwaii::detail::make_callback<dojio::Result<kiwaii::http::Response>>(
+          std::pmr::get_default_resource(),
+          [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<kiwaii::http::Response> result) mutable {
+            callback(std::move(result));
+          }));
+}
 
 /// Blocking raw TCP connection to 127.0.0.1:port (test-side client).
 struct RawConn {
@@ -79,16 +104,16 @@ struct RawConn {
   }
 
   /// Outcome of one recv() attempt.
-  enum class RecvOutcome { Data, EndOfStream, TimedOut, Failed };
+  enum class RecvOutcome : std::uint8_t { Data, EndOfStream, TimedOut, Failed };
 
   /// One recv() with the current timeout, retrying on EINTR so a signal never
   /// looks like an end of stream.
   RecvOutcome recv_once(std::string& out) {
     for (;;) {
-      char buf[65536];
-      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0); // C API boundary
+      std::array<char, 65536> buf{};
+      const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0); // C API boundary
       if (n > 0) {
-        out.assign(buf, static_cast<std::size_t>(n));
+        out.assign(buf.data(), static_cast<std::size_t>(n));
         return RecvOutcome::Data;
       }
       if (n == 0) {
@@ -188,10 +213,21 @@ struct RawConn {
 
 /// An HttpServer running in its own thread with its own dojio::RingEngine,
 /// bound to 127.0.0.1:0. GET /__stop stops it (called from the handler, i.e.
-/// on the engine thread).
+/// on the engine thread). The reactor lives in a dojio::SharedValue captured by
+/// value by the request handler (dojio rule #1: no `this`, no reference
+/// capture); the server handle lives in a separate SharedValue that the handler
+/// never sees, so no reference cycle forms with the server core that owns it.
 struct RunningServer {
-  std::unique_ptr<dojio::RingEngine> reactor;
-  std::unique_ptr<kiwaii::http::HttpServer> server;
+  struct ReactorSession {
+    using Ptr = dojio::SharedValue<ReactorSession>;
+    std::unique_ptr<dojio::RingEngine> reactor;
+  };
+
+  struct ServerHolder {
+    using Ptr = dojio::SharedValue<ServerHolder>;
+    std::optional<kiwaii::http::HttpServer> server;
+  };
+
   std::thread thread;
   std::uint16_t port = 0;
 
@@ -200,35 +236,44 @@ struct RunningServer {
   RunningServer(const RunningServer&) = delete;
   RunningServer& operator=(const RunningServer&) = delete;
 
-  void start(kiwaii::http::RequestHandler handler, kiwaii::http::ServerOptions options = {}) {
-    std::promise<std::uint16_t> port_promise;
-    auto port_future = port_promise.get_future();
-    thread = std::thread(
-        [this, handler = std::move(handler), options = std::move(options), p = std::move(port_promise)]() mutable {
-          auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
-          if (!engine.has_value()) {
-            p.set_value(0);
-            return;
-          }
-          reactor = std::move(*engine);
-          server = std::make_unique<kiwaii::http::HttpServer>(
-              *reactor, dojio::Ipv4Endpoint::loopback(0),
-              [this, h = std::move(handler)](const kiwaii::http::Request& req, kiwaii::http::Response& res) mutable {
-                if (req.path() == "/__stop") {
-                  res = kiwaii::http::Response::make(kiwaii::http::Status::Ok, "bye\n");
-                  server->stop();
-                  return;
-                }
-                h(req, res);
-              },
-              options);
-          if (!server->start()) {
-            p.set_value(0);
-            return;
-          }
-          p.set_value(server->port());
-          reactor->process(dojio::RingEngine::ProcessMode::Forever);
-        });
+  template <class Handler> void start(Handler handler, kiwaii::http::ServerOptions options = {}) {
+    auto promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
+    auto port_future = promise->get_future();
+    thread = std::thread([handler = std::move(handler), options = std::move(options),
+                          promise = std::move(promise)]() mutable {
+      auto session = ReactorSession::Ptr::make_with_allocator(std::pmr::new_delete_resource());
+      auto holder = ServerHolder::Ptr::make_with_allocator(std::pmr::new_delete_resource());
+      auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
+      if (!engine.has_value()) {
+        promise->set_value(0);
+        return;
+      }
+      session->reactor = std::move(*engine);
+      holder->server.emplace(*session->reactor, dojio::Ipv4Endpoint::loopback(0), std::move(options));
+      if (!holder->server->start()) {
+        promise->set_value(0);
+        return;
+      }
+      submit(*session->reactor, *holder->server,
+             kiwaii::http::prepare_accept([session, h = std::move(handler)](dojio::RingEngine& ring,
+                                                                            kiwaii::http::ResponseSlot slot,
+                                                                            const kiwaii::http::Request& req) mutable {
+               if (req.path() == "/__stop") {
+                 submit(ring, slot,
+                        kiwaii::http::prepare_reply(kiwaii::http::Response::make(kiwaii::http::Status::Ok, "bye\n")),
+                        [](dojio::RingEngine&, dojio::Result<void>) {});
+                 session->reactor->request_stop();
+                 return;
+               }
+               kiwaii::http::Response response;
+               h(req, response);
+               submit(ring, slot, kiwaii::http::prepare_reply(std::move(response)),
+                      [](dojio::RingEngine&, dojio::Result<void>) {});
+             }),
+             [](dojio::RingEngine&, dojio::Result<void>) {});
+      promise->set_value(holder->server->port());
+      session->reactor->process(dojio::RingEngine::ProcessMode::Forever);
+    });
     port = port_future.get();
   }
 
@@ -258,7 +303,7 @@ struct RawServer {
 
   RawServer() = default;
 
-  void start(std::function<void(std::int32_t)> on_accept) {
+  template <class OnAccept> void start(OnAccept on_accept) {
     lfd = static_cast<std::int32_t>(::socket(AF_INET, SOCK_STREAM, 0)); // C API boundary
     const std::int32_t one = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
@@ -302,13 +347,13 @@ struct RawServer {
 /// Read one full HTTP request (head + Content-Length body) from a raw fd.
 inline std::string read_http_request_raw(std::int32_t fd) {
   std::string out;
-  char buf[65536];
+  std::array<char, 65536> buf{};
   auto more = [&]() {
-    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0); // C API boundary
+    const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0); // C API boundary
     if (n <= 0) {
       return false;
     }
-    out.append(buf, static_cast<std::size_t>(n));
+    out.append(buf.data(), static_cast<std::size_t>(n));
     return true;
   };
   while (out.find("\r\n\r\n") == std::string::npos) {
@@ -345,12 +390,12 @@ struct RawRequestReader {
   /// Reads until one full request is available in out; false on EOF/error.
   bool read_one(std::int32_t fd, std::string& out) {
     auto more = [&]() {
-      char buf[65536];
-      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0); // C API boundary
+      std::array<char, 65536> buf{};
+      const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0); // C API boundary
       if (n <= 0) {
         return false;
       }
-      pending.append(buf, static_cast<std::size_t>(n));
+      pending.append(buf.data(), static_cast<std::size_t>(n));
       return true;
     };
     for (;;) {

@@ -6,7 +6,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bitset>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -19,6 +21,8 @@
 #include <kiwaii/http/compression.hpp>
 #include <kiwaii/http/parser.hpp>
 #include <kiwaii/http/url.hpp>
+
+#include "socket_internal.hpp"
 
 namespace kiwaii::http {
 
@@ -66,6 +70,22 @@ std::string_view buffer_view(const dojio::RegisteredBuffer& buffer) {
   return std::string_view{reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(buffer.size())};
 }
 
+/// Appends the decimal representation of value to out (hot path: no fmt, no
+/// format-string parsing, no allocation).
+void append_uint(std::string& out, std::uint64_t value) {
+  char buf[20];
+  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+  (void)ec;
+  out.append(buf, static_cast<std::size_t>(end - buf));
+}
+
+/// Formats value into buf and returns the view (for a header value).
+std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
+  const auto [end, ec] = std::to_chars(buf, buf + size, value);
+  (void)ec;
+  return std::string_view{buf, static_cast<std::size_t>(end - buf)};
+}
+
 } // namespace
 
 namespace detail {
@@ -111,9 +131,10 @@ struct HttpServer::Core {
     const std::int32_t lfd = listen_fd_.value();
     const std::int32_t one = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
-    if (options_.reuse_port) {
+    if (options_.reuse_port()) {
       ::setsockopt(lfd, SOL_SOCKET, SO_REUSEPORT, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
     }
+    detail::set_tcp_nodelay(lfd, options_.tcp_nodelay()); // inherited by accepted sockets
     start_completion_ = std::move(callback);
     return reactor_.submit(
         dojio::bind(listen_fd_, endpoint_),
@@ -211,7 +232,7 @@ struct HttpServer::Core {
     const bool head_only = req.method == Method::Head;
     const bool send_body = !head_only && !body_forbidden(res.status);
     // response compression, negotiated through Accept-Encoding (RFC 9110 section 12.5.3)
-    if (options_.compression && send_body && res.body.size() >= options_.compression_min_size &&
+    if (options_.compression() && send_body && res.body.size() >= options_.compression_min_size &&
         !res.headers.contains("content-encoding")) {
       const auto accept = req.header("accept-encoding").value_or("");
       if (const auto enc = select_encoding(accept); enc.has_value() && *enc != Encoding::Identity) {
@@ -231,7 +252,8 @@ struct HttpServer::Core {
     }
     if (!content_length_forbidden(res.status)) {
       // for HEAD the Content-Length is the one a GET would have returned (RFC 9110 section 9.3.2)
-      res.headers.set("content-length", fmt::format("{}", res.body.size()));
+      char len_buf[20];
+      res.headers.set("content-length", format_uint(len_buf, sizeof(len_buf), res.body.size()));
     }
     if (!req.keep_alive()) {
       res.headers.set("connection", "close");
@@ -239,7 +261,12 @@ struct HttpServer::Core {
       res.headers.set("connection", "keep-alive");
     }
     out.clear();
-    out += fmt::format("{} {} {}\r\n", to_string(req.version), value(res.status), reason_phrase(res.status));
+    out += to_string(req.version);
+    out += ' ';
+    append_uint(out, value(res.status));
+    out += ' ';
+    out += reason_phrase(res.status);
+    out += "\r\n";
     for (const auto& [name, header_value, hash] : res.headers) {
       (void)hash;
       // never serialize an invalid field: a handler reflecting attacker data
@@ -294,9 +321,9 @@ struct ServerConnState {
   /// Shared owner of a connection, captured by every connection callback.
   using Ptr = dojio::SharedValue<ServerConnState>;
 
-  ServerConnState(HttpServer::Core* server, dojio::FileDescriptor fd, dojio::RegisteredBuffer read_buf)
+  ServerConnState(HttpServer::Core& server, dojio::FileDescriptor fd, dojio::RegisteredBuffer read_buf)
       : server_(server), fd_(fd),
-        parser_(server->options_.max_header_size, server->options_.max_body_size, server->options_.resource),
+        parser_(server.options_.max_header_size, server.options_.max_body_size, server.options_.resource),
         read_buf_(std::move(read_buf)) {}
 
   void start(const Ptr& self) { do_read(self); }
@@ -311,11 +338,11 @@ struct ServerConnState {
   [[nodiscard]] std::chrono::milliseconds timeout_for(TimeoutReason reason) const {
     switch (reason) {
     case TimeoutReason::KeepAlive:
-      return server_->options_.keep_alive_timeout;
+      return server_.options_.keep_alive_timeout;
     case TimeoutReason::Head:
-      return server_->options_.header_read_timeout;
+      return server_.options_.header_read_timeout;
     case TimeoutReason::Body:
-      return server_->options_.body_read_timeout;
+      return server_.options_.body_read_timeout;
     case TimeoutReason::None:
     default:
       return std::chrono::milliseconds{0};
@@ -344,7 +371,7 @@ struct ServerConnState {
     timer_reason_ = reason;
     timer_generation_ += 1;
     const std::uint64_t generation = timer_generation_;
-    timer_id_ = server_->reactor_.submit(
+    timer_id_ = server_.reactor_.submit(
         dojio::Timer{delay}, [self, generation, reason](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> r) {
           // a stale cancellation must not clear the id of a freshly armed timer
           if (self->timer_generation_ != generation) {
@@ -352,7 +379,7 @@ struct ServerConnState {
           }
           self->timer_id_ = dojio::k_invalid_operation_id;
           self->timer_reason_ = TimeoutReason::None;
-          if (!r.has_value() || self->closed_) {
+          if (!r.has_value() || self->closed()) {
             return; // cancelled, or already closing
           }
           self->on_timeout(self, reason);
@@ -362,7 +389,7 @@ struct ServerConnState {
   /// Arms the deadline of the current phase. A timer already armed for that
   /// phase is kept as is: partial reads must not push the deadline back.
   void refresh_timer(const Ptr& self) {
-    if (closed_) {
+    if (closed()) {
       cancel_timer();
       return;
     }
@@ -383,7 +410,7 @@ struct ServerConnState {
     switch (reason) {
     case TimeoutReason::KeepAlive:
       // idle for the whole timeout: close (after pending writes, if any)
-      close_after_write_ = true;
+      set_close_after_write(true);
       maybe_shutdown(self);
       return;
     case TimeoutReason::Head:
@@ -397,8 +424,8 @@ struct ServerConnState {
       const std::uint64_t received = parser_.body_bytes();
       const bool progressed = received > body_check_bytes_;
       const std::uint64_t delta = progressed ? received - body_check_bytes_ : 0;
-      const std::uint64_t window_ms = static_cast<std::uint64_t>(server_->options_.body_read_timeout.count());
-      if (!progressed || delta * 1000 < server_->options_.min_body_read_rate * window_ms) {
+      const std::uint64_t window_ms = static_cast<std::uint64_t>(server_.options_.body_read_timeout.count());
+      if (!progressed || delta * 1000 < server_.options_.min_body_read_rate * window_ms) {
         shutdown(self);
         return;
       }
@@ -414,7 +441,7 @@ struct ServerConnState {
 
   void cancel_timer() {
     if (timer_id_.value != 0) {
-      server_->reactor_.cancel(timer_id_);
+      server_.reactor_.cancel(timer_id_);
       timer_id_ = dojio::k_invalid_operation_id;
     }
     timer_reason_ = TimeoutReason::None;
@@ -423,12 +450,12 @@ struct ServerConnState {
   // ---- reading ------------------------------------------------------------
 
   void do_read(const Ptr& self) {
-    if (closed_ || peer_eof_ || recv_in_flight_) {
+    if (closed() || peer_eof() || recv_in_flight()) {
       return;
     }
-    recv_in_flight_ = true;
+    set_recv_in_flight(true);
     refresh_timer(self);
-    recv_op_id_ = server_->reactor_.submit(
+    recv_op_id_ = server_.reactor_.submit(
         dojio::recv(fd_, std::move(read_buf_)),
         [self](dojio::RingEngine&, dojio::Result<dojio::RecvResult<dojio::RegisteredBuffer>> r) {
           self->on_recv(self, std::move(r));
@@ -436,9 +463,9 @@ struct ServerConnState {
   }
 
   void on_recv(const Ptr& self, dojio::Result<dojio::RecvResult<dojio::RegisteredBuffer>> r) {
-    recv_in_flight_ = false;
+    set_recv_in_flight(false);
     recv_op_id_ = dojio::k_invalid_operation_id;
-    if (closed_) {
+    if (closed()) {
       maybe_do_close(self); // the recv was cancelled for shutdown: close now that it completed
       return;
     }
@@ -447,8 +474,8 @@ struct ServerConnState {
       return;
     }
     if (r->size == 0) {
-      peer_eof_ = true;
-      close_after_write_ = true;
+      set_peer_eof(true);
+      set_close_after_write(true);
       maybe_shutdown(self);
       return;
     }
@@ -462,8 +489,8 @@ struct ServerConnState {
   /// outbound queue reached its watermark, so a slow reader cannot make the
   /// server buffer without bound.
   [[nodiscard]] bool reading_paused() const {
-    const std::uint64_t max_requests = server_->options_.max_pending_requests;
-    const std::uint64_t max_bytes = server_->options_.max_pending_write_bytes;
+    const std::uint64_t max_requests = server_.options_.max_pending_requests;
+    const std::uint64_t max_bytes = server_.options_.max_pending_write_bytes;
     return (max_requests != 0 && pending_responses_.size() >= max_requests) ||
            (max_bytes != 0 && pending_write_bytes_ >= max_bytes);
   }
@@ -471,21 +498,21 @@ struct ServerConnState {
   /// Resumes reading once the response/write queue drained below its
   /// watermark, replaying the pipelined bytes that were already received.
   void pump(const Ptr& self) {
-    if (pumping_ || closed_ || peer_eof_ || close_after_write_) {
+    if (pumping() || closed() || peer_eof() || close_after_write()) {
       return;
     }
     if (reading_paused()) {
       refresh_timer(self); // keep the paused deadline armed
       return;
     }
-    pumping_ = true;
+    set_pumping(true);
     if (!deferred_input_.empty()) {
       std::string data;
       data.swap(deferred_input_);
       feed(self, data);
     }
-    pumping_ = false;
-    if (closed_ || peer_eof_ || close_after_write_) {
+    set_pumping(false);
+    if (closed() || peer_eof() || close_after_write()) {
       maybe_shutdown(self);
       return;
     }
@@ -500,7 +527,7 @@ struct ServerConnState {
     // stop at the first request that asks to close: no further pipelined
     // request is processed after a Connection: close or an error response
     bool drive_body = false; // after a Head step, complete the body even with no more bytes (Content-Length: 0)
-    while ((!data.empty() || drive_body) && !closed_ && !close_after_write_) {
+    while ((!data.empty() || drive_body) && !closed() && !close_after_write()) {
       drive_body = false;
 
       if (reading_paused()) {
@@ -521,10 +548,10 @@ struct ServerConnState {
       case RequestParser::Step::Head: {
         // the per-route body limit applies before any body byte is buffered, so
         // an oversized message is refused instead of being read into memory
-        if (server_->options_.body_limit) {
+        if (server_.options_.body_limit) {
           const std::uint64_t route_limit =
-              server_->options_.body_limit(to_string(parser_.request().method), parser_.request().target);
-          const std::uint64_t global_limit = server_->options_.max_body_size;
+              server_.options_.body_limit->call(to_string(parser_.request().method), parser_.request().target);
+          const std::uint64_t global_limit = server_.options_.max_body_size;
           const std::uint64_t limit =
               route_limit == 0 || (global_limit != 0 && route_limit > global_limit) ? global_limit : route_limit;
           parser_.set_max_body_size(limit);
@@ -536,7 +563,11 @@ struct ServerConnState {
         }
         // the body is still pending: honor Expect: 100-continue (RFC 9112 section 10.1.1)
         if (parser_.framing() != RequestParser::Framing::None && parser_.request().expect_continue()) {
-          queue_write(fmt::format("{} 100 Continue\r\n\r\n", to_string(parser_.request().version)));
+          std::string cont;
+          cont.reserve(32);
+          cont += to_string(parser_.request().version);
+          cont += " 100 Continue\r\n\r\n";
+          queue_write(std::move(cont));
           kick_writer(self);
         }
         if (data.empty()) {
@@ -573,21 +604,21 @@ struct ServerConnState {
   /// outside a handler (or after the handler returned) so a request reference
   /// handed to a handler is never invalidated while it runs.
   void flush_responses(const Ptr& self) {
-    if (closed_ || in_handler_) {
+    if (closed() || in_handler()) {
       return;
     }
     while (!pending_responses_.empty() && pending_responses_.front().ready) {
       PendingResponse pending = std::move(pending_responses_.front());
       pending_responses_.pop_front();
       std::string out;
-      server_->serialize_response(pending.request, pending.response, out);
+      server_.serialize_response(pending.request, pending.response, out);
       queue_write(std::move(out));
       if (!pending.request.keep_alive()) {
-        close_after_write_ = true;
+        set_close_after_write(true);
       }
     }
     kick_writer(self);
-    if (close_after_write_) {
+    if (close_after_write()) {
       maybe_shutdown(self);
       return;
     }
@@ -598,7 +629,7 @@ struct ServerConnState {
     // Request decompression is opt-in (Content-Encoding, RFC 9110 section 8.4):
     // inflating on the engine thread is a denial of service vector, and a server
     // that does not need encoded requests must not decode them at all.
-    if (server_->options_.decompress_requests) {
+    if (server_.options_.decompress_requests()) {
       if (const auto ce = req.header("content-encoding"); ce.has_value() && !ce->empty()) {
         const auto enc = parse_encoding(*ce);
         if (!enc.has_value()) {
@@ -606,7 +637,7 @@ struct ServerConnState {
           return;
         }
         if (*enc != Encoding::Identity) {
-          const std::uint64_t cap = server_->options_.max_decompressed_request_body_size;
+          const std::uint64_t cap = server_.options_.max_decompressed_request_body_size;
           auto dec = decompress(*enc, req.body, cap);
           if (!dec.has_value()) {
             send_error(self, ParseError::BadRequestLine); // 400: corrupt or oversized decoded body
@@ -614,46 +645,46 @@ struct ServerConnState {
           }
           req.body = std::move(*dec);
           req.headers.erase("content-encoding");
-          req.headers.set("content-length", fmt::format("{}", req.body.size()));
+          char len_buf[20];
+          req.headers.set("content-length", format_uint(len_buf, sizeof(len_buf), req.body.size()));
         }
       }
     }
     const std::uint64_t sequence = next_sequence_;
     next_sequence_ += 1;
-    pending_responses_.emplace_back(std::move(req), server_->options_.resource, sequence);
+    pending_responses_.emplace_back(std::move(req), server_.options_.resource, sequence);
     // The handler completes the request now or later through its slot; responses
     // are serialized and sent strictly in request order.
-    in_handler_ = true;
+    set_in_handler(true);
     try {
-      if (server_->handler_) {
-        server_->handler_->call(server_->reactor_, ServerAccess::make(self, sequence),
-                                pending_responses_.back().request);
+      if (server_.handler_) {
+        server_.handler_->call(server_.reactor_, ServerAccess::make(self, sequence), pending_responses_.back().request);
       } else {
-        complete(sequence, Response::make(Status::ServiceUnavailable, "no handler", {}, server_->options_.resource));
+        complete(sequence, Response::make(Status::ServiceUnavailable, "no handler", {}, server_.options_.resource));
       }
     } catch (const std::exception& e) {
       complete(sequence, Response::make(Status::InternalServerError, fmt::format("internal server error: {}", e.what()),
-                                        {}, server_->options_.resource));
+                                        {}, server_.options_.resource));
     } catch (...) {
       complete(sequence,
-               Response::make(Status::InternalServerError, "internal server error", {}, server_->options_.resource));
+               Response::make(Status::InternalServerError, "internal server error", {}, server_.options_.resource));
     }
-    in_handler_ = false;
+    set_in_handler(false);
     flush_responses(self);
   }
 
   void send_error(const Ptr& self, ParseError error) {
-    close_after_write_ = true;
+    set_close_after_write(true);
     const Status status = status_for_error(error);
     const std::string reason{reason_phrase(status)};
     const std::string text{text_for_error(error)};
     const std::string body = fmt::format(
         "<html><head><title>{0} {1}</title></head><body><h1>{1}</h1><p>{2}</p><hr><address>{3}</address></body></html>",
-        value(status), reason, text, server_->options_.server_name);
+        value(status), reason, text, server_.options_.server_name);
     std::string out = fmt::format(
         "HTTP/1.1 {} {}\r\nserver: {}\r\ndate: {}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: "
         "{}\r\nconnection: close\r\n\r\n{}",
-        value(status), reason, server_->options_.server_name, http_date_now(), body.size(), body);
+        value(status), reason, server_.options_.server_name, http_date_now(), body.size(), body);
     queue_write(std::move(out));
     kick_writer(self);
   }
@@ -666,16 +697,22 @@ struct ServerConnState {
   }
 
   void kick_writer(const Ptr& self) {
-    if (!closed_ && !send_in_flight_ && !pending_writes_.empty()) {
+    if (!closed() && !send_in_flight() && !pending_writes_.empty()) {
       do_write(self);
     }
   }
 
   void do_write(const Ptr& self) {
-    send_buf_ = std::move(pending_writes_.front());
-    pending_writes_.pop_front();
+    // coalesce every queued response into one buffer: responses are already
+    // serialized in request order, so one send per batch replaces one send per
+    // response (and one io_uring_enter / tcp_sendmsg per response)
+    send_buf_.clear();
+    while (!pending_writes_.empty()) {
+      send_buf_ += pending_writes_.front();
+      pending_writes_.pop_front();
+    }
     send_offset_ = 0;
-    send_in_flight_ = true;
+    set_send_in_flight(true);
     submit_send(self);
   }
 
@@ -688,16 +725,16 @@ struct ServerConnState {
     // zero-copy view of the remaining bytes; send_buf_ outlives the operation
     const std::string_view view{send_buf_.data() + static_cast<std::size_t>(send_offset_),
                                 send_buf_.size() - static_cast<std::size_t>(send_offset_)};
-    send_op_id_ = server_->reactor_.submit(
+    send_op_id_ = server_.reactor_.submit(
         dojio::send(fd_, view), [self](dojio::RingEngine&, dojio::Result<dojio::SendResult<std::string_view>> r) {
           self->on_send(self, std::move(r));
         });
   }
 
   void on_send(const Ptr& self, dojio::Result<dojio::SendResult<std::string_view>> r) {
-    send_in_flight_ = false;
+    set_send_in_flight(false);
     send_op_id_ = dojio::k_invalid_operation_id;
-    if (closed_) {
+    if (closed()) {
       maybe_do_close(self); // the send was cancelled for shutdown: close now that it completed
       return;
     }
@@ -717,7 +754,7 @@ struct ServerConnState {
       do_write(self);
       return;
     }
-    if (close_after_write_ || peer_eof_) {
+    if (close_after_write() || peer_eof()) {
       shutdown(self);
       return;
     }
@@ -727,7 +764,7 @@ struct ServerConnState {
   // ---- shutdown -----------------------------------------------------------
 
   void maybe_shutdown(const Ptr& self) {
-    if (!send_in_flight_ && pending_writes_.empty() && pending_responses_.empty()) {
+    if (!send_in_flight() && pending_writes_.empty() && pending_responses_.empty()) {
       shutdown(self);
     }
   }
@@ -738,41 +775,41 @@ struct ServerConnState {
   /// the fd does not cancel it: in-flight ops are cancelled explicitly first
   /// (their cancellation completions then trigger do_close()).
   void shutdown(const Ptr& self) {
-    if (closed_) {
+    if (closed()) {
       return;
     }
-    closed_ = true;
+    set_closed(true);
     cancel_timer();
     pending_responses_.clear();
     deferred_input_.clear();
     pending_write_bytes_ = 0;
     if (recv_op_id_.value != 0) {
-      server_->reactor_.cancel(recv_op_id_);
+      server_.reactor_.cancel(recv_op_id_);
       recv_op_id_ = dojio::k_invalid_operation_id;
     }
     if (send_op_id_.value != 0) {
-      server_->reactor_.cancel(send_op_id_);
+      server_.reactor_.cancel(send_op_id_);
       send_op_id_ = dojio::k_invalid_operation_id;
     }
     maybe_do_close(self);
   }
 
   void maybe_do_close(const Ptr& self) {
-    if (!recv_in_flight_ && !send_in_flight_) {
+    if (!recv_in_flight() && !send_in_flight()) {
       do_close(self);
     }
   }
 
   void do_close(const Ptr& self) {
     if (fd_) {
-      server_->reactor_.submit(dojio::close(fd_), [self](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {
-        self->server_->remove_conn(self);
+      server_.reactor_.submit(dojio::close(fd_), [self](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {
+        self->server_.remove_conn(self);
       });
       fd_ = dojio::FileDescriptor{-1}; // closed by the operation
     }
   }
 
-  HttpServer::Core* server_;
+  HttpServer::Core& server_;
   dojio::FileDescriptor fd_;
   RequestParser parser_;
   dojio::RegisteredBuffer read_buf_;
@@ -785,13 +822,33 @@ struct ServerConnState {
   std::uint64_t next_sequence_ = 0;
   std::string send_buf_;
   std::uint64_t send_offset_ = 0;
-  bool send_in_flight_ = false;
-  bool recv_in_flight_ = false;
-  bool peer_eof_ = false;
-  bool close_after_write_ = false;
-  bool closed_ = false;
-  bool pumping_ = false;
-  bool in_handler_ = false;
+
+  /// Flag bit positions packed in a std::bitset (no multiple bool members).
+  static constexpr std::size_t k_send_in_flight = 0;
+  static constexpr std::size_t k_recv_in_flight = 1;
+  static constexpr std::size_t k_peer_eof = 2;
+  static constexpr std::size_t k_close_after_write = 3;
+  static constexpr std::size_t k_closed = 4;
+  static constexpr std::size_t k_pumping = 5;
+  static constexpr std::size_t k_in_handler = 6;
+  using Flags = std::bitset<7>;
+  Flags flags_{};
+
+  [[nodiscard]] bool send_in_flight() const noexcept { return flags_.test(k_send_in_flight); }
+  void set_send_in_flight(bool value) noexcept { flags_.set(k_send_in_flight, value); }
+  [[nodiscard]] bool recv_in_flight() const noexcept { return flags_.test(k_recv_in_flight); }
+  void set_recv_in_flight(bool value) noexcept { flags_.set(k_recv_in_flight, value); }
+  [[nodiscard]] bool peer_eof() const noexcept { return flags_.test(k_peer_eof); }
+  void set_peer_eof(bool value) noexcept { flags_.set(k_peer_eof, value); }
+  [[nodiscard]] bool close_after_write() const noexcept { return flags_.test(k_close_after_write); }
+  void set_close_after_write(bool value) noexcept { flags_.set(k_close_after_write, value); }
+  [[nodiscard]] bool closed() const noexcept { return flags_.test(k_closed); }
+  void set_closed(bool value) noexcept { flags_.set(k_closed, value); }
+  [[nodiscard]] bool pumping() const noexcept { return flags_.test(k_pumping); }
+  void set_pumping(bool value) noexcept { flags_.set(k_pumping, value); }
+  [[nodiscard]] bool in_handler() const noexcept { return flags_.test(k_in_handler); }
+  void set_in_handler(bool value) noexcept { flags_.set(k_in_handler, value); }
+
   TimeoutReason timer_reason_ = TimeoutReason::None;
   dojio::OperationId timer_id_{dojio::k_invalid_operation_id};
   std::uint64_t timer_generation_ = 0;
@@ -809,6 +866,7 @@ void HttpServer::Core::on_accept(const Ptr& self, dojio::Result<dojio::AcceptRes
     }
     return;
   }
+  detail::set_tcp_nodelay(r->fd.value(), options_.tcp_nodelay()); // explicit, not only inherited
   if (stopping_ || !pool_.has_value()) {
     // shutting down: close the freshly accepted descriptor
     reactor_.submit(dojio::close(r->fd), [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
@@ -819,7 +877,7 @@ void HttpServer::Core::on_accept(const Ptr& self, dojio::Result<dojio::AcceptRes
     // pool exhausted (too many concurrent connections): close immediately
     reactor_.submit(dojio::close(r->fd), [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
   } else {
-    auto conn = dojio::SharedValue<detail::ServerConnState>::make_with_allocator(std::pmr::new_delete_resource(), this,
+    auto conn = dojio::SharedValue<detail::ServerConnState>::make_with_allocator(std::pmr::new_delete_resource(), *this,
                                                                                  r->fd, std::move(*buf));
     conns_.push_back(conn);
     conn->start(conn);
@@ -886,7 +944,7 @@ dojio::OperationId ResponseSlot::reply(Response response, dojio::BoxPtr<detail::
   auto self = state_;
   const bool accepted = self->complete(sequence_, std::move(response));
   if (callback) {
-    (*callback)(self->server_->reactor_,
+    (*callback)(self->server_.reactor_,
                 accepted ? dojio::Result<void>{} : dojio::Result<void>{tl::unexpected(dojio::Cancelled{})});
   }
   self->flush_responses(self);
@@ -895,92 +953,9 @@ dojio::OperationId ResponseSlot::reply(Response response, dojio::BoxPtr<detail::
 
 // ---------------------------------------------------------------- HttpServer
 
-namespace {
-
-/// Adapts the legacy synchronous handler (Request&, Response&) to the
-/// operation handler signature.
-struct SyncHandlerModel final : detail::RequestHandlerBase {
-  SyncHandlerModel(RequestHandler handler, std::pmr::memory_resource* resource)
-      : handler_(std::move(handler)), resource_(resource) {}
-
-  void call(dojio::RingEngine&, ResponseSlot slot, const Request& request) override {
-    Response response{resource_};
-    response.version = request.version;
-    try {
-      handler_(request, response);
-    } catch (const std::exception& e) {
-      response = Response::make(Status::InternalServerError, fmt::format("internal server error: {}", e.what()), {},
-                                resource_);
-    } catch (...) {
-      response = Response::make(Status::InternalServerError, "internal server error", {}, resource_);
-    }
-    slot.reply(std::move(response), dojio::BoxPtr<detail::ReplyCallback>{});
-  }
-
-  RequestHandler handler_;
-  std::pmr::memory_resource* resource_;
-};
-
-/// Adapts the legacy deferred handler (Request&, RequestResponder) to the
-/// operation handler signature.
-struct AsyncHandlerModel final : detail::RequestHandlerBase {
-  AsyncHandlerModel(AsyncRequestHandler handler, std::pmr::memory_resource* resource)
-      : handler_(std::move(handler)), resource_(resource) {}
-
-  void call(dojio::RingEngine&, ResponseSlot slot, const Request& request) override {
-    try {
-      handler_(request, [slot](Response&& response) mutable {
-        slot.reply(std::move(response), dojio::BoxPtr<detail::ReplyCallback>{});
-      });
-    } catch (const std::exception& e) {
-      slot.reply(Response::make(Status::InternalServerError, fmt::format("internal server error: {}", e.what()), {},
-                                resource_),
-                 dojio::BoxPtr<detail::ReplyCallback>{});
-    } catch (...) {
-      slot.reply(Response::make(Status::InternalServerError, "internal server error", {}, resource_),
-                 dojio::BoxPtr<detail::ReplyCallback>{});
-    }
-  }
-
-  AsyncRequestHandler handler_;
-  std::pmr::memory_resource* resource_;
-};
-
-/// BoxPtr-allocated model of the legacy synchronous handler.
-dojio::BoxPtr<detail::RequestHandlerBase> make_sync_handler(RequestHandler handler,
-                                                            std::pmr::memory_resource* resource) {
-  std::pmr::polymorphic_allocator<SyncHandlerModel> allocator{resource};
-  return dojio::BoxPtr<SyncHandlerModel>::make_with_allocator(allocator, std::move(handler), resource);
-}
-
-/// BoxPtr-allocated model of the legacy deferred handler.
-dojio::BoxPtr<detail::RequestHandlerBase> make_async_handler(AsyncRequestHandler handler,
-                                                             std::pmr::memory_resource* resource) {
-  std::pmr::polymorphic_allocator<AsyncHandlerModel> allocator{resource};
-  return dojio::BoxPtr<AsyncHandlerModel>::make_with_allocator(allocator, std::move(handler), resource);
-}
-
-} // namespace
-
 HttpServer::HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, ServerOptions options)
     : core_(dojio::SharedValue<Core>::make_with_allocator(std::pmr::new_delete_resource(), reactor, endpoint,
                                                           dojio::BoxPtr<detail::RequestHandlerBase>{},
-                                                          std::move(options))) {
-  owner_ = true;
-}
-
-HttpServer::HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, RequestHandler handler,
-                       ServerOptions options)
-    : core_(dojio::SharedValue<Core>::make_with_allocator(std::pmr::new_delete_resource(), reactor, endpoint,
-                                                          make_sync_handler(std::move(handler), options.resource),
-                                                          std::move(options))) {
-  owner_ = true;
-}
-
-HttpServer::HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, AsyncRequestHandler handler,
-                       ServerOptions options)
-    : core_(dojio::SharedValue<Core>::make_with_allocator(std::pmr::new_delete_resource(), reactor, endpoint,
-                                                          make_async_handler(std::move(handler), options.resource),
                                                           std::move(options))) {
   owner_ = true;
 }
@@ -1013,11 +988,7 @@ bool HttpServer::start() {
                                 std::pmr::new_delete_resource(),
                                 [ok](dojio::RingEngine&, dojio::Result<void> r) { *ok = r.has_value(); }));
   core_->reactor_.process(dojio::RingEngine::ProcessMode::Batch);
-  const bool success = *ok;
-  if (success) {
-    core_->arm_accept(core_);
-  }
-  return success;
+  return *ok;
 }
 
 std::uint16_t HttpServer::port() const { return core_->port_; }

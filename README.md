@@ -1,5 +1,5 @@
 <p align="center">
-  Kiwaii - Asynchronous HTTP/1.1 server and client built on the dojio io_uring runtime
+  Kiwaii - Modern Asynchronous Web toolkit for C++
 </p>
 
 [![gcc](https://img.shields.io/github/check-runs/adevress/kiwaii/master?nameFilter=gcc%20build%20%2B%20tests%20%2B%20benches&label=gcc)](https://github.com/adevress/kiwaii/actions/workflows/ci.yml)
@@ -10,58 +10,19 @@
 
 ## Summary
 
-`Kiwaii` is an asynchronous HTTP/1.1 server and client library for Modern C++,
-built on top of the [dojio](https://github.com/adevress/dojio) `io_uring`
-runtime. It follows dojio's *value based*, *share-nothing* design: every
-connection lives on a single-threaded ring and no locks are taken on the hot
-path.
+`Kiwaii`is a toolkit for Asynchronous Web operations in C++:
 
 Kiwaii provides:
 
 - An asynchronous HTTP/1.1 server (pipelining, chunked transfer encoding,
   multipart) with a fast segment-trie router.
 - An asynchronous HTTP/1.1 client with HTTPS support through OpenSSL.
-- An asynchronous DNS resolver parsing `resolv.conf`.
+- An asynchronous DNS resolver in the spirit of [c-ares](https://c-ares.org/)
+
+
 - Content codings (`gzip` / `deflate`) backed by zlib.
 
-## Operation API
 
-Every asynchronous action follows dojio's operation model. A `prepare_*`
-function builds a value operation, and a free `submit(engine, operation,
-callback)` drives it; the callback is invoked as `callback(dojio::RingEngine&,
-dojio::Result<Object>)`:
-
-```cpp
-// client: connect then send a request, all without blocking
-submit(engine, http::prepare_tcp_stream(dojio::Ipv4Endpoint::loopback(port)),
-       [&](dojio::RingEngine& ring, dojio::Result<http::ClientConnection> connected) {
-         submit(ring, *connected, http::prepare_request(http::make_request(http::Method::Get, url)),
-                [](dojio::RingEngine&, dojio::Result<http::Response> response) { /* ... */ });
-       });
-
-// server: listen, then dispatch through the router
-http::Router router;
-router.add(http::Method::Get, "/users/{{id}}",
-           [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&,
-              const http::RouteParams& params) {
-             submit(ring, slot, http::prepare_reply(http::Response::make(http::Status::Ok, params.get("id"))),
-                    [](dojio::RingEngine&, dojio::Result<void>) {});
-           });
-submit(engine, http::prepare_listen(dojio::Ipv4Endpoint::loopback(0)),
-       [&](dojio::RingEngine& ring, dojio::Result<http::HttpServer> listener) {
-         submit(ring, *listener, http::prepare_accept(router_dispatch), [](dojio::RingEngine&, dojio::Result<void>) {});
-       });
-```
-
-Shared connection state is held in a `dojio::SharedValue` session handle
-(`ClientConnection` / `HttpServer` / `ResponseSlot` / `dns::Resolver`); the
-operation API never uses `std::function`, `std::shared_ptr` or a blocking call
-for its own callbacks (the only remaining `std::function` on the request path is
-the optional `ServerOptions::body_limit` policy hook).
-The server parses every request out of a `dojio::RegisteredBuffer` borrowed from
-a `dojio::RegisteredMemoryPool`, so the hot path performs no per-request
-allocation for request parsing. The legacy object-oriented classes
-(`HttpClient`, `HttpServer`, `Resolver`) remain available as thin adapters.
 
 ## Requirements
 

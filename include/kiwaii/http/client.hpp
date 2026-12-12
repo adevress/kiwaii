@@ -19,9 +19,9 @@
 ///
 /// NOT THREAD SAFE (the reactor is not): one connection per reactor thread.
 
+#include <bitset>
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <memory_resource>
 #include <string>
 #include <utility>
@@ -43,6 +43,13 @@ namespace kiwaii::http {
 
 /// Tunables of a client connection.
 struct ClientOptions {
+  /// Flag bit positions packed in a std::bitset (no multiple bool members).
+  static constexpr std::size_t k_compression = 0;
+  static constexpr std::size_t k_tls = 1;
+  static constexpr std::size_t k_verify_peer = 2;
+  static constexpr std::size_t k_tcp_nodelay = 3;
+  using Flags = std::bitset<4>;
+
   /// Maximum accepted size of one response head (status-line + header fields).
   /// Default 64 KiB.
   std::uint64_t max_header_size = 64 * 1024;
@@ -50,9 +57,6 @@ struct ClientOptions {
   /// decompressed bodies. Default 16 MiB: an unbounded default would let a
   /// server (or a gzip bomb) grow the client buffer without bound.
   std::uint64_t max_body_size = 16 * 1024 * 1024;
-  /// Advertise "Accept-Encoding: gzip, deflate" and transparently decode
-  /// gzip/deflate responses.
-  bool compression = true;
   /// Connect and inactivity timeout; on expiry pending requests fail with
   /// IoError{-ETIMEDOUT} and the connection is closed.
   std::chrono::milliseconds timeout{30000};
@@ -60,21 +64,35 @@ struct ClientOptions {
   std::string user_agent = "kiwaii-http-client/0.1";
   /// Size of the read buffer.
   std::uint32_t read_buffer_size = 16 * 1024;
-  /// Connect with TLS (https). The peer certificate is verified against the
-  /// system trust store and server_name.
-  bool tls = false;
   /// Server name sent as SNI and checked against the certificate host names.
   /// Required when tls is true.
   std::string server_name;
   /// PEM CA bundle used as the TLS trust anchor; empty uses the system store.
   std::string ca_file;
-  /// Verify the TLS peer certificate against the trust store and server_name.
-  /// Set to false to accept any certificate, including a self-signed one
-  /// (curl -k / --insecure). Default true.
-  bool verify_peer = true;
   /// Memory resource backing the parsed response fields (status line, headers,
   /// body). Defaults to the process default resource.
   std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  /// Packed option flags; compression, peer verification and TCP_NODELAY are on
+  /// by default.
+  Flags flags{(1ULL << k_compression) | (1ULL << k_verify_peer) | (1ULL << k_tcp_nodelay)};
+
+  /// Advertise "Accept-Encoding: gzip, deflate" and transparently decode
+  /// gzip/deflate responses.
+  [[nodiscard]] bool compression() const noexcept { return flags.test(k_compression); }
+  void set_compression(bool value) noexcept { flags.set(k_compression, value); }
+  /// Connect with TLS (https). The peer certificate is verified against the
+  /// system trust store and server_name.
+  [[nodiscard]] bool tls() const noexcept { return flags.test(k_tls); }
+  void set_tls(bool value) noexcept { flags.set(k_tls, value); }
+  /// Verify the TLS peer certificate against the trust store and server_name.
+  /// Set to false to accept any certificate, including a self-signed one
+  /// (curl -k / --insecure). Default true.
+  [[nodiscard]] bool verify_peer() const noexcept { return flags.test(k_verify_peer); }
+  void set_verify_peer(bool value) noexcept { flags.set(k_verify_peer, value); }
+  /// Disable Nagle's algorithm (TCP_NODELAY) on the connection. On by default:
+  /// Nagle + delayed ACK adds ~40 ms stalls to small HTTP requests.
+  [[nodiscard]] bool tcp_nodelay() const noexcept { return flags.test(k_tcp_nodelay); }
+  void set_tcp_nodelay(bool value) noexcept { flags.set(k_tcp_nodelay, value); }
 };
 
 namespace detail {
@@ -89,16 +107,11 @@ using ResponseCallback = kiwaii::detail::Callback<dojio::Result<Response>>;
 /// Asynchronous HTTP/1.1 client connection on top of a dojio::RingEngine.
 ///
 /// The class is both the session handle of the operation API (alias
-/// ClientConnection) and the legacy object-oriented API. Internally every
-/// callback is a dojio::BoxPtr-allocated concrete lambda (dojio rule #4): the
-/// legacy std::function overloads only adapt the type-erased entry points.
+/// ClientConnection) and a directly usable connection object. Every callback is
+/// a dojio::BoxPtr-allocated concrete lambda (dojio rule #4): the class never
+/// uses std::function.
 class HttpClient {
 public:
-  /// Legacy type-erased callbacks (deprecated: prefer the submit() free
-  /// functions, which take a concrete lambda).
-  using ConnectCallback = std::function<void(dojio::Result<void>)>;
-  using RequestCallback = std::function<void(dojio::Result<Response>)>;
-
   explicit HttpClient(dojio::RingEngine& reactor, ClientOptions options = {});
   ~HttpClient();
 
@@ -121,10 +134,6 @@ public:
   /// Content-Length defaults are filled in when absent. The callback fires
   /// with the response (Content-Encoding decoded when negotiated), in order.
   dojio::OperationId request(Request request, dojio::BoxPtr<detail::ResponseCallback> callback) const;
-
-  /// Legacy overloads (deprecated: use the BoxPtr overloads or submit()).
-  void connect(dojio::Ipv4Endpoint endpoint, ConnectCallback callback);
-  void request(Request request, RequestCallback callback);
 
   /// True between a successful connect and close().
   [[nodiscard]] bool is_open() const;
