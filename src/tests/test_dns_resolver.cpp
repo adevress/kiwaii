@@ -216,9 +216,9 @@ std::unique_ptr<dojio::RingEngine> make_engine() {
                                "test: ring engine");
 }
 
-dns::ResolverOptions loopback_options(std::uint16_t port,
-                                      std::chrono::milliseconds timeout = std::chrono::milliseconds{500}) {
-  dns::ResolverOptions options;
+dns::ResolverCacheOptions loopback_options(std::uint16_t port,
+                                           std::chrono::milliseconds timeout = std::chrono::milliseconds{500}) {
+  dns::ResolverCacheOptions options;
   options.nameservers = {dojio::Ipv4Endpoint::loopback(port)};
   options.timeout = timeout;
   options.attempts = 1;
@@ -239,25 +239,22 @@ std::optional<std::string> query_name(const std::vector<std::uint8_t>& query) {
   return *name;
 }
 
-/// Adapts a void(Result) test callback to the operation-API signature and
-/// submits a resolve (the library API is BoxPtr-based, dojio rule #4).
+/// Submits a resolve through the cache and adapts the 2-argument test callback
+/// to the operation-API signature callback(engine, result, cache).
 template <class Callback>
-dojio::OperationId resolve_async(dns::Resolver& resolver, std::string_view name, dns::RecordType type,
-                                 Callback callback) {
-  return resolver.resolve(name, type,
-                          kiwaii::detail::make_callback<dojio::Result<std::vector<dns::ResourceRecord>>>(
-                              std::pmr::get_default_resource(),
-                              [callback = std::move(callback)](
-                                  dojio::RingEngine&, dojio::Result<std::vector<dns::ResourceRecord>> result) mutable {
-                                callback(std::move(result));
-                              }));
+dojio::OperationId resolve_async(const dns::ResolverCache& cache, dojio::RingEngine& engine, std::string_view name,
+                                 dns::RecordType type, Callback callback) {
+  return submit(engine, dns::prepare_dns_request(type, name), cache,
+                [callback = std::move(callback)](dojio::RingEngine&,
+                                                 dojio::Result<std::vector<dns::ResourceRecord>> result,
+                                                 dns::ResolverCache) mutable { callback(std::move(result)); });
 }
 
 /// Resolves name on the ring and returns the callback result.
 std::optional<dojio::Result<std::vector<dns::ResourceRecord>>>
-run_resolve(dns::Resolver& resolver, dojio::RingEngine& engine, std::string_view name, dns::RecordType type) {
+run_resolve(const dns::ResolverCache& cache, dojio::RingEngine& engine, std::string_view name, dns::RecordType type) {
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolve_async(resolver, name, type,
+  resolve_async(cache, engine, name, type,
                 [result_ptr = &result, engine_ptr = &engine](dojio::Result<std::vector<dns::ResourceRecord>> r) {
                   *result_ptr = std::move(r);
                   engine_ptr->request_stop();
@@ -290,11 +287,11 @@ TEST_CASE("dns resolver: resolves an A record over UDP") {
   RawUdpDnsServer server{[](const std::vector<std::uint8_t>& query) { return a_response(query, 0x5DB8D822u); }};
   server.start();
   auto engine = make_engine();
-  auto resolver = dns::Resolver::create(*engine, loopback_options(server.port));
-  REQUIRE(resolver.has_value());
+  auto resolver = dns::ResolverCache::make(loopback_options(server.port));
+  CHECK(resolver.valid());
 
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolve_async(*resolver, "example.com", dns::RecordType::A,
+  resolve_async(resolver, *engine, "example.com", dns::RecordType::A,
                 [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
                   *result_ptr = std::move(r);
                   engine_ptr->request_stop();
@@ -316,11 +313,11 @@ TEST_CASE("dns resolver: falls back to TCP when the UDP response is truncated") 
   udp.start(tcp.port);
 
   auto engine = make_engine();
-  auto resolver = dns::Resolver::create(*engine, loopback_options(tcp.port));
-  REQUIRE(resolver.has_value());
+  auto resolver = dns::ResolverCache::make(loopback_options(tcp.port));
+  CHECK(resolver.valid());
 
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolve_async(*resolver, "example.com", dns::RecordType::A,
+  resolve_async(resolver, *engine, "example.com", dns::RecordType::A,
                 [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
                   *result_ptr = std::move(r);
                   engine_ptr->request_stop();
@@ -339,11 +336,11 @@ TEST_CASE("dns resolver: a silent server yields a timeout error") {
   RawUdpDnsServer server{[](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; }};
   server.start();
   auto engine = make_engine();
-  auto resolver = dns::Resolver::create(*engine, loopback_options(server.port, std::chrono::milliseconds{100}));
-  REQUIRE(resolver.has_value());
+  auto resolver = dns::ResolverCache::make(loopback_options(server.port, std::chrono::milliseconds{100}));
+  CHECK(resolver.valid());
 
   std::optional<dojio::Result<std::vector<dns::ResourceRecord>>> result;
-  resolve_async(*resolver, "example.com", dns::RecordType::A,
+  resolve_async(resolver, *engine, "example.com", dns::RecordType::A,
                 [result_ptr = &result, engine_ptr = engine.get()](dojio::Result<std::vector<dns::ResourceRecord>> r) {
                   *result_ptr = std::move(r);
                   engine_ptr->request_stop();
@@ -378,10 +375,10 @@ TEST_CASE("dns resolver: an absolute multi-label name is tried before search dom
   auto options = loopback_options(server.port);
   options.search = {"corp.example"};
   options.ndots = 1;
-  auto resolver = dns::Resolver::create(*engine, options);
-  REQUIRE(resolver.has_value());
+  auto resolver = dns::ResolverCache::make(options);
+  CHECK(resolver.valid());
 
-  const auto result = run_resolve(*resolver, *engine, "example.com", dns::RecordType::A);
+  const auto result = run_resolve(resolver, *engine, "example.com", dns::RecordType::A);
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1U);
@@ -412,10 +409,10 @@ TEST_CASE("dns resolver: ndots defers the absolute name behind the search list")
   auto options = loopback_options(server.port);
   options.search = {"corp.example"};
   options.ndots = 2; // "example.com" has one dot, below the threshold
-  auto resolver = dns::Resolver::create(*engine, options);
-  REQUIRE(resolver.has_value());
+  auto resolver = dns::ResolverCache::make(options);
+  CHECK(resolver.valid());
 
-  const auto result = run_resolve(*resolver, *engine, "example.com", dns::RecordType::A);
+  const auto result = run_resolve(resolver, *engine, "example.com", dns::RecordType::A);
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1U);
@@ -445,10 +442,10 @@ TEST_CASE("dns resolver: a trailing dot disables search domains") {
   auto options = loopback_options(server.port);
   options.search = {"corp.example"};
   options.ndots = 5; // must be ignored: the name is already fully qualified
-  auto resolver = dns::Resolver::create(*engine, options);
-  REQUIRE(resolver.has_value());
+  auto resolver = dns::ResolverCache::make(options);
+  CHECK(resolver.valid());
 
-  const auto result = run_resolve(*resolver, *engine, "example.com.", dns::RecordType::A);
+  const auto result = run_resolve(resolver, *engine, "example.com.", dns::RecordType::A);
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1U);
@@ -458,5 +455,31 @@ TEST_CASE("dns resolver: a trailing dot disables search domains") {
     REQUIRE(asked.size() == 1U);
     CHECK(asked.front() == "example.com");
   }
+  server.stop();
+}
+
+TEST_CASE("dns resolver: a cached answer is served without a second query") {
+  std::atomic<std::uint64_t> queries{0};
+  RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
+    queries.fetch_add(1);
+    return a_response(query, 0x01020304u);
+  }};
+  server.start();
+
+  auto engine = make_engine();
+  auto cache = dns::ResolverCache::make(loopback_options(server.port));
+  CHECK(cache.valid());
+
+  const auto first = run_resolve(cache, *engine, "example.com", dns::RecordType::A);
+  REQUIRE(first.has_value());
+  REQUIRE(first->has_value());
+  CHECK(dns::ipv4_to_string(first->value()[0].ipv4) == "1.2.3.4");
+
+  // the second resolve is a cache hit: no new query reaches the server
+  const auto second = run_resolve(cache, *engine, "example.com", dns::RecordType::A);
+  REQUIRE(second.has_value());
+  REQUIRE(second->has_value());
+  CHECK(dns::ipv4_to_string(second->value()[0].ipv4) == "1.2.3.4");
+  CHECK(queries.load() == 1U);
   server.stop();
 }

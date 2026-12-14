@@ -72,8 +72,8 @@ TEST_CASE("parser: chunked body with extensions and trailers") {
   r = parser.feed(r.rest);
   CHECK(r.step == http::RequestParser::Step::Message);
   CHECK(parser.request().body == "hello world");
-  CHECK(parser.request().header("x-trailer").has_value());
-  CHECK(*parser.request().header("x-trailer") == "yes");
+  CHECK(parser.request().trailers.contains("x-trailer"));
+  CHECK(*parser.request().trailers.get("x-trailer") == "yes");
 }
 
 TEST_CASE("parser: chunked body fed byte by byte") {
@@ -160,7 +160,8 @@ TEST_CASE("parser: errors") {
   }
   SUBCASE("duplicated Host on HTTP/1.1") {
     http::RequestParser parser{k_default_max_header};
-    CHECK(parser.feed("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").error == http::ParseError::MissingHost);
+    // a duplicated field name is rejected when the header reader is built
+    CHECK(parser.feed("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").error == http::ParseError::BadHeader);
   }
   SUBCASE("Host optional on HTTP/1.0") {
     http::RequestParser parser{k_default_max_header};
@@ -189,8 +190,9 @@ TEST_CASE("parser: errors") {
     CHECK(parser.feed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n").error ==
           http::ParseError::BadContentLength);
     http::RequestParser p2{k_default_max_header};
+    // duplicated Content-Length fields are rejected as a duplicate field name
     CHECK(p2.feed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n").error ==
-          http::ParseError::BadContentLength);
+          http::ParseError::BadHeader);
   }
   SUBCASE("identical Content-Length list is accepted") {
     http::RequestParser parser{k_default_max_header};

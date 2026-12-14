@@ -365,16 +365,29 @@ bool Request::expect_continue() const {
   return false;
 }
 
-Response Response::make(Status status, std::string_view body, std::string_view content_type,
-                        std::pmr::memory_resource* resource) {
-  Response res{resource};
+ServerResponse ServerResponse::make(Status status, std::string_view body, std::string_view content_type,
+                                    std::pmr::memory_resource* resource) {
+  ServerResponse res{resource};
   res.status = status;
   res.headers.set("content-type", content_type);
   res.body.assign(body.data(), body.size());
   return res;
 }
 
-std::string serialize_request(const Request& request) {
+bool ClientRequest::expect_continue() const {
+  const auto expect = header("expect");
+  if (!expect.has_value()) {
+    return false;
+  }
+  for (const auto token : split_tokens(*expect)) {
+    if (iequals_token(token, "100-continue")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string serialize_request(const ClientRequest& request) {
   std::string out;
   out.reserve(request.body.size() + 256);
   out += to_string(request.method);

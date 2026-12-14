@@ -5,6 +5,16 @@
 
 namespace http = kiwaii::http;
 
+namespace {
+
+/// Parses a header blob into a reader (the received-message header type).
+http::HeadersReader reader_from(std::string_view blob) {
+  auto reader = http::HeadersReader::create(std::pmr::string{blob});
+  return std::move(*reader);
+}
+
+} // namespace
+
 TEST_CASE("version to_string") {
   CHECK(http::to_string(http::Version::Http11) == "HTTP/1.1");
   CHECK(http::to_string(http::Version::Http10) == "HTTP/1.0");
@@ -46,26 +56,26 @@ TEST_CASE("request path/query/content_length helpers") {
   req.target = "/only-path";
   CHECK(req.path() == "/only-path");
   CHECK(req.query().empty());
-  req.headers.set("Content-Length", "42");
+  req.headers = reader_from("Content-Length: 42\r\n");
   CHECK(req.content_length() == 42);
-  req.headers.set("content-length", "abc");
+  req.headers = reader_from("content-length: abc\r\n");
   CHECK_FALSE(req.content_length().has_value());
-  req.headers.erase("content-length");
+  req.headers = reader_from("");
   CHECK_FALSE(req.content_length().has_value());
 }
 
 TEST_CASE("request chunked/expect_continue detection") {
   http::Request req;
   CHECK_FALSE(req.chunked());
-  req.headers.set("Transfer-Encoding", "chunked");
+  req.headers = reader_from("Transfer-Encoding: chunked\r\n");
   CHECK(req.chunked());
   CHECK_FALSE(req.expect_continue());
-  req.headers.set("Expect", "100-Continue");
+  req.headers = reader_from("Transfer-Encoding: chunked\r\nExpect: 100-Continue\r\n");
   CHECK(req.expect_continue());
 }
 
 TEST_CASE("serialize_request adds Content-Length when no framing header is set") {
-  http::Request req;
+  http::ClientRequest req;
   req.method = http::Method::Post;
   req.target = "/submit";
   req.body = "hello";
@@ -74,7 +84,7 @@ TEST_CASE("serialize_request adds Content-Length when no framing header is set")
 }
 
 TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
-  http::Request req;
+  http::ClientRequest req;
   req.method = http::Method::Get;
   req.target = "/";
   req.headers.set("Host", "example.com");
@@ -87,7 +97,7 @@ TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
 }
 
 TEST_CASE("serialize_request with chunked transfer encoding") {
-  http::Request req;
+  http::ClientRequest req;
   req.method = http::Method::Post;
   req.target = "/chunked";
   req.headers.set("Transfer-Encoding", "chunked");
@@ -96,8 +106,8 @@ TEST_CASE("serialize_request with chunked transfer encoding") {
   CHECK(wire == "POST /chunked HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n");
 }
 
-TEST_CASE("Response::make sets status, body and content type") {
-  auto res = http::Response::make(http::Status::NotFound, "nope", "text/plain");
+TEST_CASE("ServerResponse::make sets status, body and content type") {
+  auto res = http::ServerResponse::make(http::Status::NotFound, "nope", "text/plain");
   CHECK(http::value(res.status) == 404);
   CHECK(res.body == "nope");
   CHECK(*res.header("content-type") == "text/plain");

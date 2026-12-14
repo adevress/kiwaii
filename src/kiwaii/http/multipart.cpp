@@ -87,7 +87,7 @@ namespace {
 
 /// Extracts a parameter from a Content-Disposition value (returned by value:
 /// the parsed parameters are local to this call).
-[[nodiscard]] std::optional<std::string> disposition_param(const Headers& headers, std::string_view param) {
+[[nodiscard]] std::optional<std::string> disposition_param(const HeadersWriter& headers, std::string_view param) {
   const auto cd = headers.get("content-disposition");
   if (!cd.has_value()) {
     return std::nullopt;

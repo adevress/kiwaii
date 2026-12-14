@@ -63,7 +63,7 @@ void append_allow(const detail::RouteNode& node, std::string& out) {
 /// Sends a minimal status response on slot, optionally with an Allow header.
 void send_status(dojio::RingEngine& engine, ResponseSlot slot, Status status, std::string_view body,
                  std::pmr::memory_resource* resource, std::string_view allow = {}) {
-  Response response = Response::make(status, body, "text/plain; charset=utf-8", resource);
+  ServerResponse response = ServerResponse::make(status, body, "text/plain; charset=utf-8", resource);
   if (!allow.empty()) {
     response.headers.set("allow", allow);
   }

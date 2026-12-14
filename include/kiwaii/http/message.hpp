@@ -1,7 +1,10 @@
 #pragma once
 
-/// Core HTTP/1.1 message types: Version, Status, Request, Response, and the
-/// helpers that derive message semantics (keep-alive, framing, serialization).
+/// Core HTTP/1.1 message types: Version, Status, the received messages
+/// (Request / Response) whose header sections are parsed into a HeadersReader,
+/// the messages being sent (ClientRequest / ServerResponse) whose header
+/// sections are built with a HeadersWriter, and the helpers that derive message
+/// semantics (keep-alive, framing, serialization).
 
 #include <cstdint>
 #include <memory_resource>
@@ -141,21 +144,20 @@ enum class Method : std::uint8_t {
 /// "keep-alive" is present.
 [[nodiscard]] bool keep_alive_for(Version version, std::string_view connection_header);
 
-/// An HTTP request message.
-///
-/// Every dynamically allocated field (the target, the header fields and the
-/// body) is a std::pmr container, so a caller can route all of them to its own
-/// arena by constructing the request with a memory resource.
+/// An HTTP request received by a server: its header section is parsed into a
+/// HeadersReader, its body is a std::pmr string.
 struct Request {
   Method method = Method::Get;
   std::pmr::string target; // request-target, origin-form ("/path?query")
   Version version = Version::Http11;
-  Headers headers;
+  HeadersReader headers;
+  /// Trailer fields of a chunked body (empty otherwise).
+  HeadersReader trailers;
   std::pmr::string body;
 
   Request() = default;
   /// Constructs an empty request whose fields are allocated with resource.
-  explicit Request(std::pmr::memory_resource* resource) : target(resource), headers(resource), body(resource) {}
+  explicit Request(std::pmr::memory_resource* resource) : target(resource), body(resource) {}
 
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
@@ -173,35 +175,72 @@ struct Request {
   [[nodiscard]] bool expect_continue() const;
 };
 
-/// An HTTP response message.
-///
-/// Like Request, every dynamically allocated field is a std::pmr container.
+/// An HTTP response received by a client: its header section is parsed into a
+/// HeadersReader, its body is a std::pmr string.
 struct Response {
   Status status = Status::Ok;
   Version version = Version::Http11;
-  Headers headers;
+  HeadersReader headers;
+  /// Trailer fields of a chunked body (empty otherwise).
+  HeadersReader trailers;
   std::pmr::string body;
 
   Response() = default;
   /// Constructs an empty response whose fields are allocated with resource.
-  explicit Response(std::pmr::memory_resource* resource) : headers(resource), body(resource) {}
+  explicit Response(std::pmr::memory_resource* resource) : body(resource) {}
 
-  /// Builds a simple response with the given status and body (and a Content-Type).
-  static Response make(Status status, std::string_view body = {},
-                       std::string_view content_type = "text/plain; charset=utf-8",
-                       std::pmr::memory_resource* resource = std::pmr::get_default_resource());
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
   /// Keep-alive semantics of this response.
   [[nodiscard]] bool keep_alive() const { return keep_alive_for(version, header("connection").value_or("")); }
 };
 
-/// Serializes a request (request-line, header fields, body) to wire format.
+/// An HTTP request being sent by a client: its header section is built with a
+/// HeadersWriter and serialized by serialize_request().
+struct ClientRequest {
+  Method method = Method::Get;
+  std::pmr::string target;
+  Version version = Version::Http11;
+  HeadersWriter headers;
+  std::pmr::string body;
+
+  ClientRequest() = default;
+  /// Constructs an empty request whose fields are allocated with resource.
+  explicit ClientRequest(std::pmr::memory_resource* resource) : target(resource), headers(resource), body(resource) {}
+
+  /// First header value with the given name, if any.
+  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
+  /// True when the request carries "Expect: 100-continue".
+  [[nodiscard]] bool expect_continue() const;
+};
+
+/// An HTTP response being sent by a server: its header section is built with a
+/// HeadersWriter.
+struct ServerResponse {
+  Status status = Status::Ok;
+  Version version = Version::Http11;
+  HeadersWriter headers;
+  std::pmr::string body;
+
+  ServerResponse() = default;
+  /// Constructs an empty response whose fields are allocated with resource.
+  explicit ServerResponse(std::pmr::memory_resource* resource) : headers(resource), body(resource) {}
+
+  /// Builds a simple response with the given status and body (and a Content-Type).
+  static ServerResponse make(Status status, std::string_view body = {},
+                             std::string_view content_type = "text/plain; charset=utf-8",
+                             std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+  /// First header value with the given name, if any.
+  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
+};
+
+/// Serializes a client request (request-line, header fields, body) to wire
+/// format.
 ///
 /// A Content-Length field is added when neither Content-Length nor
 /// Transfer-Encoding is present; with Transfer-Encoding: chunked the body is
 /// sent with chunked framing.
-[[nodiscard]] std::string serialize_request(const Request& request);
+[[nodiscard]] std::string serialize_request(const ClientRequest& request);
 
 /// Current time as an IMF-fixdate (RFC 9110 section 5.6.7), e.g. "Sun, 06 Nov 1994 08:49:37 GMT".
 [[nodiscard]] std::string http_date_now();

@@ -182,14 +182,14 @@ void run_server(const Options& options) {
            submit(ring, *holder->server,
                   http::prepare_accept(
                       [session](dojio::RingEngine& inner, http::ResponseSlot slot, const http::Request& request) {
-                        http::Response response{session->resource()};
+                        http::ServerResponse response{session->resource()};
                         if (request.path() == "/quit") {
-                          response = http::Response::make(http::Status::Ok, "bye", "text/plain; charset=utf-8",
-                                                          session->resource());
+                          response = http::ServerResponse::make(http::Status::Ok, "bye", "text/plain; charset=utf-8",
+                                                                session->resource());
                           inner.request_stop();
                         } else {
-                          response = http::Response::make(http::Status::Ok, "pong", "text/plain; charset=utf-8",
-                                                          session->resource());
+                          response = http::ServerResponse::make(http::Status::Ok, "pong", "text/plain; charset=utf-8",
+                                                                session->resource());
                           response.headers.set("date", session->date);
                         }
                         submit(inner, slot, http::prepare_reply(std::move(response), session->resource()),
@@ -202,7 +202,7 @@ void run_server(const Options& options) {
   (**engine).process(dojio::RingEngine::ProcessMode::Forever);
 }
 
-/// Client-thread session: the request pool, the connection and the driver
+/// Client-thread session: the request pool, the session cache and the driver
 /// counters. Held in a SharedValue so every request callback captures it by
 /// value (dojio rule #1) and the pool outlives every callback that allocates
 /// from it.
@@ -212,7 +212,7 @@ struct ClientSession {
   enum class Phase : std::uint8_t { Running, Quitting, Done };
 
   std::pmr::unsynchronized_pool_resource pool;
-  std::optional<http::ClientConnection> connection;
+  kiwaii::client::HttpSessionCache cache;
   http::Url ping;
   http::Url quit;
   std::uint64_t target = 0;
@@ -227,16 +227,18 @@ struct ClientSession {
 
   [[nodiscard]] std::pmr::memory_resource* resource() noexcept { return &pool; }
 
-  [[nodiscard]] http::Request make_request(const http::Url& url) {
-    return http::make_request(http::Method::Get, url, {}, "text/plain; charset=utf-8", resource());
+  [[nodiscard]] kiwaii::client::PreparedHttpRequest make_request(const http::Url& url) {
+    kiwaii::client::HttpRequestOptions options;
+    options.resource = resource();
+    return kiwaii::client::prepare_http_request(http::Method::Get, url, options);
   }
 
   /// Sends one last /quit request, then stops the engine on its response.
   void finish(const Ptr& self, dojio::RingEngine& ring) {
     self->phase = Phase::Quitting;
     self->end = std::chrono::steady_clock::now();
-    submit(ring, *self->connection, http::prepare_request(self->make_request(self->quit)),
-           [self](dojio::RingEngine& inner, dojio::Result<http::Response>) {
+    submit(ring, self->make_request(self->quit), self->cache,
+           [self](dojio::RingEngine& inner, dojio::Result<http::Response>, kiwaii::client::HttpSessionCache) {
              self->phase = Phase::Done;
              inner.request_stop();
            });
@@ -247,23 +249,24 @@ struct ClientSession {
   void fill(const Ptr& self, dojio::RingEngine& ring) {
     while (self->phase == Phase::Running && self->sent < self->target && self->sent - self->received < self->pipeline) {
       self->sent += 1;
-      submit(ring, *self->connection, http::prepare_request(self->make_request(self->ping)),
-             [self](dojio::RingEngine& inner, dojio::Result<http::Response> response) {
-               if (self->phase == Phase::Done) {
-                 return;
-               }
-               self->received += 1;
-               if (!response.has_value()) {
-                 self->phase = Phase::Done;
-                 inner.request_stop();
-                 return;
-               }
-               if (self->received >= self->target) {
-                 self->finish(self, inner);
-                 return;
-               }
-               self->fill(self, inner);
-             });
+      submit(
+          ring, self->make_request(self->ping), self->cache,
+          [self](dojio::RingEngine& inner, dojio::Result<http::Response> response, kiwaii::client::HttpSessionCache) {
+            if (self->phase == Phase::Done) {
+              return;
+            }
+            self->received += 1;
+            if (!response.has_value()) {
+              self->phase = Phase::Done;
+              inner.request_stop();
+              return;
+            }
+            if (self->received >= self->target) {
+              self->finish(self, inner);
+              return;
+            }
+            self->fill(self, inner);
+          });
     }
   }
 
@@ -280,31 +283,32 @@ struct ClientSession {
     self->batch_left = count;
     for (std::uint64_t i = 0; i < count; i += 1) {
       self->sent += 1;
-      submit(ring, *self->connection, http::prepare_request(self->make_request(self->ping)),
-             [self](dojio::RingEngine& inner, dojio::Result<http::Response> response) {
-               if (self->phase == Phase::Done) {
-                 return;
-               }
-               self->received += 1;
-               if (!response.has_value()) {
-                 self->phase = Phase::Done;
-                 inner.request_stop();
-                 return;
-               }
-               if (self->received >= self->target) {
-                 self->finish(self, inner);
-                 return;
-               }
-               self->batch_left -= 1;
-               if (self->batch_left == 0) {
-                 self->send_batch(self, inner);
-               }
-             });
+      submit(
+          ring, self->make_request(self->ping), self->cache,
+          [self](dojio::RingEngine& inner, dojio::Result<http::Response> response, kiwaii::client::HttpSessionCache) {
+            if (self->phase == Phase::Done) {
+              return;
+            }
+            self->received += 1;
+            if (!response.has_value()) {
+              self->phase = Phase::Done;
+              inner.request_stop();
+              return;
+            }
+            if (self->received >= self->target) {
+              self->finish(self, inner);
+              return;
+            }
+            self->batch_left -= 1;
+            if (self->batch_left == 0) {
+              self->send_batch(self, inner);
+            }
+          });
     }
   }
 };
 
-/// Client-thread entry point: one engine, one pipelined connection.
+/// Client-thread entry point: one engine, one pipelined session cache.
 void run_client(const Options& options) {
   while (!g_server_ready.load()) {
     std::this_thread::yield();
@@ -314,12 +318,9 @@ void run_client(const Options& options) {
     return; // the server failed to start
   }
 
-  auto engine = dojio::RingEngine::create(engine_options(options));
-  if (!engine.has_value()) {
-    fmt::print(stderr, "client: {}\n", engine.error().message);
-    return;
-  }
-
+  // the session (and its pool, the upstream of the cache) must outlive the
+  // engine: a pending reactor callback holds the last cache reference, so the
+  // engine is created in an inner scope and destroyed first
   auto session = ClientSession::Ptr::make_with_allocator(std::pmr::new_delete_resource());
   session->ping = ping_url(port);
   session->quit = session->ping;
@@ -328,28 +329,27 @@ void run_client(const Options& options) {
   session->pipeline = options.pipeline;
   session->batch = options.batch;
 
-  http::ClientOptions client_options;
+  kiwaii::client::SessionCacheOptions client_options;
   client_options.timeout = std::chrono::milliseconds{0}; // no per-request timer
-  client_options.set_compression(false);
+  client_options.compression = false;
   client_options.user_agent = "kiwaii-demo";
   client_options.resource = session->resource();
+  session->cache = kiwaii::client::HttpSessionCache::make(client_options);
 
-  submit(**engine, http::prepare_tcp_stream(dojio::Ipv4Endpoint::loopback(port), client_options),
-         [session](dojio::RingEngine& ring, dojio::Result<http::ClientConnection> connected) {
-           if (!connected.has_value()) {
-             fmt::print(stderr, "client: connect failed\n");
-             ring.request_stop();
-             return;
-           }
-           session->connection.emplace(std::move(*connected));
-           session->start = std::chrono::steady_clock::now();
-           if (session->batch > 0) {
-             session->send_batch(session, ring);
-           } else {
-             session->fill(session, ring);
-           }
-         });
-  (**engine).process(dojio::RingEngine::ProcessMode::Forever);
+  {
+    auto engine = dojio::RingEngine::create(engine_options(options));
+    if (!engine.has_value()) {
+      fmt::print(stderr, "client: {}\n", engine.error().message);
+      return;
+    }
+    session->start = std::chrono::steady_clock::now();
+    if (session->batch > 0) {
+      session->send_batch(session, **engine);
+    } else {
+      session->fill(session, **engine);
+    }
+    (**engine).process(dojio::RingEngine::ProcessMode::Forever);
+  }
 
   if (session->received != options.requests) {
     fmt::print(stderr, "client: only {} of {} responses received\n", session->received, options.requests);

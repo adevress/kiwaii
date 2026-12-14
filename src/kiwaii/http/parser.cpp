@@ -1,5 +1,6 @@
 #include <kiwaii/http/parser.hpp>
 
+#include <array>
 #include <charconv>
 #include <span>
 #include <vector>
@@ -118,7 +119,7 @@ bool is_field_value_char(char c) {
   return c == '\t' || c == ' ' || (u >= 0x21 && u <= 0x7E) || u >= 0x80;
 }
 
-ParseError parse_header_line(std::string_view line, Headers& headers) {
+ParseError parse_header_line(std::string_view line, HeadersWriter& headers) {
   // obs-fold (line starting with SP/HTAB) is rejected, as RFC 9112 section 5.2 allows
   if (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
     return ParseError::BadHeader;
@@ -143,8 +144,9 @@ ParseError parse_header_line(std::string_view line, Headers& headers) {
       return ParseError::BadHeader;
     }
   }
-  // append: the parser preserves repeated fields, they are meaningful on the wire
-  headers.append(std::string{name}, std::string{value});
+  // append: the parser preserves repeated fields so finalize() can reject the
+  // ambiguous duplicate (a HeadersReader would otherwise hide one of them)
+  headers.append(name, value);
   return ParseError::None;
 }
 
@@ -268,6 +270,23 @@ namespace {
 
 } // namespace
 
+namespace {
+
+/// Serializes the accumulated header fields and parses them back into a reader
+/// whose owned blob is allocated from result_resource (so it outlives the
+/// transient scratch the builder used).
+[[nodiscard]] dojio::Result<HeadersReader> finalize_reader(HeadersWriter& writer,
+                                                           std::pmr::memory_resource* result_resource) {
+  auto blob = writer.finalize();
+  if (!blob.has_value()) {
+    return tl::unexpected(blob.error());
+  }
+  std::pmr::string result_blob{*blob, result_resource};
+  return HeadersReader::create(std::move(result_blob));
+}
+
+} // namespace
+
 void BodyReader::start(Framing framing, std::uint64_t content_length) {
   framing_ = framing;
   remaining_ = content_length;
@@ -289,7 +308,7 @@ bool BodyReader::append(std::string_view chunk, std::uint64_t max_body_size, Par
 }
 
 BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std::uint64_t max_body_size,
-                                  ParseError& error, Headers* trailer_sink, std::uint64_t max_trailer_bytes) {
+                                  ParseError& error, HeadersWriter* trailer_sink, std::uint64_t max_trailer_bytes) {
   const std::uint64_t n = static_cast<std::uint64_t>(data.size());
   // a zero-length Content-Length body is complete without any input
   if (framing_ == Framing::ContentLength && remaining_ == 0) {
@@ -497,25 +516,21 @@ ParseError RequestParser::parse_request_line(std::string_view line) {
 
 ParseError RequestParser::validate_head() {
   // RFC 9112 section 3.2: an HTTP/1.1 request must carry exactly one Host field
-  if (request_.version == Version::Http11) {
-    const auto hosts = request_.headers.get_all("host");
-    if (hosts.size() != 1) {
-      return ParseError::MissingHost;
-    }
+  // (a duplicated Host is rejected earlier, when the head is parsed)
+  if (request_.version == Version::Http11 && !request_.headers.contains("host")) {
+    return ParseError::MissingHost;
   }
   // message framing (RFC 9112 section 6)
-  const auto te_values = request_.headers.get_all("transfer-encoding");
-  const auto cl_values = request_.headers.get_all("content-length");
-  if (!te_values.empty()) {
+  const auto te_value = request_.headers.get("transfer-encoding");
+  const auto cl_value = request_.headers.get("content-length");
+  if (te_value.has_value()) {
     // Transfer-Encoding and Content-Length together: reject (request smuggling, RFC 9112 section 6.3)
-    if (!cl_values.empty()) {
+    if (cl_value.has_value()) {
       return ParseError::ConflictingFraming;
     }
     std::vector<std::string_view> codings;
-    for (const auto& te : te_values) {
-      for (const auto& c : detail::split_commas(te)) {
-        codings.push_back(c);
-      }
+    for (const auto& c : detail::split_commas(*te_value)) {
+      codings.push_back(c);
     }
     if (codings.empty() || codings.back().empty()) {
       return ParseError::BadHeader;
@@ -537,8 +552,9 @@ ParseError RequestParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::Chunked, 0);
     return ParseError::None;
   }
-  if (!cl_values.empty()) {
+  if (cl_value.has_value()) {
     std::uint64_t length = 0;
+    const std::array<std::string_view, 1> cl_values{*cl_value};
     const ParseError e = detail::parse_content_length_list(cl_values, length);
     if (e != ParseError::None) {
       return e;
@@ -550,6 +566,16 @@ ParseError RequestParser::validate_head() {
     return ParseError::None;
   }
   body_reader_.start(detail::BodyReader::Framing::None, 0);
+  return ParseError::None;
+}
+
+ParseError RequestParser::finish_trailers() {
+  auto reader = detail::finalize_reader(trailers_writer_, resource_);
+  if (!reader.has_value()) {
+    return ParseError::BadHeader;
+  }
+  request_.trailers = std::move(*reader);
+  trailers_writer_ = HeadersWriter{scratch_resource_};
   return ParseError::None;
 }
 
@@ -599,7 +625,7 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
           request_line_parsed_ = true;
         }
       } else {
-        e = detail::parse_header_line(line, request_.headers);
+        e = detail::parse_header_line(line, head_writer_);
       }
       if (e != ParseError::None) {
         out.step = Step::Error;
@@ -612,6 +638,18 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
       out.step = Step::NeedMore;
       out.rest = {};
       return out;
+    }
+    // turn the accumulated fields into the message's parsed header reader
+    {
+      auto reader = detail::finalize_reader(head_writer_, resource_);
+      if (!reader.has_value()) {
+        out.step = Step::Error;
+        out.error = ParseError::BadHeader;
+        out.rest = {};
+        return out;
+      }
+      request_.headers = std::move(*reader);
+      head_writer_ = HeadersWriter{scratch_resource_};
     }
     const ParseError e = validate_head();
     if (e != ParseError::None) {
@@ -633,7 +671,7 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
   }
   // state_ == State::Body
   ParseError error = ParseError::None;
-  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &request_.headers, max_header_size_);
+  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &trailers_writer_, max_header_size_);
   out.rest = data.substr(static_cast<std::size_t>(pos));
   if (step == detail::BodyReader::Step::Error) {
     out.step = Step::Error;
@@ -642,6 +680,12 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
   }
   if (step == detail::BodyReader::Step::Complete) {
     request_.body = body_reader_.body();
+    const ParseError trailer_error = finish_trailers();
+    if (trailer_error != ParseError::None) {
+      out.step = Step::Error;
+      out.error = trailer_error;
+      return out;
+    }
     state_ = State::Done;
     out.step = Step::Message;
     return out;
@@ -653,10 +697,12 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
 void RequestParser::reset() {
   state_ = State::Head;
   max_body_size_ = initial_max_body_size_; // a per-request limit never leaks to the next request
-  request_ = Request{};
+  request_ = Request{resource_};
   body_reader_.start(detail::BodyReader::Framing::None, 0);
   head_size_ = 0;
   line_.clear();
+  head_writer_ = HeadersWriter{scratch_resource_};
+  trailers_writer_ = HeadersWriter{scratch_resource_};
   request_line_parsed_ = false;
 }
 
@@ -697,7 +743,6 @@ ParseError ResponseParser::parse_status_line(std::string_view line) {
   }
   response_.version = *version;
   response_.status = static_cast<Status>(static_cast<std::uint16_t>(code));
-  response_.headers.clear();
   // the reason phrase is not stored: kiwaii regenerates it from the status code
   return ParseError::None;
 }
@@ -710,14 +755,12 @@ ParseError ResponseParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::None, 0);
     return ParseError::None;
   }
-  const auto te_values = response_.headers.get_all("transfer-encoding");
-  if (!te_values.empty()) {
+  const auto te_value = response_.headers.get("transfer-encoding");
+  if (te_value.has_value()) {
     // Transfer-Encoding overrides Content-Length in a response (RFC 9112 section 6.3)
     std::vector<std::string_view> codings;
-    for (const auto& te : te_values) {
-      for (const auto& c : detail::split_commas(te)) {
-        codings.push_back(c);
-      }
+    for (const auto& c : detail::split_commas(*te_value)) {
+      codings.push_back(c);
     }
     if (codings.empty() || codings.back().empty()) {
       return ParseError::BadHeader;
@@ -737,9 +780,10 @@ ParseError ResponseParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::Chunked, 0);
     return ParseError::None;
   }
-  const auto cl_values = response_.headers.get_all("content-length");
-  if (!cl_values.empty()) {
+  const auto cl_value = response_.headers.get("content-length");
+  if (cl_value.has_value()) {
     std::uint64_t length = 0;
+    const std::array<std::string_view, 1> cl_values{*cl_value};
     const ParseError e = detail::parse_content_length_list(cl_values, length);
     if (e != ParseError::None) {
       return e;
@@ -756,12 +800,24 @@ ParseError ResponseParser::validate_head() {
 }
 
 void ResponseParser::reset_head() {
-  response_ = Response{};
+  response_ = Response{resource_};
   body_reader_.start(detail::BodyReader::Framing::None, 0);
   head_size_ = 0;
   line_.clear();
+  head_writer_ = HeadersWriter{scratch_resource_};
+  trailers_writer_ = HeadersWriter{scratch_resource_};
   flags_.reset(k_status_line_parsed);
   state_ = State::Head;
+}
+
+ParseError ResponseParser::finish_trailers() {
+  auto reader = detail::finalize_reader(trailers_writer_, resource_);
+  if (!reader.has_value()) {
+    return ParseError::BadHeader;
+  }
+  response_.trailers = std::move(*reader);
+  trailers_writer_ = HeadersWriter{scratch_resource_};
+  return ParseError::None;
 }
 
 ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
@@ -810,7 +866,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
           flags_.set(k_status_line_parsed);
         }
       } else {
-        e = detail::parse_header_line(line, response_.headers);
+        e = detail::parse_header_line(line, head_writer_);
       }
       if (e != ParseError::None) {
         out.step = Step::Error;
@@ -823,6 +879,18 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
       out.step = Step::NeedMore;
       out.rest = {};
       return out;
+    }
+    // turn the accumulated fields into the message's parsed header reader
+    {
+      auto reader = detail::finalize_reader(head_writer_, resource_);
+      if (!reader.has_value()) {
+        out.step = Step::Error;
+        out.error = ParseError::BadHeader;
+        out.rest = {};
+        return out;
+      }
+      response_.headers = std::move(*reader);
+      head_writer_ = HeadersWriter{scratch_resource_};
     }
     const ParseError e = validate_head();
     if (e != ParseError::None) {
@@ -838,6 +906,8 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
       out.step = Step::Interim;
       head_size_ = 0;
       line_.clear();
+      head_writer_ = HeadersWriter{scratch_resource_};
+      trailers_writer_ = HeadersWriter{scratch_resource_};
       flags_.reset(k_status_line_parsed);
       state_ = State::Head;
       return out;
@@ -853,7 +923,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
   }
   // state_ == State::Body
   ParseError error = ParseError::None;
-  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &response_.headers, max_header_size_);
+  const auto step = body_reader_.feed(data, pos, max_body_size_, error, &trailers_writer_, max_header_size_);
   out.rest = data.substr(static_cast<std::size_t>(pos));
   if (step == detail::BodyReader::Step::Error) {
     out.step = Step::Error;
@@ -862,6 +932,12 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
   }
   if (step == detail::BodyReader::Step::Complete) {
     response_.body = body_reader_.body();
+    const ParseError trailer_error = finish_trailers();
+    if (trailer_error != ParseError::None) {
+      out.step = Step::Error;
+      out.error = trailer_error;
+      return out;
+    }
     state_ = State::Done;
     out.step = Step::Message;
     return out;
@@ -882,6 +958,12 @@ ResponseParser::FeedResult ResponseParser::feed_eof() {
     const auto step = body_reader_.feed_eof(error);
     if (step == detail::BodyReader::Step::Complete) {
       response_.body = body_reader_.body();
+      const ParseError trailer_error = finish_trailers();
+      if (trailer_error != ParseError::None) {
+        out.step = Step::Error;
+        out.error = trailer_error;
+        return out;
+      }
       state_ = State::Done;
       out.step = Step::Message;
       return out;

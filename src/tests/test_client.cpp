@@ -6,12 +6,14 @@
 #include <memory_resource>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <kiwaii/http/compression.hpp>
 
 #include "test_util.hpp"
 
 namespace http = kiwaii::http;
+namespace client = kiwaii::client;
 using kiwaii::test::RawServer;
 using kiwaii::test::RunningServer;
 
@@ -25,16 +27,28 @@ http::Url loopback_url(std::uint16_t port, std::string target) {
   return url;
 }
 
-/// Runs one client request against a raw server and returns the response result.
+/// Runs client requests against a raw/real server on one engine.
 struct ClientRun {
   std::unique_ptr<dojio::RingEngine> reactor;
+  client::HttpSessionCache cache = client::HttpSessionCache::make();
   std::optional<dojio::Result<http::Response>> result;
-  bool connected = false;
 
   ClientRun()
       : reactor(dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64}),
                                       "test: ring engine")) {}
 };
+
+/// Submits a GET and stores the result, stopping the engine on completion.
+void run_request(ClientRun& run, http::Method method, http::Url url, std::string body = {}) {
+  client::HttpRequestOptions options;
+  options.body = body;
+  options.content_type = "text/plain; charset=utf-8";
+  submit(*run.reactor, client::prepare_http_request(method, std::move(url), options), run.cache,
+         [run_ptr = &run](dojio::RingEngine& engine, dojio::Result<http::Response> r, client::HttpSessionCache) {
+           run_ptr->result = std::move(r);
+           engine.request_stop();
+         });
+}
 
 } // namespace
 
@@ -43,27 +57,16 @@ TEST_CASE("client: GET with a Content-Length response") {
   raw.start([](std::int32_t cfd) {
     kiwaii::test::read_http_request_raw(cfd);
     kiwaii::test::send_all_fd(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello");
-    // keep the connection open briefly; the test closes it
-    kiwaii::test::read_http_request_raw(cfd); // will fail/EOF when the client closes
+    kiwaii::test::read_http_request_raw(cfd); // blocks until the client closes
   });
   ClientRun run;
-  http::HttpClient client{*run.reactor};
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(raw.port),
-                        [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
-  kiwaii::test::request(client, http::make_request(http::Method::Get, loopback_url(raw.port, "/hello")),
-                        [run_ptr = &run](dojio::Result<http::Response> r) {
-                          run_ptr->result = std::move(r);
-                          run_ptr->reactor->request_stop();
-                        });
+  run_request(run, http::Method::Get, loopback_url(raw.port, "/hello"));
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
-  REQUIRE(run.connected);
   REQUIRE(run.result.has_value());
   REQUIRE(run.result->has_value());
   CHECK(http::value(run.result->value().status) == 200);
   CHECK(run.result->value().body == "hello");
   CHECK(*run.result->value().header("content-type") == "text/plain");
-  client.close();
-  run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
 }
 
 TEST_CASE("client: chunked response is decoded") {
@@ -75,20 +78,11 @@ TEST_CASE("client: chunked response is decoded") {
     kiwaii::test::read_http_request_raw(cfd);
   });
   ClientRun run;
-  http::HttpClient client{*run.reactor};
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(raw.port),
-                        [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
-  kiwaii::test::request(client, http::make_request(http::Method::Get, loopback_url(raw.port, "/")),
-                        [run_ptr = &run](dojio::Result<http::Response> r) {
-                          run_ptr->result = std::move(r);
-                          run_ptr->reactor->request_stop();
-                        });
+  run_request(run, http::Method::Get, loopback_url(raw.port, "/"));
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
   REQUIRE(run.result->has_value());
   CHECK(run.result->value().body == "hello world");
-  client.close();
-  run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
 }
 
 TEST_CASE("client: gzip response is transparently decoded") {
@@ -103,24 +97,13 @@ TEST_CASE("client: gzip response is transparently decoded") {
     kiwaii::test::send_all_fd(cfd, head + *gz);
     kiwaii::test::read_http_request_raw(cfd);
   });
-  ClientRun run;
-  http::HttpClient client{*run.reactor}; // compression on by default
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(raw.port),
-                        [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
-  kiwaii::test::request(client, http::make_request(http::Method::Get, loopback_url(raw.port, "/")),
-                        [run_ptr = &run](dojio::Result<http::Response> r) {
-                          run_ptr->result = std::move(r);
-                          run_ptr->reactor->request_stop();
-                        });
+  ClientRun run; // compression on by default
+  run_request(run, http::Method::Get, loopback_url(raw.port, "/"));
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
   REQUIRE(run.result->has_value());
-  // the body is a std::pmr::string: convert it explicitly, C++20 does not
-  // define operator== between strings with different allocators
   CHECK(std::string{run.result->value().body} == payload);
   CHECK_FALSE(run.result->value().headers.contains("content-encoding")); // decoded: header rewritten
-  client.close();
-  run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
 }
 
 TEST_CASE("client: read-until-close response completes at EOF") {
@@ -128,30 +111,19 @@ TEST_CASE("client: read-until-close response completes at EOF") {
   raw.start([](std::int32_t cfd) {
     kiwaii::test::read_http_request_raw(cfd);
     kiwaii::test::send_all_fd(cfd, "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nbody until close");
-    // handler returns -> raw server closes the fd
   });
   ClientRun run;
-  http::HttpClient client{*run.reactor};
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(raw.port),
-                        [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
-  kiwaii::test::request(client, http::make_request(http::Method::Get, loopback_url(raw.port, "/")),
-                        [run_ptr = &run](dojio::Result<http::Response> r) {
-                          run_ptr->result = std::move(r);
-                          run_ptr->reactor->request_stop();
-                        });
+  run_request(run, http::Method::Get, loopback_url(raw.port, "/"));
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
   REQUIRE(run.result->has_value());
   CHECK(http::value(run.result->value().status) == 200);
   CHECK(run.result->value().body == "body until close");
-  client.close();
-  run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
 }
 
 TEST_CASE("client: pipelined requests are answered in order") {
   RawServer raw;
   raw.start([](std::int32_t cfd) {
-    // read the three pipelined requests (one at a time), then answer in order
     kiwaii::test::RawRequestReader reader;
     std::string reqs;
     std::string one;
@@ -172,30 +144,25 @@ TEST_CASE("client: pipelined requests are answered in order") {
     reader.read_one(cfd, one); // block until the client closes
   });
   ClientRun run;
-  http::HttpClient client{*run.reactor};
   std::vector<std::string> bodies;
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(raw.port),
-                        [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
   for (int i = 0; i < 3; i += 1) {
-    kiwaii::test::request(client,
-                          http::make_request(http::Method::Get, loopback_url(raw.port, "/r" + std::to_string(i))),
-                          [bodies_ptr = &bodies, run_ptr = &run](dojio::Result<http::Response> r) {
-                            if (r.has_value()) {
-                              bodies_ptr->push_back(std::string{r->body});
-                            }
-                            if (bodies_ptr->size() == 3) {
-                              run_ptr->reactor->request_stop();
-                            }
-                          });
+    submit(
+        *run.reactor, client::prepare_http_request(http::Method::Get, loopback_url(raw.port, "/r" + std::to_string(i))),
+        run.cache,
+        [bodies_ptr = &bodies](dojio::RingEngine& engine, dojio::Result<http::Response> r, client::HttpSessionCache) {
+          if (r.has_value()) {
+            bodies_ptr->push_back(std::string{r->body});
+          }
+          if (bodies_ptr->size() == 3) {
+            engine.request_stop();
+          }
+        });
   }
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
-  REQUIRE(run.connected);
   REQUIRE(bodies.size() == 3);
   CHECK(bodies[0] == "resp0");
   CHECK(bodies[1] == "resp1");
   CHECK(bodies[2] == "resp2");
-  client.close();
-  run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
 }
 
 TEST_CASE("client: request defaults are sent on the wire") {
@@ -206,14 +173,7 @@ TEST_CASE("client: request defaults are sent on the wire") {
     kiwaii::test::send_all_fd(cfd, "HTTP/1.1 204 No Content\r\n\r\n");
   });
   ClientRun run;
-  http::HttpClient client{*run.reactor};
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(raw.port),
-                        [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
-  http::Request req = http::make_request(http::Method::Post, loopback_url(raw.port, "/submit?x=1"), "data");
-  kiwaii::test::request(client, std::move(req), [run_ptr = &run](dojio::Result<http::Response> r) {
-    run_ptr->result = std::move(r);
-    run_ptr->reactor->request_stop();
-  });
+  run_request(run, http::Method::Post, loopback_url(raw.port, "/submit?x=1"), "data");
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
   REQUIRE(run.result->has_value());
@@ -235,8 +195,6 @@ TEST_CASE("client: request defaults are sent on the wire") {
   CHECK(l.find("content-length: 4\r\n") != std::string::npos);
   CHECK(l.find("connection: keep-alive\r\n") != std::string::npos);
   CHECK(l.substr(l.size() - 4) == "data");
-  client.close();
-  run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
 }
 
 TEST_CASE("client: HEAD response has no body") {
@@ -247,21 +205,12 @@ TEST_CASE("client: HEAD response has no body") {
     kiwaii::test::read_http_request_raw(cfd);
   });
   ClientRun run;
-  http::HttpClient client{*run.reactor};
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(raw.port),
-                        [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
-  kiwaii::test::request(client, http::make_request(http::Method::Head, loopback_url(raw.port, "/hello")),
-                        [run_ptr = &run](dojio::Result<http::Response> r) {
-                          run_ptr->result = std::move(r);
-                          run_ptr->reactor->request_stop();
-                        });
+  run_request(run, http::Method::Head, loopback_url(raw.port, "/hello"));
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(run.result.has_value());
   REQUIRE(run.result->has_value());
   CHECK(run.result->value().body.empty());
   CHECK(*run.result->value().header("content-length") == "100");
-  client.close();
-  run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
 }
 
 TEST_CASE("client: request fails with ETIMEDOUT when the server never responds") {
@@ -270,47 +219,31 @@ TEST_CASE("client: request fails with ETIMEDOUT when the server never responds")
     kiwaii::test::read_http_request_raw(cfd);
     kiwaii::test::read_http_request_raw(cfd); // blocks until the client goes away
   });
-  ClientRun run;
-  kiwaii::http::ClientOptions options;
+  client::SessionCacheOptions options;
   options.timeout = std::chrono::milliseconds{300};
-  http::HttpClient client{*run.reactor, options};
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(raw.port),
-                        [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
-  kiwaii::test::request(client, http::make_request(http::Method::Get, loopback_url(raw.port, "/slow")),
-                        [run_ptr = &run](dojio::Result<http::Response> r) {
-                          run_ptr->result = std::move(r);
-                          run_ptr->reactor->request_stop();
-                        });
+  ClientRun run;
+  run.cache = client::HttpSessionCache::make(options);
+  run_request(run, http::Method::Get, loopback_url(raw.port, "/slow"));
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
-  REQUIRE(run.connected);
   REQUIRE(run.result.has_value());
   CHECK_FALSE(run.result->has_value());
   REQUIRE(std::holds_alternative<dojio::IoError>(run.result->error()));
   CHECK(std::get<dojio::IoError>(run.result->error()).value == -ETIMEDOUT);
-  client.close();
-  run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
 }
 
 TEST_CASE("client: connect failure is reported") {
-  // nothing listens on this port (hopefully): use a RawServer then close its listener
   RawServer raw;
   raw.start([](std::int32_t) {});
   const std::uint16_t port = raw.port;
   raw.stop(); // listener closed: connect should fail
   ClientRun run;
-  http::HttpClient client{*run.reactor};
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(port), [run_ptr = &run](dojio::Result<void> r) {
-    run_ptr->connected = r.has_value();
-    if (!r.has_value()) {
-      run_ptr->result = dojio::Result<http::Response>{tl::unexpected(r.error())};
-    }
-    run_ptr->reactor->request_stop();
-  });
+  run_request(run, http::Method::Get, loopback_url(port, "/"));
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
-  CHECK_FALSE(run.connected);
+  REQUIRE(run.result.has_value());
+  CHECK_FALSE(run.result->has_value());
 }
 
-TEST_CASE("pmr: parse_url and make_request allocate from the supplied resource") {
+TEST_CASE("pmr: parse_url and prepare_http_request allocate from the supplied resource") {
   std::array<std::byte, 8192> arena{};
   std::pmr::monotonic_buffer_resource resource{arena.data(), arena.size()};
 
@@ -324,12 +257,14 @@ TEST_CASE("pmr: parse_url and make_request allocate from the supplied resource")
   CHECK(url->host.get_allocator().resource() == &resource);
   CHECK(url->target.get_allocator().resource() == &resource);
 
-  http::Request req = http::make_request(http::Method::Post, *url, "payload", "text/plain", &resource);
+  client::HttpRequestOptions options;
+  options.body = "payload";
+  options.content_type = "text/plain";
+  options.resource = &resource;
+  auto req = client::prepare_http_request(http::Method::Post, *url, options);
   CHECK(req.method == http::Method::Post);
-  CHECK(req.target == "/path?q=1");
   CHECK(req.body == "payload");
   CHECK(req.headers.resource() == &resource);
-  CHECK(req.target.get_allocator().resource() == &resource);
   CHECK(req.body.get_allocator().resource() == &resource);
   REQUIRE(req.header("host").has_value());
   CHECK(*req.header("host") == "example.com:8443");
@@ -339,45 +274,44 @@ TEST_CASE("pmr: parse_url and make_request allocate from the supplied resource")
 
 TEST_CASE("client: end-to-end against the kiwaii server") {
   RunningServer srv;
-  srv.start([](const http::Request& req, http::Response& res) {
+  srv.start([](const http::Request& req, http::ServerResponse& res) {
     if (req.path() == "/echo") {
       const std::string echo =
           std::string{http::to_string(req.method)} + " " + std::string{req.target} + "\n" + std::string{req.body};
-      res = http::Response::make(http::Status::Ok, echo);
+      res = http::ServerResponse::make(http::Status::Ok, echo);
     } else if (req.path() == "/big") {
       static const std::string body(20000, 'y');
-      res = http::Response::make(http::Status::Ok, body, "text/plain");
+      res = http::ServerResponse::make(http::Status::Ok, body, "text/plain");
     } else {
-      res = http::Response::make(http::Status::NotFound, "nope\n");
+      res = http::ServerResponse::make(http::Status::NotFound, "nope\n");
     }
   });
   ClientRun run;
-  http::HttpClient client{*run.reactor};
-  kiwaii::test::connect(client, dojio::Ipv4Endpoint::loopback(srv.port),
-                        [run_ptr = &run](dojio::Result<void> r) { run_ptr->connected = r.has_value(); });
 
   std::optional<dojio::Result<http::Response>> get_result;
   std::optional<dojio::Result<http::Response>> post_result;
   std::optional<dojio::Result<http::Response>> big_result;
   std::uint64_t done = 0;
-  auto on_resp = [run_ptr = &run, done_ptr = &done](std::optional<dojio::Result<http::Response>>& slot) {
-    return [slot_ptr = &slot, run_ptr, done_ptr](dojio::Result<http::Response> r) {
+  auto on_resp = [done_ptr = &done](std::optional<dojio::Result<http::Response>>& slot) {
+    return [slot_ptr = &slot, done_ptr](dojio::RingEngine& engine, dojio::Result<http::Response> r,
+                                        client::HttpSessionCache) {
       *slot_ptr = std::move(r);
       *done_ptr += 1;
       if (*done_ptr == 3) {
-        run_ptr->reactor->request_stop();
+        engine.request_stop();
       }
     };
   };
-  kiwaii::test::request(client, http::make_request(http::Method::Get, loopback_url(srv.port, "/echo?a=1")),
-                        on_resp(get_result));
-  kiwaii::test::request(client, http::make_request(http::Method::Post, loopback_url(srv.port, "/echo"), "payload body"),
-                        on_resp(post_result));
-  kiwaii::test::request(client, http::make_request(http::Method::Get, loopback_url(srv.port, "/big")),
-                        on_resp(big_result)); // exercises gzip decode
+  client::HttpRequestOptions post_options;
+  post_options.body = "payload body";
+  submit(*run.reactor, client::prepare_http_request(http::Method::Get, loopback_url(srv.port, "/echo?a=1")), run.cache,
+         on_resp(get_result));
+  submit(*run.reactor, client::prepare_http_request(http::Method::Post, loopback_url(srv.port, "/echo"), post_options),
+         run.cache, on_resp(post_result));
+  submit(*run.reactor, client::prepare_http_request(http::Method::Get, loopback_url(srv.port, "/big")), run.cache,
+         on_resp(big_result)); // exercises gzip decode
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
 
-  REQUIRE(run.connected);
   REQUIRE(get_result.has_value());
   REQUIRE(get_result->has_value());
   CHECK(get_result->value().body == "GET /echo?a=1\n");
@@ -388,6 +322,4 @@ TEST_CASE("client: end-to-end against the kiwaii server") {
   REQUIRE(big_result->has_value());
   CHECK(std::string{big_result->value().body} == std::string(20000, 'y'));
   CHECK_FALSE(big_result->value().headers.contains("content-encoding"));
-  client.close();
-  run.reactor->process(dojio::RingEngine::ProcessMode::Batch);
 }

@@ -64,13 +64,22 @@ int main() {
     ankerl::nanobench::doNotOptimizeAway(result.step);
   });
 
-  http::Headers headers;
-  bench.run("headers set + get", [&] {
+  http::HeadersWriter headers;
+  bench.run("headers write set + get + finalize", [&] {
     headers.clear();
     headers.set("content-type", "text/html; charset=utf-8");
     headers.set("content-length", "13");
     headers.set("server", "kiwaii/0.1");
     const auto value = headers.get("Content-Type");
+    ankerl::nanobench::doNotOptimizeAway(value);
+    const auto blob = headers.finalize();
+    ankerl::nanobench::doNotOptimizeAway(blob->size());
+  });
+
+  bench.run("headers read parse + get", [&] {
+    auto reader = http::HeadersReader::create("content-type: text/html; charset=utf-8\r\ncontent-length: 13\r\n"
+                                              "server: kiwaii/0.1\r\n");
+    const auto value = reader->get("Content-Type");
     ankerl::nanobench::doNotOptimizeAway(value);
   });
 

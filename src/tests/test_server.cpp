@@ -25,22 +25,22 @@ std::string big_text() {
 }
 
 auto test_handler() {
-  return [](const http::Request& req, http::Response& res) {
+  return [](const http::Request& req, http::ServerResponse& res) {
     const std::string_view path = req.path();
     if (path == "/hello") {
-      res = http::Response::make(http::Status::Ok, "hello world");
+      res = http::ServerResponse::make(http::Status::Ok, "hello world");
     } else if (path == "/echo") {
       const std::string echo =
           std::string{http::to_string(req.method)} + " " + std::string{req.target} + "\n" + std::string{req.body};
-      res = http::Response::make(http::Status::Ok, echo,
-                                 req.header("content-type").value_or("text/plain; charset=utf-8"));
+      res = http::ServerResponse::make(http::Status::Ok, echo,
+                                       req.header("content-type").value_or("text/plain; charset=utf-8"));
     } else if (path == "/big") {
       static const std::string body = big_text();
-      res = http::Response::make(http::Status::Ok, body, "text/plain; charset=utf-8");
+      res = http::ServerResponse::make(http::Status::Ok, body, "text/plain; charset=utf-8");
     } else if (path == "/upload" && req.method == http::Method::Post) {
       auto form = http::parse_multipart_body(req.header("content-type").value_or(""), req.body);
       if (!form.has_value()) {
-        res = http::Response::make(http::Status::BadRequest, "multipart parse error\n");
+        res = http::ServerResponse::make(http::Status::BadRequest, "multipart parse error\n");
         return;
       }
       std::string report = "parts=" + std::to_string(form->parts.size()) + "\n";
@@ -48,9 +48,9 @@ auto test_handler() {
         report += "name=" + part.name().value_or("?") + " filename=" + part.filename().value_or("-") +
                   " size=" + std::to_string(part.data.size()) + "\n";
       }
-      res = http::Response::make(http::Status::Ok, std::move(report));
+      res = http::ServerResponse::make(http::Status::Ok, std::move(report));
     } else {
-      res = http::Response::make(http::Status::NotFound, "nope\n");
+      res = http::ServerResponse::make(http::Status::NotFound, "nope\n");
     }
   };
 }

@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <memory>
 #include <memory_resource>
+#include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -14,6 +17,7 @@
 #include <dojio/operations.hpp>
 #include <dojio/result.hpp>
 
+#include <kiwaii/detail/scratch.hpp>
 #include <kiwaii/dns/name.hpp>
 #include <kiwaii/dns/resolv_conf.hpp>
 
@@ -24,19 +28,170 @@ namespace {
 /// Maximum size of one TCP read chunk.
 constexpr std::uint64_t tcp_chunk_size = 4096;
 
-/// One in-flight resolution: a UDP query with retransmissions and a TCP
-/// fallback when the response is truncated. Every reactor callback captures a
-/// dojio::SharedValue to the query by value.
-class Query {
-public:
-  /// Shared owner of a Query, captured by every reactor callback.
+/// Largest allocation served by the cache's local pool; larger blocks fall
+/// through to the pool's upstream resource.
+constexpr std::size_t k_local_pool_max_block = 2048;
+
+} // namespace
+
+/// Implementation of the shared ResolverCache: the parsed configuration, the
+/// answer cache and the query id source. It holds no reference to itself.
+struct ResolverCache::Impl {
+  /// Key of a cached answer: a normalized (lowercase, no trailing dot) name and
+  /// the queried record type.
+  struct Key {
+    std::pmr::string name;
+    RecordType type = RecordType::A;
+  };
+
+  struct KeyHash {
+    [[nodiscard]] std::size_t operator()(const Key& key) const noexcept {
+      // FNV-1a over the name, then mixed with the type
+      std::uint64_t h = 1469598103934665603ULL;
+      for (const char c : key.name) {
+        h ^= static_cast<unsigned char>(c);
+        h *= 1099511628211ULL;
+      }
+      h ^= static_cast<std::uint64_t>(key.type);
+      return static_cast<std::size_t>(h);
+    }
+  };
+
+  struct KeyEqual {
+    [[nodiscard]] bool operator()(const Key& a, const Key& b) const noexcept {
+      return a.type == b.type && a.name == b.name;
+    }
+  };
+
+  struct Entry {
+    std::vector<ResourceRecord> records;
+    std::chrono::steady_clock::time_point expiry;
+  };
+
+  using Map = std::pmr::unordered_map<Key, Entry, KeyHash, KeyEqual>;
+
+  /// One in-flight resolution: a UDP query with retransmissions and a TCP
+  /// fallback when the response is truncated. Every reactor callback captures a
+  /// dojio::SharedValue to the query by value, so the query outlives the ops.
+  struct Query;
+
+  explicit Impl(ResolverCacheOptions opts)
+      : options(std::move(opts)),
+        pool(std::pmr::pool_options{.max_blocks_per_chunk = 0, .largest_required_pool_block = k_local_pool_max_block},
+             options.resource),
+        cache(&pool) {
+    std::vector<dojio::Ipv4Endpoint> servers = options.nameservers;
+    if (servers.empty()) {
+      auto conf = load_resolv_conf();
+      if (!conf.has_value()) {
+        // no resolv.conf and no explicit nameserver: every resolve fails
+        config_error = dojio::ErrorCode{dojio::IoError{-ENOENT}};
+        return;
+      }
+      for (const auto& nameserver : conf->nameservers) {
+        auto endpoint = dojio::Ipv4Endpoint::parse(nameserver.address, nameserver.port);
+        if (endpoint.has_value()) {
+          servers.push_back(*endpoint); // IPv6 nameservers cannot be queried over dojio's IPv4 connect
+        }
+      }
+      if (options.search.empty()) {
+        options.search = conf->search;
+      }
+      options.timeout = std::chrono::milliseconds{conf->timeout_ms};
+      options.attempts = conf->attempts;
+    }
+    if (servers.empty()) {
+      config_error = dojio::ErrorCode{dojio::IoError{-ENOTSUP}};
+      return;
+    }
+    nameservers = std::move(servers);
+  }
+
+  /// Returns the cached answer for name / type when present and not expired.
+  [[nodiscard]] std::optional<std::vector<ResourceRecord>> lookup(const std::pmr::string& name, RecordType type) {
+    const Key key{std::pmr::string{name, &pool}, type};
+    const auto it = cache.find(key);
+    if (it == cache.end()) {
+      return std::nullopt;
+    }
+    if (it->second.expiry <= std::chrono::steady_clock::now()) {
+      cache.erase(it);
+      return std::nullopt;
+    }
+    return it->second.records;
+  }
+
+  /// Caches an answer for max(min_ttl, smallest record TTL), evicting entries
+  /// when the cache is full.
+  void store(const std::pmr::string& name, RecordType type, const std::vector<ResourceRecord>& records) {
+    if (records.empty()) {
+      return; // negative answers are not cached
+    }
+    std::uint32_t ttl = 0;
+    bool first = true;
+    for (const auto& record : records) {
+      if (first || record.ttl < ttl) {
+        ttl = record.ttl;
+        first = false;
+      }
+    }
+    const auto minimum = std::chrono::duration_cast<std::chrono::seconds>(options.min_ttl);
+    const auto lifetime = std::max(minimum, std::chrono::seconds{ttl});
+    evict_if_full();
+    const Key key{std::pmr::string{name, &pool}, type};
+    cache.insert_or_assign(key, Entry{records, std::chrono::steady_clock::now() + lifetime});
+  }
+
+  void evict_if_full() {
+    if (cache.size() < options.max_entries) {
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = cache.begin(); it != cache.end();) {
+      if (it->second.expiry <= now) {
+        it = cache.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (cache.size() < options.max_entries) {
+      return;
+    }
+    // still full: drop the entry that expires first
+    auto victim = cache.begin();
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
+      if (it->second.expiry < victim->second.expiry) {
+        victim = it;
+      }
+    }
+    cache.erase(victim);
+  }
+
+  ResolverCacheOptions options;
+  std::vector<dojio::Ipv4Endpoint> nameservers;
+  std::optional<dojio::ErrorCode> config_error;
+  std::uint16_t next_id = 1;
+  /// Local pool of the cache: serves every allocation up to 2048 bytes, larger
+  /// ones fall through to options.resource (global by default).
+  std::pmr::unsynchronized_pool_resource pool;
+  Map cache;
+};
+
+/// One in-flight DNS resolution. The state is owned by a dojio::SharedValue
+/// captured by every reactor callback; it holds the cache alive for the
+/// duration of the query and owns the 16 KiB scratch arena of the request.
+struct ResolverCache::Impl::Query {
   using Ptr = dojio::SharedValue<Query>;
 
-  Query(dojio::RingEngine& engine, const ResolverOptions& options, std::vector<dojio::Ipv4Endpoint> servers,
-        std::vector<std::string> candidates, RecordType type, dojio::BoxPtr<detail::ResolveContinuation> callback,
-        std::uint16_t id)
-      : engine_(engine), options_(options), servers_(std::move(servers)), candidates_(std::move(candidates)),
-        type_(type), callback_(std::move(callback)), id_(id) {}
+  Query(dojio::SharedValue<Impl> cache, dojio::RingEngine& engine, std::vector<std::string> candidates, RecordType type,
+        dojio::BoxPtr<detail::DnsContinuation> callback, std::uint16_t id)
+      : cache_(std::move(cache)), engine_(engine),
+        scratch_(std::make_unique<kiwaii::detail::ScratchArena>(&cache_->pool)), candidates_(scratch_->resource()),
+        type_(type), callback_(std::move(callback)), id_(id) {
+    for (auto& candidate : candidates) {
+      candidates_.push_back(std::pmr::string{candidate, scratch_->resource()});
+    }
+  }
 
   void start(const Ptr& self) { start_candidate(self); }
 
@@ -49,7 +204,8 @@ private:
     if (done_) {
       return;
     }
-    wire_query_ = build_query(id_, candidates_[candidate_index_], type_, RecordClass::In, options_.recursion_desired);
+    current_name_ = candidates_[candidate_index_];
+    wire_query_ = build_query(id_, current_name_, type_, RecordClass::In, cache_->options.recursion_desired);
     attempt_ = 0;
     server_index_ = 0;
     start_udp(self);
@@ -61,13 +217,13 @@ private:
     }
     close_fd();
     attempt_ += 1;
-    if (attempt_ < options_.attempts) {
+    if (attempt_ < cache_->options.attempts) {
       start_udp(self);
       return;
     }
     attempt_ = 0;
     server_index_ += 1;
-    if (server_index_ < servers_.size()) {
+    if (server_index_ < cache_->nameservers.size()) {
       start_udp(self);
       return;
     }
@@ -89,7 +245,7 @@ private:
     }
     fd_ = *sock;
     engine_.submit(
-        dojio::connect(fd_, servers_[server_index_]),
+        dojio::connect(fd_, cache_->nameservers[server_index_]),
         [self](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) { self->udp_connected(self, std::move(r)); });
   }
 
@@ -116,7 +272,7 @@ private:
       retry_or_fail(self, r.error());
       return;
     }
-    std::vector<std::uint8_t> buffer(static_cast<std::size_t>(options_.max_udp_response), 0);
+    std::vector<std::uint8_t> buffer(static_cast<std::size_t>(cache_->options.max_udp_response), 0);
     engine_.submit(dojio::recv(fd_, std::move(buffer)),
                    [self](dojio::RingEngine&, dojio::Result<dojio::RecvResult<std::vector<std::uint8_t>>> rr) {
                      self->udp_received(self, std::move(rr));
@@ -166,7 +322,7 @@ private:
     tcp_send_offset_ = 0;
     tcp_stage_ = TcpStage::Length;
     engine_.submit(
-        dojio::connect(fd_, servers_[server_index_]),
+        dojio::connect(fd_, cache_->nameservers[server_index_]),
         [self](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) { self->tcp_connected(self, std::move(r)); });
   }
 
@@ -261,7 +417,7 @@ private:
   void arm_timer(const Ptr& self) {
     timer_generation_ += 1;
     const std::uint64_t generation = timer_generation_;
-    timer_id_ = engine_.submit(dojio::Timer{options_.timeout},
+    timer_id_ = engine_.submit(dojio::Timer{cache_->options.timeout},
                                [self, generation](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> r) {
                                  if (self->timer_generation_ != generation) {
                                    return;
@@ -303,6 +459,7 @@ private:
       complete(tl::unexpected(dojio::IoError{-EIO}));
       return;
     }
+    cache_->store(current_name_, type_, message.answers);
     complete(std::move(message.answers));
   }
 
@@ -319,16 +476,17 @@ private:
     }
   }
 
+  dojio::SharedValue<Impl> cache_;
   dojio::RingEngine& engine_;
-  ResolverOptions options_;
-  std::vector<dojio::Ipv4Endpoint> servers_;
-  std::vector<std::string> candidates_;
+  std::unique_ptr<kiwaii::detail::ScratchArena> scratch_;
+  std::pmr::vector<std::pmr::string> candidates_;
   RecordType type_;
-  dojio::BoxPtr<detail::ResolveContinuation> callback_;
+  dojio::BoxPtr<detail::DnsContinuation> callback_;
   std::uint16_t id_;
   std::uint64_t candidate_index_ = 0;
   std::uint64_t server_index_ = 0;
   std::uint32_t attempt_ = 0;
+  std::pmr::string current_name_;
   std::vector<std::uint8_t> wire_query_;
   dojio::FileDescriptor fd_;
   dojio::OperationId timer_id_{dojio::k_invalid_operation_id};
@@ -342,40 +500,44 @@ private:
   std::uint64_t tcp_body_length_ = 0;
 };
 
-} // namespace
+// ---------------------------------------------------------------- ResolverCache
 
-Resolver::Resolver(dojio::RingEngine& engine, ResolverOptions options, std::vector<dojio::Ipv4Endpoint> nameservers)
-    : engine_(&engine), options_(std::move(options)), nameservers_(std::move(nameservers)) {}
+ResolverCache::ResolverCache() = default;
+ResolverCache::ResolverCache(const ResolverCache& other) = default;
+ResolverCache::ResolverCache(ResolverCache&& other) noexcept = default;
+ResolverCache& ResolverCache::operator=(const ResolverCache& other) = default;
+ResolverCache& ResolverCache::operator=(ResolverCache&& other) noexcept = default;
+ResolverCache::~ResolverCache() = default;
 
-tl::expected<Resolver, dojio::DojioError> Resolver::create(dojio::RingEngine& engine, ResolverOptions options) {
-  std::vector<dojio::Ipv4Endpoint> servers = options.nameservers;
-  if (servers.empty()) {
-    auto conf = load_resolv_conf();
-    if (!conf.has_value()) {
-      return tl::unexpected(dojio::DojioError{dojio::ErrorOpcode::NotSupported,
-                                              "dns: cannot read /etc/resolv.conf and no nameserver was provided"});
-    }
-    for (const auto& nameserver : conf->nameservers) {
-      auto endpoint = dojio::Ipv4Endpoint::parse(nameserver.address, nameserver.port);
-      if (endpoint.has_value()) {
-        servers.push_back(*endpoint); // IPv6 nameservers cannot be queried over dojio's IPv4 connect
-      }
-    }
-    if (options.search.empty()) {
-      options.search = conf->search;
-    }
-    options.timeout = std::chrono::milliseconds{conf->timeout_ms};
-    options.attempts = conf->attempts;
-  }
-  if (servers.empty()) {
-    return tl::unexpected(
-        dojio::DojioError{dojio::ErrorOpcode::NotSupported, "dns: no usable IPv4 nameserver configured"});
-  }
-  return Resolver(engine, std::move(options), std::move(servers));
+ResolverCache::ResolverCache(dojio::SharedValue<Impl> impl) : impl_(std::move(impl)) {}
+
+ResolverCache ResolverCache::make(ResolverCacheOptions options) {
+  auto impl = dojio::SharedValue<Impl>::make_with_allocator(options.resource, std::move(options));
+  return ResolverCache{std::move(impl)};
 }
 
-dojio::OperationId Resolver::resolve(std::string_view name, RecordType type,
-                                     dojio::BoxPtr<detail::ResolveContinuation> callback) const {
+bool ResolverCache::valid() const noexcept { return static_cast<bool>(impl_); }
+
+const ResolverCacheOptions& ResolverCache::options() const {
+  static const ResolverCacheOptions empty{};
+  return impl_ ? impl_->options : empty;
+}
+
+dojio::OperationId ResolverCache::resolve(dojio::RingEngine& engine, std::string_view name, RecordType type,
+                                          dojio::BoxPtr<detail::DnsContinuation> callback) const {
+  if (!impl_) {
+    if (callback) {
+      (*callback)(engine, tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}}));
+    }
+    return dojio::k_invalid_operation_id;
+  }
+  if (impl_->config_error.has_value()) {
+    if (callback) {
+      (*callback)(engine, tl::unexpected(*impl_->config_error));
+    }
+    return dojio::k_invalid_operation_id;
+  }
+
   const std::string normalized = normalize_name(name);
   const bool fully_qualified = !name.empty() && name.back() == '.';
 
@@ -388,11 +550,11 @@ dojio::OperationId Resolver::resolve(std::string_view name, RecordType type,
     candidates.push_back(normalized);
   } else {
     const auto dots = static_cast<std::uint32_t>(std::count(normalized.begin(), normalized.end(), '.'));
-    const bool absolute_first = dots >= options_.ndots;
+    const bool absolute_first = dots >= impl_->options.ndots;
     if (absolute_first) {
       candidates.push_back(normalized);
     }
-    for (const auto& domain : options_.search) {
+    for (const auto& domain : impl_->options.search) {
       if (!domain.empty()) {
         candidates.push_back(normalized + "." + domain);
       }
@@ -402,17 +564,27 @@ dojio::OperationId Resolver::resolve(std::string_view name, RecordType type,
     }
   }
 
-  const std::uint16_t id = next_id_;
-  next_id_ = static_cast<std::uint16_t>(next_id_ + 1);
-  auto query =
-      dojio::SharedValue<Query>::make_with_allocator(std::pmr::new_delete_resource(), *engine_, options_, nameservers_,
-                                                     std::move(candidates), type, std::move(callback), id);
+  // a cached candidate answers without any I/O
+  for (const auto& candidate : candidates) {
+    const std::pmr::string candidate_name{candidate, &impl_->pool};
+    if (auto hit = impl_->lookup(candidate_name, type); hit.has_value()) {
+      if (callback) {
+        (*callback)(engine, dojio::Result<std::vector<ResourceRecord>>{std::move(*hit)});
+      }
+      return dojio::k_invalid_operation_id;
+    }
+  }
+
+  const std::uint16_t id = impl_->next_id;
+  impl_->next_id = static_cast<std::uint16_t>(impl_->next_id + 1);
+  auto query = Impl::Query::Ptr::make_with_allocator(impl_->options.resource, impl_, engine, std::move(candidates),
+                                                     type, std::move(callback), id);
   query->start(query);
   return dojio::k_invalid_operation_id;
 }
 
-ResolveOp prepare_resolve(std::string_view name, RecordType type, std::pmr::memory_resource* resource) {
-  return ResolveOp{std::string{name}, type, resource};
+DnsRequest prepare_dns_request(RecordType type, std::string_view name, std::pmr::memory_resource* resource) {
+  return DnsRequest{type, std::string{name}, resource};
 }
 
 } // namespace kiwaii::dns

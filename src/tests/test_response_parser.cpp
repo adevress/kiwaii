@@ -36,7 +36,7 @@ TEST_CASE("response parser: chunked response with trailers") {
       parser.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\nX-T: 1\r\n\r\n");
   CHECK(r.step == http::ResponseParser::Step::Message);
   CHECK(parser.response().body == "abcde");
-  CHECK(*parser.response().header("x-t") == "1");
+  CHECK(*parser.response().trailers.get("x-t") == "1");
 }
 
 TEST_CASE("response parser: read-until-close completes at EOF") {

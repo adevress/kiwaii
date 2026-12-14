@@ -1,25 +1,30 @@
 #pragma once
 
-/// Ordered collection of HTTP header fields with case-insensitive field names
-/// (RFC 9110 section 5.1: field names are case-insensitive).
+/// HTTP header fields, split by responsibility:
+///  - HeadersReader is the read side: a parsed, immutable view of the header
+///    section of a received message, built from the whole header text blob with
+///    HeadersReader::create();
+///  - HeadersWriter is the write side: a builder that accumulates fields and
+///    serializes them with finalize().
 ///
-/// The stored names and values are allocated with a std::pmr::memory_resource:
-/// a caller can route every header allocation to its own arena by constructing
-/// the collection (or the message that owns it) with that resource.
+/// Field names are compared case-insensitively (RFC 9110 section 5.1). Every
+/// stored name / value is allocated with a std::pmr::memory_resource, so a
+/// caller can route the header allocations to its own arena.
 ///
-/// Each stored field also caches a 32-bit hash of its lowercased name. The hash
-/// lets add/get/erase skip fields that cannot match and keeps the collection
-/// free of two fields with the same name (the hash is only a filter: a real
-/// collision is resolved by comparing the names).
+/// Both types cache a 32-bit hash of the lowercased name so lookups skip fields
+/// that cannot match. The hash is only a filter: a real collision is resolved by
+/// comparing the names.
 
-#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
+
+#include <dojio/result.hpp>
 
 namespace kiwaii::http {
 
@@ -37,44 +42,109 @@ namespace kiwaii::http {
 /// response (response splitting / request smuggling).
 [[nodiscard]] bool is_valid_header_value(std::string_view value);
 
-/// Ordered collection of HTTP header fields.
+/// Immutable, parsed view of the header section of a received message.
 ///
-/// Field names are compared case-insensitively but stored with the case they
-/// were inserted with. add() and set() keep the collection free of two fields
-/// with the same name; append() is the low-level operation that preserves
-/// repeated fields (used while parsing the wire, RFC 9110 section 5.2).
-class Headers {
+/// The reader owns the whole header text blob it was created from and stores
+/// one (name, value, hash) entry per field as views into it, so parsing a
+/// message never copies a field twice. The field names are compared
+/// case-insensitively.
+///
+/// create() rejects a field that is malformed, carries a forbidden character
+/// (CR, LF, NUL or any non field-value byte: header injection) or duplicates
+/// the name of an already parsed field (the two fields would be ambiguous).
+class HeadersReader {
+public:
+  using String = std::pmr::string;
+  /// One parsed field: the owned name and value and the cached hash of the
+  /// lowercased name.
+  using Entry = std::tuple<String, String, std::uint32_t>;
+  using Container = std::pmr::vector<Entry>;
+
+  /// Constructs an empty reader backed by the process default resource.
+  HeadersReader();
+  HeadersReader(HeadersReader&& other) noexcept;
+  HeadersReader& operator=(HeadersReader&& other) noexcept;
+  HeadersReader(const HeadersReader&) = delete;
+  HeadersReader& operator=(const HeadersReader&) = delete;
+  ~HeadersReader();
+
+  /// Parses the entire header text blob of a received message (each field is
+  /// one "name: value" line, terminated by CRLF or LF) into a reader. Returns
+  /// an error (IoError{-EBADMSG}) when a field is malformed, carries a forbidden
+  /// byte or duplicates another field's name.
+  [[nodiscard]] static dojio::Result<HeadersReader> create(std::pmr::string blob);
+  /// Copies blob into resource and parses it (same contract).
+  [[nodiscard]] static dojio::Result<HeadersReader> create(std::string_view blob, std::pmr::memory_resource* resource);
+
+  /// Memory resource backing the parsed entries.
+  [[nodiscard]] std::pmr::memory_resource* resource() const { return entries_->get_allocator().resource(); }
+
+  [[nodiscard]] bool empty() const { return entries_->empty(); }
+  /// Number of stored fields.
+  [[nodiscard]] std::uint64_t size() const { return static_cast<std::uint64_t>(entries_->size()); }
+
+  /// Value of the first field with the given (case-insensitive) name, if any.
+  [[nodiscard]] std::optional<std::string_view> get(std::string_view name) const;
+  /// True when at least one field with the given name exists.
+  [[nodiscard]] bool contains(std::string_view name) const { return get(name).has_value(); }
+
+  [[nodiscard]] Container::const_iterator begin() const { return entries_->begin(); }
+  [[nodiscard]] Container::const_iterator end() const { return entries_->end(); }
+
+private:
+  explicit HeadersReader(std::pmr::memory_resource* resource);
+
+  /// The entries are held behind a pointer so that moving a reader never
+  /// changes their allocator (a std::pmr container move assignment would).
+  std::unique_ptr<Container> entries_;
+};
+
+/// Builder of an outgoing header section.
+///
+/// Each field is stored as a (name, value, hash) tuple allocated with the
+/// builder's resource. add()/set() replace an existing field with the same
+/// name; append() preserves repeated fields. finalize() serializes the field
+/// lines ("name: value\r\n") and fails when two fields share a name or when a
+/// name / value is not safe to put on the wire.
+class HeadersWriter {
 public:
   using String = std::pmr::string;
   /// Field name, field value and the cached hash of the lowercased name.
   using Entry = std::tuple<String, String, std::uint32_t>;
   using Container = std::pmr::vector<Entry>;
 
-  Headers() = default;
-  /// Constructs an empty collection whose fields are allocated with resource.
+  HeadersWriter() = default;
+  /// Constructs an empty builder whose fields are allocated with resource.
   /// estimated_number_of_headers is a capacity hint forwarded to reserve().
-  explicit Headers(std::pmr::memory_resource* resource, std::uint64_t estimated_number_of_headers = 0)
+  explicit HeadersWriter(std::pmr::memory_resource* resource, std::uint64_t estimated_number_of_headers = 0)
       : entries_(resource) {
     if (estimated_number_of_headers != 0) {
       entries_.reserve(static_cast<std::size_t>(estimated_number_of_headers));
     }
   }
 
-  /// Headers owns its fields; the collection is movable but not copyable, so
-  /// moving it never duplicates the stored strings.
-  Headers(const Headers&) = delete;
-  Headers& operator=(const Headers&) = delete;
-  Headers(Headers&&) = default;
-  Headers& operator=(Headers&&) = default;
-  ~Headers() = default;
+  /// Creates an empty builder backed by resource (a named factory for the
+  /// operation API, where a builder is a value operation field).
+  [[nodiscard]] static HeadersWriter create(std::pmr::memory_resource* resource = std::pmr::get_default_resource(),
+                                            std::uint64_t estimated_number_of_headers = 0) {
+    return HeadersWriter{resource, estimated_number_of_headers};
+  }
 
-  /// Memory resource backing the stored fields.
+  /// HeadersWriter owns its fields; the builder is movable but not copyable, so
+  /// moving it never duplicates the stored strings.
+  HeadersWriter(const HeadersWriter&) = delete;
+  HeadersWriter& operator=(const HeadersWriter&) = delete;
+  HeadersWriter(HeadersWriter&&) = default;
+  HeadersWriter& operator=(HeadersWriter&&) = default;
+  ~HeadersWriter() = default;
+
+  /// Memory resource backing the stored fields and the finalized blob.
   [[nodiscard]] std::pmr::memory_resource* resource() const { return entries_.get_allocator().resource(); }
 
   [[nodiscard]] bool empty() const { return entries_.empty(); }
   /// Number of stored fields.
   [[nodiscard]] std::uint64_t size() const { return static_cast<std::uint64_t>(entries_.size()); }
-  /// Number of fields the collection can hold without reallocating.
+  /// Number of fields the builder can hold without reallocating.
   [[nodiscard]] std::uint64_t capacity() const { return static_cast<std::uint64_t>(entries_.capacity()); }
   void clear() { entries_.clear(); }
 
@@ -83,7 +153,7 @@ public:
   /// appended, so no two fields ever share a name.
   void add(std::string_view name, std::string_view value);
   /// Appends a field without replacing an existing one, preserving repeated
-  /// fields. Used by the parser, where duplicates are meaningful.
+  /// fields. finalize() then reports the duplicate as an error.
   void append(std::string_view name, std::string_view value);
   /// Replaces every field with the same name by a single field.
   void set(std::string_view name, std::string_view value);
@@ -100,6 +170,11 @@ public:
   [[nodiscard]] Container::iterator end() { return entries_.end(); }
   [[nodiscard]] Container::const_iterator begin() const { return entries_.begin(); }
   [[nodiscard]] Container::const_iterator end() const { return entries_.end(); }
+
+  /// Serializes every field as "name: value\r\n" (the caller terminates the
+  /// header section with the empty line). Fails with IoError{-EBADMSG} when two
+  /// fields share a name or when a name / value is not safe on the wire.
+  [[nodiscard]] dojio::Result<std::pmr::string> finalize() const;
 
 private:
   Container entries_;

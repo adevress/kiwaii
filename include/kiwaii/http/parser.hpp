@@ -6,6 +6,9 @@
 /// call, so they fit an asynchronous reactor: RequestParser on the server
 /// side, ResponseParser on the client side. Pipelining is supported by
 /// calling reset() and feed() again on the returned rest.
+///
+/// The header section of each message is accumulated into a HeadersWriter and,
+/// once complete, parsed into the message's HeadersReader.
 
 #include <bitset>
 #include <cstdint>
@@ -53,10 +56,10 @@ namespace detail {
 /// True for a valid field-value character: VCHAR, SP, HTAB or obs-text.
 [[nodiscard]] bool is_field_value_char(char c);
 
-/// Parses one header field line (line terminator already stripped) into headers.
-/// obs-fold (line starting with SP/HTAB) is rejected, as allowed by RFC 9112
-/// section 5.2. Returns ParseError::None on success.
-[[nodiscard]] ParseError parse_header_line(std::string_view line, Headers& headers);
+/// Parses one header field line (line terminator already stripped) and appends
+/// it to the builder. obs-fold (line starting with SP/HTAB) is rejected, as
+/// allowed by RFC 9112 section 5.2. Returns ParseError::None on success.
+[[nodiscard]] ParseError parse_header_line(std::string_view line, HeadersWriter& headers);
 
 /// Parses an HTTP version token "HTTP/x.y". Returns nullopt when malformed;
 /// major_unsupported is set when the major version is not 1.
@@ -75,12 +78,12 @@ public:
   void start(Framing framing, std::uint64_t content_length);
 
   /// Consumes input starting at pos (advanced on return). On Complete, body()
-  /// holds the decoded body; trailer fields of a chunked body are merged into
+  /// holds the decoded body; trailer fields of a chunked body are appended to
   /// trailer_sink when it is not null (framing fields are skipped).
   /// max_trailer_bytes bounds the trailer section of a chunked body
   /// cumulatively (0 = unlimited); over it a HeaderTooLarge error is reported.
   Step feed(std::string_view data, std::uint64_t& pos, std::uint64_t max_body_size, ParseError& error,
-            Headers* trailer_sink, std::uint64_t max_trailer_bytes);
+            HeadersWriter* trailer_sink, std::uint64_t max_trailer_bytes);
 
   /// Completes a read-until-close body when the peer closed the connection.
   [[nodiscard]] Step feed_eof(ParseError& error);
@@ -130,11 +133,16 @@ public:
 
   /// max_header_size bounds the request-line + header section of each request
   /// (default 64 KiB); max_body_size bounds the decoded body (0 = unlimited).
-  /// resource backs the parsed request fields (target, headers, body).
+  /// resource backs the parsed request fields (target, headers, body);
+  /// scratch_resource backs the transient header accumulation (defaults to
+  /// resource).
   RequestParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0,
-                std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+                std::pmr::memory_resource* resource = std::pmr::get_default_resource(),
+                std::pmr::memory_resource* scratch_resource = nullptr)
       : max_header_size_(max_header_size), initial_max_body_size_(max_body_size), max_body_size_(max_body_size),
-        request_(resource), body_reader_(resource), line_(resource) {}
+        resource_(resource), scratch_resource_(scratch_resource != nullptr ? scratch_resource : resource),
+        request_(resource), body_reader_(resource), line_(resource), head_writer_(scratch_resource_),
+        trailers_writer_(scratch_resource_) {}
 
   [[nodiscard]] FeedResult feed(std::string_view data);
   /// The parsed request; valid from Step::Head on, complete at Step::Message.
@@ -165,14 +173,20 @@ private:
 
   [[nodiscard]] ParseError parse_request_line(std::string_view line);
   [[nodiscard]] ParseError validate_head();
+  /// Finalizes the accumulated trailer fields into request_.trailers.
+  [[nodiscard]] ParseError finish_trailers();
 
   std::uint64_t max_header_size_;
   std::uint64_t initial_max_body_size_;
   std::uint64_t max_body_size_;
+  std::pmr::memory_resource* resource_;
+  std::pmr::memory_resource* scratch_resource_;
   State state_ = State::Head;
   Request request_;
   detail::BodyReader body_reader_;
   std::pmr::string line_; // accumulator for a head line split across feeds
+  HeadersWriter head_writer_;
+  HeadersWriter trailers_writer_;
   std::uint64_t head_size_ = 0;
   bool request_line_parsed_ = false;
 };
@@ -195,9 +209,11 @@ public:
   };
 
   ResponseParser(std::uint64_t max_header_size, std::uint64_t max_body_size = 0, bool head_request = false,
-                 std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-      : max_header_size_(max_header_size), max_body_size_(max_body_size), response_(resource), body_reader_(resource),
-        line_(resource) {
+                 std::pmr::memory_resource* resource = std::pmr::get_default_resource(),
+                 std::pmr::memory_resource* scratch_resource = nullptr)
+      : max_header_size_(max_header_size), max_body_size_(max_body_size), resource_(resource),
+        scratch_resource_(scratch_resource != nullptr ? scratch_resource : resource), response_(resource),
+        body_reader_(resource), line_(resource), head_writer_(scratch_resource_), trailers_writer_(scratch_resource_) {
     flags_.set(k_head_request, head_request);
   }
 
@@ -221,6 +237,8 @@ private:
 
   [[nodiscard]] ParseError parse_status_line(std::string_view line);
   [[nodiscard]] ParseError validate_head();
+  /// Finalizes the accumulated trailer fields into response_.trailers.
+  [[nodiscard]] ParseError finish_trailers();
   void reset_head();
 
   /// Flag bit positions packed in a std::bitset (no multiple bool members).
@@ -230,10 +248,14 @@ private:
 
   std::uint64_t max_header_size_;
   std::uint64_t max_body_size_;
+  std::pmr::memory_resource* resource_;
+  std::pmr::memory_resource* scratch_resource_;
   State state_ = State::Head;
   Response response_;
   detail::BodyReader body_reader_;
   std::pmr::string line_; // accumulator for a head line split across feeds
+  HeadersWriter head_writer_;
+  HeadersWriter trailers_writer_;
   std::uint64_t head_size_ = 0;
   Flags flags_{};
 };

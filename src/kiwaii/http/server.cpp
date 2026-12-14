@@ -29,7 +29,7 @@ namespace kiwaii::http {
 namespace {
 
 /// Appends "accept-encoding" to a Vary header (creating it when absent), without duplicating it.
-void add_vary_accept_encoding(Headers& headers) {
+void add_vary_accept_encoding(HeadersWriter& headers) {
   const auto vary = headers.get("vary");
   if (!vary.has_value()) {
     headers.set("vary", "accept-encoding");
@@ -228,7 +228,7 @@ struct HttpServer::Core {
 
   /// Serializes res as a wire-format response to req (compression, automatic
   /// Date/Server/Content-Length/Connection headers, HEAD handling).
-  void serialize_response(const Request& req, Response& res, std::string& out) {
+  void serialize_response(const Request& req, ServerResponse& res, std::string& out) {
     const bool head_only = req.method == Method::Head;
     const bool send_body = !head_only && !body_forbidden(res.status);
     // response compression, negotiated through Accept-Encoding (RFC 9110 section 12.5.3)
@@ -308,7 +308,7 @@ struct PendingResponse {
       : request(std::move(req)), response(resource), sequence(seq) {}
 
   Request request;
-  Response response;
+  ServerResponse response;
   bool ready = false;
   std::uint64_t sequence = 0;
 };
@@ -586,7 +586,7 @@ struct ServerConnState {
   }
 
   /// Marks the pending response with the given sequence ready, if it exists.
-  bool complete(std::uint64_t sequence, Response response) {
+  bool complete(std::uint64_t sequence, ServerResponse response) {
     for (auto& pending : pending_responses_) {
       if (pending.sequence == sequence) {
         if (pending.ready) {
@@ -644,9 +644,24 @@ struct ServerConnState {
             return;
           }
           req.body = std::move(*dec);
-          req.headers.erase("content-encoding");
+          // the request header section is an immutable reader: rebuild it so the
+          // handler sees the decoded entity (no Content-Encoding, new length)
+          HeadersWriter rewritten{server_.options_.resource};
+          for (const auto& [name, header_value, hash] : req.headers) {
+            (void)hash;
+            if (!header_name_equals(name, "content-encoding")) {
+              rewritten.set(name, header_value);
+            }
+          }
           char len_buf[20];
-          req.headers.set("content-length", format_uint(len_buf, sizeof(len_buf), req.body.size()));
+          rewritten.set("content-length", format_uint(len_buf, sizeof(len_buf), req.body.size()));
+          auto rewritten_blob = rewritten.finalize();
+          if (rewritten_blob.has_value()) {
+            auto rewritten_reader = HeadersReader::create(std::move(*rewritten_blob));
+            if (rewritten_reader.has_value()) {
+              req.headers = std::move(*rewritten_reader);
+            }
+          }
         }
       }
     }
@@ -660,14 +675,16 @@ struct ServerConnState {
       if (server_.handler_) {
         server_.handler_->call(server_.reactor_, ServerAccess::make(self, sequence), pending_responses_.back().request);
       } else {
-        complete(sequence, Response::make(Status::ServiceUnavailable, "no handler", {}, server_.options_.resource));
+        complete(sequence,
+                 ServerResponse::make(Status::ServiceUnavailable, "no handler", {}, server_.options_.resource));
       }
     } catch (const std::exception& e) {
-      complete(sequence, Response::make(Status::InternalServerError, fmt::format("internal server error: {}", e.what()),
-                                        {}, server_.options_.resource));
-    } catch (...) {
       complete(sequence,
-               Response::make(Status::InternalServerError, "internal server error", {}, server_.options_.resource));
+               ServerResponse::make(Status::InternalServerError, fmt::format("internal server error: {}", e.what()), {},
+                                    server_.options_.resource));
+    } catch (...) {
+      complete(sequence, ServerResponse::make(Status::InternalServerError, "internal server error", {},
+                                              server_.options_.resource));
     }
     set_in_handler(false);
     flush_responses(self);
@@ -933,7 +950,7 @@ ResponseSlot::ResponseSlot(dojio::SharedValue<detail::ServerConnState> state, st
 
 bool ResponseSlot::valid() const noexcept { return static_cast<bool>(state_); }
 
-dojio::OperationId ResponseSlot::reply(Response response, dojio::BoxPtr<detail::ReplyCallback> callback) {
+dojio::OperationId ResponseSlot::reply(ServerResponse response, dojio::BoxPtr<detail::ReplyCallback> callback) {
   if (!state_) {
     if (callback) {
       // no live connection to invoke the callback with; drop it (the callback
@@ -999,7 +1016,7 @@ ListenOp prepare_listen(dojio::Ipv4Endpoint endpoint, ServerOptions options, std
   return ListenOp{endpoint, std::move(options), resource};
 }
 
-ReplyOp prepare_reply(Response response, std::pmr::memory_resource* resource) {
+ReplyOp prepare_reply(ServerResponse response, std::pmr::memory_resource* resource) {
   return ReplyOp{std::move(response), resource};
 }
 

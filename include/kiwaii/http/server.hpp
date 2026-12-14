@@ -183,7 +183,7 @@ public:
 
   /// Sends response for the request this slot identifies. Returns the dojio
   /// operation id of the underlying send when one was started.
-  dojio::OperationId reply(Response response, dojio::BoxPtr<detail::ReplyCallback> callback);
+  dojio::OperationId reply(ServerResponse response, dojio::BoxPtr<detail::ReplyCallback> callback);
 
 private:
   friend struct detail::ServerAccess;
@@ -346,14 +346,14 @@ template <class Handler>
 
 /// Operation sending one response on a server connection.
 struct ReplyOp {
-  Response response;
+  ServerResponse response;
   std::pmr::memory_resource* resource = std::pmr::get_default_resource();
   using result_value = void;
   using result = dojio::Result<result_value>;
 };
 
 /// Builds a ReplyOp carrying response.
-[[nodiscard]] ReplyOp prepare_reply(Response response,
+[[nodiscard]] ReplyOp prepare_reply(ServerResponse response,
                                     std::pmr::memory_resource* resource = std::pmr::get_default_resource());
 
 /// Submits a listener creation. The callback is invoked as

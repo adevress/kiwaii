@@ -39,6 +39,7 @@ namespace {
 
 namespace http = kiwaii::http;
 namespace dns = kiwaii::dns;
+namespace client = kiwaii::client;
 
 /// Human readable description of an ErrorCode (mirrors dojio::detail::describe).
 std::string describe_error(const dojio::ErrorCode& error) {
@@ -139,8 +140,16 @@ public:
   /// Shared owner of a Fetcher, captured by every reactor callback.
   using Ptr = dojio::SharedValue<Fetcher>;
 
-  Fetcher(dojio::RingEngine& engine, dns::Resolver& resolver, const FetchOptions& options, std::vector<http::Url> urls)
-      : engine_(engine), resolver_(resolver), options_(options), urls_(std::move(urls)) {}
+  Fetcher(dojio::RingEngine& engine, const FetchOptions& options, std::vector<http::Url> urls)
+      : engine_(engine), options_(options), urls_(std::move(urls)) {
+    client::SessionCacheOptions cache_options;
+    cache_options.timeout = options_.timeout;
+    cache_options.compression = options_.compressed();
+    cache_options.user_agent = options_.user_agent;
+    cache_options.ca_file = options_.ca_file;
+    cache_options.verify_peer = options_.verify_peer();
+    cache_ = client::HttpSessionCache::make(cache_options);
+  }
 
   void run(const Ptr& self) {
     start_next(self);
@@ -156,86 +165,28 @@ private:
       return;
     }
     current_ = urls_[index_];
-    resolve_current(self);
-  }
-
-  void resolve_current(const Ptr& self) {
-    // an IP literal needs no DNS query
-    if (auto literal = dojio::Ipv4Endpoint::parse(current_.host, current_.port); literal.has_value()) {
-      connect_current(self, *literal);
-      return;
-    }
-    if (options_.verbose()) {
-      fmt::print(stderr, "* resolving {}:{}\n", current_.host, current_.port);
-    }
-    dns::submit(engine_, resolver_, dns::prepare_resolve(current_.host, dns::RecordType::A),
-                [self](dojio::RingEngine&, dojio::Result<std::vector<dns::ResourceRecord>> result) {
-                  self->on_resolved(self, std::move(result));
-                });
-  }
-
-  void on_resolved(const Ptr& self, dojio::Result<std::vector<dns::ResourceRecord>> result) {
-    if (!result.has_value()) {
-      report_error(fmt::format("could not resolve {}: {}", current_.host, describe_error(result.error())));
-      advance(self);
-      return;
-    }
-    const dns::ResourceRecord* address = nullptr;
-    for (const auto& record : *result) {
-      if (record.type == dns::RecordType::A) {
-        address = &record;
-        break;
-      }
-    }
-    if (address == nullptr) {
-      report_error(fmt::format("no A record for {}", current_.host));
-      advance(self);
-      return;
-    }
-    connect_current(self, dojio::Ipv4Endpoint{address->ipv4, current_.port});
-  }
-
-  void connect_current(const Ptr& self, dojio::Ipv4Endpoint endpoint) {
-    client_ = std::make_unique<http::HttpClient>(engine_, client_options());
-    if (options_.verbose()) {
-      fmt::print(stderr, "* connecting to {}\n", http::ipv4_to_string(endpoint.address));
-    }
-    client_->connect(endpoint,
-                     kiwaii::detail::make_callback<dojio::Result<void>>(
-                         std::pmr::get_default_resource(), [self](dojio::RingEngine&, dojio::Result<void> result) {
-                           self->on_connected(self, std::move(result));
-                         }));
-  }
-
-  void on_connected(const Ptr& self, dojio::Result<void> result) {
-    if (!result.has_value()) {
-      report_error(fmt::format("connect failed: {}", describe_error(result.error())));
-      advance(self);
-      return;
-    }
     send_request(self);
   }
 
-  void send_request(const Ptr& self) {
-    http::Request request;
+  [[nodiscard]] http::Method method() const {
     if (options_.head()) {
-      request.method = http::Method::Head;
-    } else if (options_.method.has_value()) {
-      request.method = *options_.method; // curl -X, validated when parsing the options
-    } else {
-      request.method = options_.data.empty() ? http::Method::Get : http::Method::Post;
+      return http::Method::Head;
     }
-    request.target = current_.target;
-    request.body = options_.data;
-    const std::uint16_t default_port = current_.is_tls() ? 443 : 80;
-    const std::string host_header =
-        current_.port == default_port ? std::string{current_.host} : fmt::format("{}:{}", current_.host, current_.port);
-    request.headers.set("host", host_header);
+    if (options_.method.has_value()) {
+      return *options_.method; // curl -X, validated when parsing the options
+    }
+    return options_.data.empty() ? http::Method::Get : http::Method::Post;
+  }
+
+  void send_request(const Ptr& self) {
+    client::HttpRequestOptions req_options;
+    req_options.body = options_.data;
+    if (!options_.data.empty()) {
+      req_options.content_type = "application/x-www-form-urlencoded";
+    }
+    auto request = client::prepare_http_request(method(), current_, req_options);
     request.headers.set("user-agent", options_.user_agent);
     request.headers.set("accept", "*/*");
-    if (!options_.data.empty()) {
-      request.headers.set("content-type", "application/x-www-form-urlencoded");
-    }
     for (const auto& header : options_.headers) {
       std::string name;
       std::string value;
@@ -246,13 +197,12 @@ private:
       }
     }
     if (options_.verbose()) {
-      fmt::print(stderr, "* {} {}\n", http::to_string(request.method), request.target);
+      fmt::print(stderr, "* {} {}\n", http::to_string(request.method), request.url.target);
     }
-    client_->request(std::move(request), kiwaii::detail::make_callback<dojio::Result<http::Response>>(
-                                             std::pmr::get_default_resource(),
-                                             [self](dojio::RingEngine&, dojio::Result<http::Response> result) {
-                                               self->on_response(self, std::move(result));
-                                             }));
+    submit(engine_, std::move(request), cache_,
+           [self](dojio::RingEngine&, dojio::Result<http::Response> result, client::HttpSessionCache) {
+             self->on_response(self, std::move(result));
+           });
   }
 
   void on_response(const Ptr& self, dojio::Result<http::Response> result) {
@@ -275,11 +225,7 @@ private:
             fmt::print(stderr, "* redirect -> {}\n", target->host + target->target);
           }
           current_ = *target;
-          if (client_) {
-            client_->close();
-          }
-          client_.reset();
-          resolve_current(self);
+          send_request(self); // the session cache opens or reuses the connection
           return;
         }
       }
@@ -330,35 +276,18 @@ private:
   }
 
   void advance(const Ptr& self) {
-    if (client_) {
-      client_->close();
-    }
-    client_.reset();
     redirect_count_ = 0;
     index_ += 1;
     start_next(self);
   }
 
-  http::ClientOptions client_options() const {
-    http::ClientOptions options;
-    options.timeout = options_.timeout;
-    options.set_compression(options_.compressed());
-    options.user_agent = options_.user_agent;
-    options.set_tls(current_.is_tls());
-    options.server_name = current_.host; // SNI + certificate host name
-    options.ca_file = options_.ca_file;
-    options.set_verify_peer(options_.verify_peer());
-    return options;
-  }
-
   dojio::RingEngine& engine_;
-  dns::Resolver& resolver_;
   const FetchOptions& options_;
   std::vector<http::Url> urls_;
   std::uint64_t index_ = 0;
   std::uint32_t redirect_count_ = 0;
   http::Url current_;
-  std::unique_ptr<http::HttpClient> client_;
+  client::HttpSessionCache cache_;
   bool failed_ = false;
 };
 
@@ -438,14 +367,9 @@ int run_fetch(int argc, char** argv) {
     fmt::print(stderr, "kwi fetch: {}\n", engine.error().message);
     return 1;
   }
-  auto resolver = dns::Resolver::create(**engine);
-  if (!resolver.has_value()) {
-    fmt::print(stderr, "kwi fetch: {}\n", resolver.error().message);
-    return 1;
-  }
 
   dojio::SharedValue<Fetcher> fetcher = dojio::SharedValue<Fetcher>::make_with_allocator(
-      std::pmr::new_delete_resource(), **engine, *resolver, fetch_options, std::move(urls));
+      std::pmr::new_delete_resource(), **engine, fetch_options, std::move(urls));
   fetcher->run(fetcher);
   return fetcher->failed() ? 1 : 0;
 }
@@ -577,15 +501,15 @@ bool is_directory(const std::string& path) {
   return ::stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode); // C API boundary
 }
 
-void serve_handler(const ServeOptions& options, const http::Request& request, http::Response& response) {
+void serve_handler(const ServeOptions& options, const http::Request& request, http::ServerResponse& response) {
   if (request.method != http::Method::Get && request.method != http::Method::Head) {
-    response = http::Response::make(http::Status::MethodNotAllowed, "method not allowed\n");
+    response = http::ServerResponse::make(http::Status::MethodNotAllowed, "method not allowed\n");
     response.headers.set("allow", "GET, HEAD");
     return;
   }
   auto path = safe_path(options.directory, request.path());
   if (!path.has_value()) {
-    response = http::Response::make(http::Status::Forbidden, "forbidden\n");
+    response = http::ServerResponse::make(http::Status::Forbidden, "forbidden\n");
     return;
   }
   std::string resolved = *path;
@@ -597,13 +521,13 @@ void serve_handler(const ServeOptions& options, const http::Request& request, ht
   }
   std::string body;
   if (!read_file(resolved, body)) {
-    response = http::Response::make(http::Status::NotFound, "not found\n");
+    response = http::ServerResponse::make(http::Status::NotFound, "not found\n");
     return;
   }
   if (options.verbose()) {
     fmt::print(stderr, "{} {} -> {}\n", http::to_string(request.method), request.target, resolved);
   }
-  response = http::Response::make(http::Status::Ok, std::move(body), content_type_for(resolved));
+  response = http::ServerResponse::make(http::Status::Ok, std::move(body), content_type_for(resolved));
 }
 
 /// Re-arms the SIGINT watchdog until g_stop_requested is set, then stops the
@@ -642,7 +566,7 @@ void serve_thread(const ServeOptions& options, dojio::Ipv4Endpoint endpoint, std
 
   submit(**engine, server,
          http::prepare_accept([options](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request& req) {
-           http::Response response;
+           http::ServerResponse response;
            serve_handler(options, req, response);
            submit(ring, slot, http::prepare_reply(std::move(response)), [](dojio::RingEngine&, dojio::Result<void>) {});
          }),

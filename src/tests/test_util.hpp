@@ -27,30 +27,6 @@
 
 namespace kiwaii::test {
 
-/// Submits a client connect with a void(Result) test callback (the library API
-/// is BoxPtr-based, dojio rule #4: no std::function).
-template <class Callback>
-dojio::OperationId connect(kiwaii::http::HttpClient& client, dojio::Ipv4Endpoint endpoint, Callback callback) {
-  return client.connect(endpoint,
-                        kiwaii::detail::make_callback<dojio::Result<void>>(
-                            std::pmr::get_default_resource(),
-                            [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<void> result) mutable {
-                              callback(std::move(result));
-                            }));
-}
-
-/// Submits a client request with a void(Result) test callback.
-template <class Callback>
-dojio::OperationId request(kiwaii::http::HttpClient& client, kiwaii::http::Request req, Callback callback) {
-  return client.request(
-      std::move(req),
-      kiwaii::detail::make_callback<dojio::Result<kiwaii::http::Response>>(
-          std::pmr::get_default_resource(),
-          [callback = std::move(callback)](dojio::RingEngine&, dojio::Result<kiwaii::http::Response> result) mutable {
-            callback(std::move(result));
-          }));
-}
-
 /// Blocking raw TCP connection to 127.0.0.1:port (test-side client).
 struct RawConn {
   std::int32_t fd = -1;
@@ -259,13 +235,14 @@ struct RunningServer {
                                                                             kiwaii::http::ResponseSlot slot,
                                                                             const kiwaii::http::Request& req) mutable {
                if (req.path() == "/__stop") {
-                 submit(ring, slot,
-                        kiwaii::http::prepare_reply(kiwaii::http::Response::make(kiwaii::http::Status::Ok, "bye\n")),
-                        [](dojio::RingEngine&, dojio::Result<void>) {});
+                 submit(
+                     ring, slot,
+                     kiwaii::http::prepare_reply(kiwaii::http::ServerResponse::make(kiwaii::http::Status::Ok, "bye\n")),
+                     [](dojio::RingEngine&, dojio::Result<void>) {});
                  session->reactor->request_stop();
                  return;
                }
-               kiwaii::http::Response response;
+               kiwaii::http::ServerResponse response;
                h(req, response);
                submit(ring, slot, kiwaii::http::prepare_reply(std::move(response)),
                       [](dojio::RingEngine&, dojio::Result<void>) {});

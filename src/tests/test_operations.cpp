@@ -59,7 +59,7 @@ struct OperationServer {
       // the stop route runs on the engine thread, so stopping the ring there is safe
       router.add(http::Method::Get, "/__stop",
                  [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams&) {
-                   submit(ring, slot, http::prepare_reply(http::Response::make(http::Status::Ok, "bye\n")),
+                   submit(ring, slot, http::prepare_reply(http::ServerResponse::make(http::Status::Ok, "bye\n")),
                           [](dojio::RingEngine&, dojio::Result<void>) {});
                    ring.request_stop();
                  });
@@ -100,7 +100,7 @@ struct OperationServer {
 
 /// Minimal JSON-free echo of one path parameter.
 void reply_ok(dojio::RingEngine& ring, http::ResponseSlot slot, std::string body) {
-  submit(ring, slot, http::prepare_reply(http::Response::make(http::Status::Ok, body)),
+  submit(ring, slot, http::prepare_reply(http::ServerResponse::make(http::Status::Ok, body)),
          [](dojio::RingEngine&, dojio::Result<void>) {});
 }
 
@@ -194,7 +194,7 @@ TEST_CASE("router: pattern validation rejects malformed routes") {
   CHECK(router.size() == before);
 }
 
-TEST_CASE("operations: client prepare_tcp_stream + prepare_request") {
+TEST_CASE("operations: client prepare_http_request + submit through a session cache") {
   OperationServer server;
   server.start([](http::Router& router) {
     router.add(http::Method::Get, "/hello",
@@ -208,27 +208,20 @@ TEST_CASE("operations: client prepare_tcp_stream + prepare_request") {
   REQUIRE(engine.has_value());
 
   std::optional<dojio::Result<http::Response>> response;
-  std::optional<http::ClientConnection> connection;
   http::Url url;
   url.host = "127.0.0.1";
   url.port = server.port;
   url.target = "/hello";
+  auto cache = kiwaii::client::HttpSessionCache::make();
 
-  submit(**engine, http::prepare_tcp_stream(dojio::Ipv4Endpoint::loopback(server.port)),
-         [&](dojio::RingEngine& ring, dojio::Result<http::ClientConnection> connected) {
-           REQUIRE(connected.has_value());
-           connection = std::move(*connected);
-           submit(ring, *connection, http::prepare_request(http::make_request(http::Method::Get, url)),
-                  [&](dojio::RingEngine& inner, dojio::Result<http::Response> result) {
-                    response = std::move(result);
-                    inner.request_stop();
-                  });
+  submit(**engine, kiwaii::client::prepare_http_request(http::Method::Get, url), cache,
+         [&](dojio::RingEngine& inner, dojio::Result<http::Response> result, kiwaii::client::HttpSessionCache) {
+           response = std::move(result);
+           inner.request_stop();
          });
   (**engine).process(dojio::RingEngine::ProcessMode::Forever);
 
   REQUIRE(response.has_value());
   REQUIRE(response->has_value());
   CHECK((*response)->body == "hello world");
-  connection->close();
-  (**engine).process(dojio::RingEngine::ProcessMode::Batch);
 }
