@@ -1,9 +1,22 @@
 #include <doctest/doctest.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <future>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
+
+#include <dojio/dojio.hpp>
 
 #include <kiwaii/http/compression.hpp>
 #include <kiwaii/http/multipart.hpp>
@@ -445,4 +458,198 @@ TEST_CASE("server: HTTP/1.0 closes by default, keep-alive when asked") {
     const std::string second = c.read_until_eof();
     CHECK(second.find("HTTP/1.0 200 OK\r\n") == 0);
   }
+}
+
+namespace {
+
+/// Deterministic payload for the streamed-response tests.
+std::string stream_payload() {
+  std::string out;
+  out.reserve(300000);
+  for (std::uint64_t i = 0; i < 300000; i += 1) {
+    out.push_back(static_cast<char>('a' + (i % 26)));
+  }
+  return out;
+}
+
+/// Writes stream_payload() to a temporary file and returns its descriptor (or -1).
+std::int32_t make_payload_file(std::string& path) {
+  path = (std::filesystem::temp_directory_path() / ("kiwaii_stream_" + std::to_string(::getpid()) + ".bin")).string();
+  const std::int32_t fd =
+      static_cast<std::int32_t>(::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, static_cast<mode_t>(0644)));
+  if (fd < 0) {
+    return -1;
+  }
+  const std::string payload = stream_payload();
+  std::uint64_t written = 0;
+  while (written < payload.size()) {
+    const ssize_t n = ::write(fd, payload.data() + written, payload.size() - written); // C API boundary
+    if (n <= 0) {
+      ::close(fd);
+      return -1;
+    }
+    written += static_cast<std::uint64_t>(n);
+  }
+  return fd;
+}
+
+/// Minimal operation-API server whose handler streams a file through
+/// prepare_stream_to_body: the server itself reads the descriptor.
+struct StreamServer {
+  struct Holder {
+    using Ptr = dojio::SharedValue<Holder>;
+    std::optional<http::HttpServer> server;
+  };
+
+  std::thread thread;
+  std::uint16_t port = 0;
+  std::string path;
+  std::int32_t source_fd = -1;
+
+  StreamServer() = default;
+  ~StreamServer() { stop(); }
+  StreamServer(const StreamServer&) = delete;
+  StreamServer& operator=(const StreamServer&) = delete;
+
+  void start() {
+    source_fd = make_payload_file(path);
+    REQUIRE(source_fd >= 0);
+    const std::uint64_t size = static_cast<std::uint64_t>(stream_payload().size());
+    auto promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
+    auto future = promise->get_future();
+    thread = std::thread([promise = std::move(promise), fd = source_fd, size]() mutable {
+      // engine is declared before holder so the server (destroyed with holder)
+      // outlives its use of the engine
+      auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
+      if (!engine.has_value()) {
+        promise->set_value(0);
+        return;
+      }
+      auto holder = Holder::Ptr::make_with_allocator(std::pmr::new_delete_resource());
+      holder->server.emplace(**engine, dojio::Ipv4Endpoint::loopback(0));
+      if (!holder->server->start()) {
+        promise->set_value(0);
+        return;
+      }
+      submit(**engine, *holder->server,
+             http::prepare_accept([fd, size](dojio::RingEngine& ring, http::ResponseWriter slot,
+                                             const http::Request& req) {
+               if (req.path() == "/__stop") {
+                 submit(ring, slot, http::prepare_response(http::ServerResponse::make(http::Status::Ok, "bye")),
+                        [](dojio::RingEngine&, dojio::Result<void>) {});
+                 ring.request_stop();
+                 return;
+               }
+               if (req.path() == "/echo") {
+                 submit(ring, slot, http::prepare_response(http::ServerResponse::make(http::Status::Ok, "echo\n")),
+                        [](dojio::RingEngine&, dojio::Result<void>) {});
+                 return;
+               }
+               if (req.path() == "/chunked") {
+                 // no Content-Length -> chunked; two buffers written in sequence
+                 http::ServerResponse head{};
+                 head.status = http::Status::Ok;
+                 head.headers.set("content-type", "text/plain; charset=utf-8");
+                 submit(ring, slot,
+                        http::prepare_response(std::move(head),
+                                               [](dojio::RingEngine& engine, http::BodyStream body) {
+                                                 submit(
+                                                     engine, body, http::prepare_body_write("chunk-one\n"),
+                                                     [body](dojio::RingEngine& engine2, dojio::Result<void>) mutable {
+                                                       submit(engine2, body, http::prepare_body_write("chunk-two\n"),
+                                                              [](dojio::RingEngine&, dojio::Result<void>) {});
+                                                     });
+                                               }),
+                        [](dojio::RingEngine&, dojio::Result<void>) {});
+                 return;
+               }
+               // /short announces more bytes than the file holds (truncated stream)
+               const std::uint64_t announced = req.path() == "/short" ? size + 1000 : size;
+               http::ServerResponse head{};
+               head.status = http::Status::Ok;
+               head.headers.set("content-type", "text/plain; charset=utf-8");
+               head.headers.set("content-length", std::to_string(announced));
+               submit(ring, slot,
+                      http::prepare_response(std::move(head),
+                                             [fd, announced](dojio::RingEngine& engine, http::BodyStream body) {
+                                               submit(engine, body,
+                                                      http::prepare_body_file(dojio::FileDescriptor{fd}, announced, 0),
+                                                      [](dojio::RingEngine&, dojio::Result<void>) {});
+                                             }),
+                      [](dojio::RingEngine&, dojio::Result<void>) {});
+             }),
+             [](dojio::RingEngine&, dojio::Result<void>) {});
+      promise->set_value(holder->server->port());
+      (**engine).process(dojio::RingEngine::ProcessMode::Forever);
+    });
+    port = future.get();
+  }
+
+  void stop() {
+    if (thread.joinable()) {
+      RawConn c{port};
+      if (c.ok()) {
+        c.send_all("GET /__stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      }
+      thread.join();
+      port = 0;
+    }
+    if (source_fd >= 0) {
+      ::close(source_fd); // C API boundary
+      source_fd = -1;
+    }
+    if (!path.empty()) {
+      std::error_code error;
+      std::filesystem::remove(path, error);
+      path.clear();
+    }
+  }
+};
+
+} // namespace
+
+TEST_CASE("server: streamed response is delivered in full with the announced length") {
+  StreamServer srv;
+  srv.start();
+  REQUIRE(srv.port != 0);
+  const std::string payload = stream_payload();
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(lower(raw).find("content-length: " + std::to_string(payload.size()) + "\r\n") != std::string::npos);
+  CHECK(body_of(raw) == payload);
+}
+
+TEST_CASE("server: a truncated streamed body closes the connection without a later pipelined response") {
+  StreamServer srv;
+  srv.start();
+  REQUIRE(srv.port != 0);
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  // the first request announces more bytes than the file holds; the second is
+  // pipelined behind it and must never be written (framing desync otherwise)
+  REQUIRE(c.send_all("GET /short HTTP/1.1\r\nHost: x\r\n\r\n"
+                     "GET /echo HTTP/1.1\r\nHost: x\r\n\r\n"));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(lower(raw).find("content-length: ") != std::string::npos);
+  CHECK(raw.find("echo\n") == std::string::npos);
+}
+
+TEST_CASE("server: a produced body is chunked when no Content-Length is set") {
+  StreamServer srv;
+  srv.start();
+  REQUIRE(srv.port != 0);
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("GET /chunked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+  CHECK(lower(raw).find("transfer-encoding: chunked\r\n") != std::string::npos);
+  CHECK(lower(raw).find("content-length:") == std::string::npos);
+  CHECK(raw.find("chunk-one\n") != std::string::npos);
+  CHECK(raw.find("chunk-two\n") != std::string::npos);
+  CHECK(raw.find("0\r\n\r\n") != std::string::npos); // chunked terminator
 }

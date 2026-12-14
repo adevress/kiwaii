@@ -61,13 +61,13 @@ void append_allow(const detail::RouteNode& node, std::string& out) {
 }
 
 /// Sends a minimal status response on slot, optionally with an Allow header.
-void send_status(dojio::RingEngine& engine, ResponseSlot slot, Status status, std::string_view body,
+void send_status(dojio::RingEngine& engine, ResponseWriter slot, Status status, std::string_view body,
                  std::pmr::memory_resource* resource, std::string_view allow = {}) {
   ServerResponse response = ServerResponse::make(status, body, "text/plain; charset=utf-8", resource);
   if (!allow.empty()) {
     response.headers.set("allow", allow);
   }
-  submit(engine, std::move(slot), prepare_reply(std::move(response), resource),
+  submit(engine, std::move(slot), prepare_response(std::move(response), resource),
          [](dojio::RingEngine&, dojio::Result<void>) {});
 }
 
@@ -240,7 +240,7 @@ bool Router::add(Method method, std::string_view pattern, dojio::BoxPtr<detail::
   return true;
 }
 
-void Router::dispatch(dojio::RingEngine& engine, ResponseSlot slot, const Request& request) const {
+void Router::dispatch(dojio::RingEngine& engine, ResponseWriter slot, const Request& request) const {
   const std::string_view target = request.target;
   const std::size_t query = target.find('?');
   const std::string_view path = query == std::string_view::npos ? target : target.substr(0, query);

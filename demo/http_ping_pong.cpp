@@ -8,7 +8,7 @@
 //   client: GET /quit  ->  server: 200 "bye" and stops the accept loop
 //
 // Both sides use the kiwaii operation API: the server is created with
-// prepare_listen()/prepare_accept()/prepare_reply() and the client with
+// prepare_listen()/prepare_accept()/prepare_response() and the client with
 // prepare_tcp_stream()/prepare_request(), each driven by submit(engine,
 // operation, callback). Everything is asynchronous and single threaded per
 // side: no blocking I/O, no per-request syscall beyond the batched io_uring
@@ -180,7 +180,7 @@ void run_server(const Options& options) {
            g_server_ready.store(true);
            submit(ring, *holder->server,
                   http::prepare_accept(
-                      [session](dojio::RingEngine& inner, http::ResponseSlot slot, const http::Request& request) {
+                      [session](dojio::RingEngine& inner, http::ResponseWriter slot, const http::Request& request) {
                         http::ServerResponse response{session->resource()};
                         if (request.path() == "/quit") {
                           response = http::ServerResponse::make(http::Status::Ok, "bye", "text/plain; charset=utf-8",
@@ -191,7 +191,7 @@ void run_server(const Options& options) {
                                                                 session->resource());
                           response.headers.set("date", session->date);
                         }
-                        submit(inner, slot, http::prepare_reply(std::move(response), session->resource()),
+                        submit(inner, slot, http::prepare_response(std::move(response), session->resource()),
                                ignore_result);
                       },
                       session->resource()),

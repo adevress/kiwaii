@@ -45,43 +45,44 @@ struct OperationServer {
   template <class Configure> void start(Configure configure, http::ServerOptions options = {}) {
     auto promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
     auto future = promise->get_future();
-    thread = std::thread([configure = std::move(configure), options = std::move(options),
-                          promise = std::move(promise)]() mutable {
-      auto session = ServerSession::Ptr::make_with_allocator(std::pmr::new_delete_resource());
-      auto created = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
-      if (!created.has_value()) {
-        promise->set_value(0);
-        return;
-      }
-      session->engine = std::move(*created);
-      http::Router router;
-      configure(router);
-      // the stop route runs on the engine thread, so stopping the ring there is safe
-      router.add(http::Method::Get, "/__stop",
-                 [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams&) {
-                   submit(ring, slot, http::prepare_reply(http::ServerResponse::make(http::Status::Ok, "bye\n")),
+    thread = std::thread(
+        [configure = std::move(configure), options = std::move(options), promise = std::move(promise)]() mutable {
+          auto session = ServerSession::Ptr::make_with_allocator(std::pmr::new_delete_resource());
+          auto created = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
+          if (!created.has_value()) {
+            promise->set_value(0);
+            return;
+          }
+          session->engine = std::move(*created);
+          http::Router router;
+          configure(router);
+          // the stop route runs on the engine thread, so stopping the ring there is safe
+          router.add(
+              http::Method::Get, "/__stop",
+              [](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request&, const http::RouteParams&) {
+                submit(ring, slot, http::prepare_response(http::ServerResponse::make(http::Status::Ok, "bye\n")),
+                       [](dojio::RingEngine&, dojio::Result<void>) {});
+                ring.request_stop();
+              });
+          submit(*session->engine, http::prepare_listen(dojio::Ipv4Endpoint::loopback(0), std::move(options)),
+                 [session, promise, router = std::move(router)](dojio::RingEngine& ring,
+                                                                dojio::Result<http::HttpServer> result) mutable {
+                   if (!result.has_value()) {
+                     promise->set_value(0);
+                     return;
+                   }
+                   session->server.emplace(std::move(*result));
+                   promise->set_value(session->server->port());
+                   submit(ring, *session->server,
+                          http::prepare_accept([router = std::move(router)](dojio::RingEngine& inner,
+                                                                            http::ResponseWriter slot,
+                                                                            const http::Request& request) mutable {
+                            router.dispatch(inner, std::move(slot), request);
+                          }),
                           [](dojio::RingEngine&, dojio::Result<void>) {});
-                   ring.request_stop();
                  });
-      submit(*session->engine, http::prepare_listen(dojio::Ipv4Endpoint::loopback(0), std::move(options)),
-             [session, promise, router = std::move(router)](dojio::RingEngine& ring,
-                                                            dojio::Result<http::HttpServer> result) mutable {
-               if (!result.has_value()) {
-                 promise->set_value(0);
-                 return;
-               }
-               session->server.emplace(std::move(*result));
-               promise->set_value(session->server->port());
-               submit(
-                   ring, *session->server,
-                   http::prepare_accept([router = std::move(router)](dojio::RingEngine& inner, http::ResponseSlot slot,
-                                                                     const http::Request& request) mutable {
-                     router.dispatch(inner, std::move(slot), request);
-                   }),
-                   [](dojio::RingEngine&, dojio::Result<void>) {});
-             });
-      session->engine->process(dojio::RingEngine::ProcessMode::Forever);
-    });
+          session->engine->process(dojio::RingEngine::ProcessMode::Forever);
+        });
     port = future.get();
   }
 
@@ -99,8 +100,8 @@ struct OperationServer {
 };
 
 /// Minimal JSON-free echo of one path parameter.
-void reply_ok(dojio::RingEngine& ring, http::ResponseSlot slot, std::string body) {
-  submit(ring, slot, http::prepare_reply(http::ServerResponse::make(http::Status::Ok, body)),
+void reply_ok(dojio::RingEngine& ring, http::ResponseWriter slot, std::string body) {
+  submit(ring, slot, http::prepare_response(http::ServerResponse::make(http::Status::Ok, body)),
          [](dojio::RingEngine&, dojio::Result<void>) {});
 }
 
@@ -110,28 +111,32 @@ TEST_CASE("router: static, parameter, catch-all, 404 and 405") {
   OperationServer server;
   server.start([](http::Router& router) {
     router.add(http::Method::Get, "/hello",
-               [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams&) {
+               [](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request&, const http::RouteParams&) {
                  reply_ok(ring, std::move(slot), "hello");
                });
-    router.add(http::Method::Get, "/users/{{id}}",
-               [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams& p) {
-                 reply_ok(ring, std::move(slot), std::string{"user:"} + std::string{p.get("id")});
-               });
-    router.add(http::Method::Post, "/users/{{id}}",
-               [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams& p) {
-                 reply_ok(ring, std::move(slot), std::string{"post:"} + std::string{p.get("id")});
-               });
-    router.add(http::Method::Get, "/static/{{path...}}",
-               [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams& p) {
-                 reply_ok(ring, std::move(slot), std::string{"asset:"} + std::string{p.get("path")});
-               });
+    router.add(
+        http::Method::Get, "/users/{{id}}",
+        [](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request&, const http::RouteParams& p) {
+          reply_ok(ring, std::move(slot), std::string{"user:"} + std::string{p.get("id")});
+        });
+    router.add(
+        http::Method::Post, "/users/{{id}}",
+        [](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request&, const http::RouteParams& p) {
+          reply_ok(ring, std::move(slot), std::string{"post:"} + std::string{p.get("id")});
+        });
+    router.add(
+        http::Method::Get, "/static/{{path...}}",
+        [](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request&, const http::RouteParams& p) {
+          reply_ok(ring, std::move(slot), std::string{"asset:"} + std::string{p.get("path")});
+        });
     // backtracking: the static /a/b/d must not shadow the parameter route /a/{{x}}/c
-    router.add(http::Method::Get, "/a/{{x}}/c",
-               [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams& p) {
-                 reply_ok(ring, std::move(slot), std::string{"param:"} + std::string{p.get("x")});
-               });
+    router.add(
+        http::Method::Get, "/a/{{x}}/c",
+        [](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request&, const http::RouteParams& p) {
+          reply_ok(ring, std::move(slot), std::string{"param:"} + std::string{p.get("x")});
+        });
     router.add(http::Method::Get, "/a/b/d",
-               [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams&) {
+               [](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request&, const http::RouteParams&) {
                  reply_ok(ring, std::move(slot), "static");
                });
   });
@@ -177,7 +182,7 @@ TEST_CASE("router: static, parameter, catch-all, 404 and 405") {
 
 TEST_CASE("router: pattern validation rejects malformed routes") {
   http::Router router;
-  const auto any = [](dojio::RingEngine&, http::ResponseSlot, const http::Request&, const http::RouteParams&) {};
+  const auto any = [](dojio::RingEngine&, http::ResponseWriter, const http::Request&, const http::RouteParams&) {};
   CHECK(router.add(http::Method::Get, "/a/{{x}}", any));
   CHECK_FALSE(router.add(http::Method::Get, "/a/{{}}", any));       // empty parameter name
   CHECK_FALSE(router.add(http::Method::Get, "/a/{{...}}", any));    // empty catch-all name
@@ -198,7 +203,7 @@ TEST_CASE("operations: client prepare_http_request + submit through a session ca
   OperationServer server;
   server.start([](http::Router& router) {
     router.add(http::Method::Get, "/hello",
-               [](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request&, const http::RouteParams&) {
+               [](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request&, const http::RouteParams&) {
                  reply_ok(ring, std::move(slot), "hello world");
                });
   });

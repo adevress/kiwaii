@@ -49,15 +49,6 @@ std::string describe_error(const dojio::ErrorCode& error) {
   return std::get<dojio::IoError>(error).message();
 }
 
-std::string to_lower(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c);
-  }
-  return out;
-}
-
 // ---------------------------------------------------------------------------
 // kwi fetch
 // ---------------------------------------------------------------------------
@@ -398,49 +389,6 @@ std::atomic<bool> g_stop_requested{false};
 
 void handle_sigint(int) { g_stop_requested.store(true); }
 
-/// Maps a file extension to a Content-Type.
-std::string_view content_type_for(std::string_view path) {
-  const auto dot = path.rfind('.');
-  if (dot == std::string_view::npos) {
-    return "application/octet-stream";
-  }
-  const std::string extension = to_lower(path.substr(dot));
-  if (extension == ".html" || extension == ".htm") {
-    return "text/html; charset=utf-8";
-  }
-  if (extension == ".css") {
-    return "text/css; charset=utf-8";
-  }
-  if (extension == ".js") {
-    return "text/javascript; charset=utf-8";
-  }
-  if (extension == ".json") {
-    return "application/json";
-  }
-  if (extension == ".txt" || extension == ".md") {
-    return "text/plain; charset=utf-8";
-  }
-  if (extension == ".png") {
-    return "image/png";
-  }
-  if (extension == ".jpg" || extension == ".jpeg") {
-    return "image/jpeg";
-  }
-  if (extension == ".gif") {
-    return "image/gif";
-  }
-  if (extension == ".svg") {
-    return "image/svg+xml";
-  }
-  if (extension == ".pdf") {
-    return "application/pdf";
-  }
-  if (extension == ".wasm") {
-    return "application/wasm";
-  }
-  return "application/octet-stream";
-}
-
 /// Reads a whole file with pread(2); false on any error.
 bool read_file(const std::string& path, std::string& out) {
   const std::int32_t fd = static_cast<std::int32_t>(::open(path.c_str(), O_RDONLY | O_CLOEXEC)); // C API boundary
@@ -526,7 +474,7 @@ void serve_handler(const ServeOptions& options, const http::Request& request, ht
   if (options.verbose()) {
     fmt::print(stderr, "{} {} -> {}\n", http::to_string(request.method), request.target, resolved);
   }
-  response = http::ServerResponse::make(http::Status::Ok, std::move(body), content_type_for(resolved));
+  response = http::ServerResponse::make(http::Status::Ok, std::move(body), http::mime_type(resolved));
 }
 
 /// Re-arms the SIGINT watchdog until g_stop_requested is set, then stops the
@@ -564,10 +512,11 @@ void serve_thread(const ServeOptions& options, dojio::Ipv4Endpoint endpoint, std
   started.store(true);
 
   submit(**engine, server,
-         http::prepare_accept([options](dojio::RingEngine& ring, http::ResponseSlot slot, const http::Request& req) {
+         http::prepare_accept([options](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request& req) {
            http::ServerResponse response;
            serve_handler(options, req, response);
-           submit(ring, slot, http::prepare_reply(std::move(response)), [](dojio::RingEngine&, dojio::Result<void>) {});
+           submit(ring, slot, http::prepare_response(std::move(response)),
+                  [](dojio::RingEngine&, dojio::Result<void>) {});
          }),
          [](dojio::RingEngine&, dojio::Result<void>) {});
 

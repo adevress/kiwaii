@@ -16,13 +16,19 @@
 /// request head is read into one pre-registered, cache-line aligned chunk, so
 /// the I/O path performs no per-request allocation for request parsing.
 ///
+/// One request is handled at a time per connection (HTTP/1.1 responses must be
+/// written in request order, so the next pipelined request is not parsed until
+/// the current response is provided). A request handler receives a
+/// ResponseWriter identifying the current request; submit(engine, writer,
+/// prepare_response(response), callback) sends the reply and
+/// submit(engine, writer, prepare_stream_to_body(response, size, offset, fd),
+/// callback) streams a file-backed body.
+///
 /// The primary API follows the dojio operation model:
-///  - prepare_listen() / prepare_accept() / prepare_reply() build value
+///  - prepare_listen() / prepare_accept() / prepare_response() build value
 ///    operations;
 ///  - submit(engine, operation, callback) drives them; the callback is invoked
 ///    as callback(dojio::RingEngine&, dojio::Result<...>).
-/// A request handler receives a ResponseSlot identifying the request to answer;
-/// submit(engine, slot, prepare_reply(response), callback) sends the reply.
 ///
 /// NOT THREAD SAFE (the engine is not): one HttpServer per engine thread.
 
@@ -92,6 +98,10 @@ struct ServerOptions {
   /// Size of the per-connection read buffer, i.e. the size of every chunk of
   /// the registered memory pool. Default 16 KiB.
   std::uint32_t read_buffer_size = 16 * 1024;
+  /// Size of one chunk of a streamed response body (prepare_stream_to_body):
+  /// the server reads and sends at most this many bytes at a time, so a streamed
+  /// body never needs more than one chunk in memory. Default 256 KiB.
+  std::uint64_t stream_chunk_size = 256 * 1024;
   /// Number of chunks of the registered memory pool, i.e. the maximum number
   /// of connections served concurrently. Default 1024 (16 MiB of registered
   /// memory with the default read_buffer_size).
@@ -114,13 +124,6 @@ struct ServerOptions {
   /// Minimum body read rate in bytes per second, enforced over each
   /// body_read_timeout window; 0 disables the rate check.
   std::uint64_t min_body_read_rate = 4096;
-  /// Maximum number of requests of one connection whose response is still
-  /// being built (pipelining) before reading pauses. Default 8 (0 = unbounded).
-  std::uint64_t max_pending_requests = 8;
-  /// High-water mark of the outbound queue of one connection, in bytes: over
-  /// it reading pauses until the writes drain (a slow reader cannot grow the
-  /// write queue without bound). Default 4 MiB (0 = unbounded).
-  std::uint64_t max_pending_write_bytes = 4 * 1024 * 1024;
   /// Value of the automatic Server response header.
   std::string server_name = "kiwaii/0.1";
   /// Memory resource backing the parsed request fields and the response handed
@@ -151,52 +154,133 @@ namespace detail {
 
 /// Internal server-connection state machine (defined in server.cpp).
 struct ServerConnState;
-/// Internal factory of ResponseSlot (defined in server.cpp).
+/// Internal factory of ResponseWriter / BodyStream (defined in server.cpp).
 struct ServerAccess;
+/// Type-erased response body producer (defined below).
+struct BodyProducerBase;
 
 /// Type-erased completion of a server lifecycle step (bind/listen/accept).
 using ServerCallback = kiwaii::detail::Callback<dojio::Result<void>>;
-/// Type-erased completion of a reply.
+/// Type-erased completion of a response.
 using ReplyCallback = kiwaii::detail::Callback<dojio::Result<void>>;
 
 } // namespace detail
 
-/// Identifies one request awaiting its response on a server connection.
+/// Answers the single in-flight request of a server connection.
 ///
-/// The handler receives a ResponseSlot by value and answers it with
-/// submit(engine, slot, prepare_reply(response), callback). A handler that
-/// completes a request later moves the slot into its continuation. The slot
-/// keeps the connection alive (a dojio::SharedValue reference) and replies in
-/// request order even when completions happen out of order.
-class ResponseSlot {
+/// The handler receives a ResponseWriter by value and answers it with
+/// submit(engine, writer, prepare_response(response), callback). A handler that
+/// answers later moves the writer into its continuation; the writer keeps the
+/// connection alive (a dojio::SharedValue reference) and only ever addresses the
+/// request it was created for (a stale or duplicate answer is rejected).
+///
+/// A response whose body is a file (or any readable descriptor) is sent with
+/// submit(engine, writer, prepare_stream_to_body(response, size, offset, source),
+/// callback): the head is the normal response serialization (Content-Length =
+/// size) and the server streams the body from the descriptor itself, so the
+/// handler never holds the whole body in memory. Only use it for a GET.
+class ResponseWriter {
 public:
-  ResponseSlot() = default;
-  ~ResponseSlot();
+  ResponseWriter() = default;
+  ~ResponseWriter();
 
-  ResponseSlot(ResponseSlot&& other) noexcept;
-  ResponseSlot& operator=(ResponseSlot&& other) noexcept;
-  ResponseSlot(const ResponseSlot& other) noexcept;
-  ResponseSlot& operator=(const ResponseSlot& other) noexcept;
+  ResponseWriter(ResponseWriter&& other) noexcept;
+  ResponseWriter& operator=(ResponseWriter&& other) noexcept;
+  ResponseWriter(const ResponseWriter& other) noexcept;
+  ResponseWriter& operator=(const ResponseWriter& other) noexcept;
 
-  /// True when the slot identifies a live pending request.
+  /// True when the writer still addresses a live in-flight request.
   [[nodiscard]] bool valid() const noexcept;
 
-  /// Sends response for the request this slot identifies. Returns the dojio
-  /// operation id of the underlying send when one was started.
-  dojio::OperationId reply(ServerResponse response, dojio::BoxPtr<detail::ReplyCallback> callback);
+  /// Sends response (its in-memory body) as the answer to the current request.
+  void send(ServerResponse response, dojio::BoxPtr<detail::ReplyCallback> callback);
+
+  /// Sends response, then produces its body with producer(engine, BodyStream).
+  /// The head (status + headers) is written first; if it carries a
+  /// Content-Length the body is that exact number of bytes, otherwise it is
+  /// sent chunked (any size). The producer is invoked once, after the head; it
+  /// submits body operations (prepare_body_write / prepare_body_file) and the
+  /// body ends when a completion submits nothing further. For a HEAD request
+  /// the producer is ignored (head only). callback fires once the body is done,
+  /// or on a failure (the connection is then closed).
+  void send(ServerResponse response, dojio::BoxPtr<detail::BodyProducerBase> producer,
+            dojio::BoxPtr<detail::ReplyCallback> callback);
 
 private:
   friend struct detail::ServerAccess;
-  ResponseSlot(dojio::SharedValue<detail::ServerConnState> state, std::uint64_t sequence);
+  ResponseWriter(dojio::SharedValue<detail::ServerConnState> state, std::uint64_t generation);
 
   dojio::SharedValue<detail::ServerConnState> state_;
-  std::uint64_t sequence_ = 0;
+  std::uint64_t generation_ = 0;
+};
+
+/// Writes the body of a response whose head has already been sent.
+///
+/// A BodyStream is handed to a response body producer and is the target of the
+/// body operations: prepare_body_write() (a borrowed buffer) and
+/// prepare_body_file() (a range of a file descriptor). Only one operation is in
+/// flight at a time; a completion may submit the next one. The body ends when a
+/// completion submits nothing further (or when the announced Content-Length has
+/// been written).
+class BodyStream {
+public:
+  BodyStream() = default;
+  ~BodyStream();
+
+  BodyStream(BodyStream&& other) noexcept;
+  BodyStream& operator=(BodyStream&& other) noexcept;
+  BodyStream(const BodyStream& other) noexcept;
+  BodyStream& operator=(const BodyStream& other) noexcept;
+
+  /// True when the stream still writes the current response body.
+  [[nodiscard]] bool valid() const noexcept;
+
+  /// Writes a borrowed buffer (valid until the completion callback fires).
+  void write(std::string_view data, dojio::BoxPtr<detail::ReplyCallback> callback);
+
+  /// Streams size bytes from source starting at source_offset.
+  void file(dojio::FileDescriptor source, std::uint64_t size, std::uint64_t source_offset,
+            dojio::BoxPtr<detail::ReplyCallback> callback);
+
+private:
+  friend struct detail::ServerAccess;
+  BodyStream(dojio::SharedValue<detail::ServerConnState> state, std::uint64_t generation);
+
+  dojio::SharedValue<detail::ServerConnState> state_;
+  std::uint64_t generation_ = 0;
 };
 
 namespace detail {
 
+/// Type-erased response body producer: invoked once, after the head is sent,
+/// with the BodyStream to write the body through.
+struct BodyProducerBase {
+  BodyProducerBase() = default;
+  BodyProducerBase(const BodyProducerBase&) = delete;
+  BodyProducerBase& operator=(const BodyProducerBase&) = delete;
+  virtual ~BodyProducerBase() = default;
+
+  virtual void call(dojio::RingEngine& ring, BodyStream body) = 0;
+};
+
+template <class Function> struct BodyProducerModel final : BodyProducerBase {
+  explicit BodyProducerModel(Function function) : function_(std::move(function)) {}
+
+  void call(dojio::RingEngine& ring, BodyStream body) override { function_(ring, std::move(body)); }
+
+  Function function_;
+};
+
+/// Wraps function into a BoxPtr-allocated BodyProducerBase allocated from resource.
+template <class Function>
+[[nodiscard]] dojio::BoxPtr<BodyProducerBase> make_body_producer(std::pmr::memory_resource* resource,
+                                                                 Function function) {
+  std::pmr::polymorphic_allocator<BodyProducerModel<Function>> allocator{resource};
+  return dojio::BoxPtr<BodyProducerModel<Function>>::make_with_allocator(allocator, std::move(function));
+}
+
 /// Type-erased per-request server handler: invoked once per complete request
-/// with the slot identifying it. Concrete handlers are wrapped in a model so
+/// with the writer answering it. Concrete handlers are wrapped in a model so
 /// the server never uses std::function.
 struct RequestHandlerBase {
   RequestHandlerBase() = default;
@@ -204,14 +288,14 @@ struct RequestHandlerBase {
   RequestHandlerBase& operator=(const RequestHandlerBase&) = delete;
   virtual ~RequestHandlerBase() = default;
 
-  virtual void call(dojio::RingEngine& ring, ResponseSlot slot, const Request& request) = 0;
+  virtual void call(dojio::RingEngine& ring, ResponseWriter writer, const Request& request) = 0;
 };
 
 template <class Function> struct RequestHandlerModel final : RequestHandlerBase {
   explicit RequestHandlerModel(Function function) : function_(std::move(function)) {}
 
-  void call(dojio::RingEngine& ring, ResponseSlot slot, const Request& request) override {
-    function_(ring, std::move(slot), request);
+  void call(dojio::RingEngine& ring, ResponseWriter writer, const Request& request) override {
+    function_(ring, std::move(writer), request);
   }
 
   Function function_;
@@ -337,7 +421,7 @@ struct AcceptOp {
 };
 
 /// Builds an AcceptOp from a per-request handler invoked as
-/// handler(RingEngine&, ResponseSlot, const Request&).
+/// handler(RingEngine&, ResponseWriter, const Request&).
 template <class Handler>
 [[nodiscard]] AcceptOp prepare_accept(Handler handler,
                                       std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
@@ -345,16 +429,27 @@ template <class Handler>
 }
 
 /// Operation sending one response on a server connection.
-struct ReplyOp {
+struct ResponseOp {
   ServerResponse response;
+  /// Optional body producer (invoked once, after the head, to stream the body).
+  dojio::BoxPtr<detail::BodyProducerBase> producer;
   std::pmr::memory_resource* resource = std::pmr::get_default_resource();
   using result_value = void;
   using result = dojio::Result<result_value>;
 };
 
-/// Builds a ReplyOp carrying response.
-[[nodiscard]] ReplyOp prepare_reply(ServerResponse response,
-                                    std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+/// Builds a ResponseOp sending response with its in-memory body.
+[[nodiscard]] ResponseOp prepare_response(ServerResponse response,
+                                          std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+
+/// Builds a ResponseOp sending response's head, then producing the body with
+/// producer(engine, BodyStream). The body is fixed-length when response carries
+/// a Content-Length header, chunked otherwise; for a HEAD request the producer
+/// is ignored (head only).
+template <class Producer> [[nodiscard]] ResponseOp prepare_response(ServerResponse response, Producer producer) {
+  auto* resource = std::pmr::get_default_resource();
+  return ResponseOp{std::move(response), detail::make_body_producer(resource, std::move(producer)), resource};
+}
 
 /// Submits a listener creation. The callback is invoked as
 /// callback(RingEngine&, dojio::Result<HttpServer>).
@@ -386,15 +481,76 @@ dojio::OperationId submit(dojio::RingEngine& engine, const HttpServer& server, A
                        kiwaii::detail::make_callback<dojio::Result<void>>(op.resource, std::move(callback)));
 }
 
-/// Submits a reply on a response slot. The callback is invoked as
+/// Submits a response on a response writer. The callback is invoked as
 /// callback(RingEngine&, dojio::Result<void>).
 template <class Callback>
-dojio::OperationId submit(dojio::RingEngine& engine, ResponseSlot slot, ReplyOp op, Callback callback) {
-  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, ReplyOp::result>,
+dojio::OperationId submit(dojio::RingEngine& engine, ResponseWriter writer, ResponseOp op, Callback callback) {
+  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, ResponseOp::result>,
                 "callback must be invocable as callback(RingEngine&, Result<void>)");
   (void)engine;
-  return slot.reply(std::move(op.response),
-                    kiwaii::detail::make_callback<dojio::Result<void>>(op.resource, std::move(callback)));
+  if (op.producer) {
+    writer.send(std::move(op.response), std::move(op.producer),
+                kiwaii::detail::make_callback<dojio::Result<void>>(op.resource, std::move(callback)));
+  } else {
+    writer.send(std::move(op.response),
+                kiwaii::detail::make_callback<dojio::Result<void>>(op.resource, std::move(callback)));
+  }
+  return dojio::k_invalid_operation_id;
+}
+
+/// Operation writing a borrowed buffer as body bytes.
+struct BodyWriteOp {
+  /// Borrowed: the caller keeps it alive until the completion callback fires.
+  std::string_view data;
+  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  using result_value = void;
+  using result = dojio::Result<result_value>;
+};
+
+/// Builds a BodyWriteOp from a borrowed buffer.
+[[nodiscard]] BodyWriteOp prepare_body_write(std::string_view data,
+                                             std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+
+/// Submits a body write. The callback is invoked as
+/// callback(RingEngine&, dojio::Result<void>) once the bytes have been written.
+template <class Callback>
+dojio::OperationId submit(dojio::RingEngine& engine, BodyStream body, BodyWriteOp op, Callback callback) {
+  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, BodyWriteOp::result>,
+                "callback must be invocable as callback(RingEngine&, Result<void>)");
+  (void)engine;
+  body.write(op.data, kiwaii::detail::make_callback<dojio::Result<void>>(op.resource, std::move(callback)));
+  return dojio::k_invalid_operation_id;
+}
+
+/// Operation streaming a range of a file descriptor as body bytes.
+struct BodyFileOp {
+  /// Descriptor the body is read from (borrowed, not closed by the server).
+  dojio::FileDescriptor source;
+  /// Number of bytes to stream.
+  std::uint64_t size = 0;
+  /// Offset in source at which the range starts.
+  std::uint64_t source_offset = 0;
+  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  using result_value = void;
+  using result = dojio::Result<result_value>;
+};
+
+/// Builds a BodyFileOp streaming size bytes from source starting at source_offset.
+[[nodiscard]] BodyFileOp prepare_body_file(dojio::FileDescriptor source, std::uint64_t size,
+                                           std::uint64_t source_offset,
+                                           std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+
+/// Submits a file body stream. The callback is invoked as
+/// callback(RingEngine&, dojio::Result<void>) once the range has been sent, or
+/// on a read/write failure.
+template <class Callback>
+dojio::OperationId submit(dojio::RingEngine& engine, BodyStream body, BodyFileOp op, Callback callback) {
+  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, BodyFileOp::result>,
+                "callback must be invocable as callback(RingEngine&, Result<void>)");
+  (void)engine;
+  body.file(op.source, op.size, op.source_offset,
+            kiwaii::detail::make_callback<dojio::Result<void>>(op.resource, std::move(callback)));
+  return dojio::k_invalid_operation_id;
 }
 
 } // namespace kiwaii::http

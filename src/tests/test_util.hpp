@@ -232,19 +232,19 @@ struct RunningServer {
       }
       submit(*session->reactor, *holder->server,
              kiwaii::http::prepare_accept([session, h = std::move(handler)](dojio::RingEngine& ring,
-                                                                            kiwaii::http::ResponseSlot slot,
+                                                                            kiwaii::http::ResponseWriter slot,
                                                                             const kiwaii::http::Request& req) mutable {
                if (req.path() == "/__stop") {
-                 submit(
-                     ring, slot,
-                     kiwaii::http::prepare_reply(kiwaii::http::ServerResponse::make(kiwaii::http::Status::Ok, "bye\n")),
-                     [](dojio::RingEngine&, dojio::Result<void>) {});
+                 submit(ring, slot,
+                        kiwaii::http::prepare_response(
+                            kiwaii::http::ServerResponse::make(kiwaii::http::Status::Ok, "bye\n")),
+                        [](dojio::RingEngine&, dojio::Result<void>) {});
                  session->reactor->request_stop();
                  return;
                }
                kiwaii::http::ServerResponse response;
                h(req, response);
-               submit(ring, slot, kiwaii::http::prepare_reply(std::move(response)),
+               submit(ring, slot, kiwaii::http::prepare_response(std::move(response)),
                       [](dojio::RingEngine&, dojio::Result<void>) {});
              }),
              [](dojio::RingEngine&, dojio::Result<void>) {});

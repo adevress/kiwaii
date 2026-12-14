@@ -102,20 +102,21 @@ private:
 namespace detail {
 
 /// Type-erased route handler: invoked as
-/// handler(RingEngine&, ResponseSlot, const Request&, const RouteParams&).
+/// handler(RingEngine&, ResponseWriter, const Request&, const RouteParams&).
 struct RouteHandlerBase {
   RouteHandlerBase() = default;
   RouteHandlerBase(const RouteHandlerBase&) = delete;
   RouteHandlerBase& operator=(const RouteHandlerBase&) = delete;
   virtual ~RouteHandlerBase() = default;
 
-  virtual void call(dojio::RingEngine& ring, ResponseSlot slot, const Request& request, const RouteParams& params) = 0;
+  virtual void call(dojio::RingEngine& ring, ResponseWriter slot, const Request& request,
+                    const RouteParams& params) = 0;
 };
 
 template <class Function> struct RouteHandlerModel final : RouteHandlerBase {
   explicit RouteHandlerModel(Function function) : function_(std::move(function)) {}
 
-  void call(dojio::RingEngine& ring, ResponseSlot slot, const Request& request, const RouteParams& params) override {
+  void call(dojio::RingEngine& ring, ResponseWriter slot, const Request& request, const RouteParams& params) override {
     function_(ring, std::move(slot), request, params);
   }
 
@@ -182,7 +183,7 @@ public:
 
   /// Matches request and invokes the matching route handler. Sends a 404 (no
   /// route) or 405 (path matched, method did not) itself when needed.
-  void dispatch(dojio::RingEngine& engine, ResponseSlot slot, const Request& request) const;
+  void dispatch(dojio::RingEngine& engine, ResponseWriter slot, const Request& request) const;
 
   /// Number of registered (method, pattern) routes.
   [[nodiscard]] std::uint64_t size() const noexcept { return route_count_; }

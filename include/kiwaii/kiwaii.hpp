@@ -7,8 +7,10 @@
 #include <kiwaii/dns/dns.hpp>
 #include <kiwaii/http/client.hpp>
 #include <kiwaii/http/compression.hpp>
+#include <kiwaii/http/escape.hpp>
 #include <kiwaii/http/headers.hpp>
 #include <kiwaii/http/message.hpp>
+#include <kiwaii/http/mime.hpp>
 #include <kiwaii/http/multipart.hpp>
 #include <kiwaii/http/parser.hpp>
 #include <kiwaii/http/router.hpp>
