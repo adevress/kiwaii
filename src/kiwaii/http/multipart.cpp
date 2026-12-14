@@ -308,8 +308,7 @@ std::string build_multipart_body(std::string_view boundary, const std::vector<Mu
       out += "\r\n";
     }
     // keep any other explicitly set headers, never emitting an invalid field
-    for (const auto& [hname, hvalue, hhash] : part.headers) {
-      (void)hhash;
+    for (const auto& [hname, hvalue] : part.headers) {
       if (header_name_equals(hname, "content-disposition") || header_name_equals(hname, "content-type")) {
         continue;
       }

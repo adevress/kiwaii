@@ -516,21 +516,26 @@ ParseError RequestParser::parse_request_line(std::string_view line) {
 
 ParseError RequestParser::validate_head() {
   // RFC 9112 section 3.2: an HTTP/1.1 request must carry exactly one Host field
-  // (a duplicated Host is rejected earlier, when the head is parsed)
-  if (request_.version == Version::Http11 && !request_.headers.contains("host")) {
-    return ParseError::MissingHost;
+  if (request_.version == Version::Http11) {
+    const auto hosts = request_.headers.get_all("host");
+    if (hosts.size() != 1) {
+      return ParseError::MissingHost;
+    }
   }
-  // message framing (RFC 9112 section 6)
-  const auto te_value = request_.headers.get("transfer-encoding");
-  const auto cl_value = request_.headers.get("content-length");
-  if (te_value.has_value()) {
+  // message framing (RFC 9112 section 6); a field name may repeat, so every
+  // value of the framing fields is considered
+  const auto te_values = request_.headers.get_all("transfer-encoding");
+  const auto cl_values = request_.headers.get_all("content-length");
+  if (!te_values.empty()) {
     // Transfer-Encoding and Content-Length together: reject (request smuggling, RFC 9112 section 6.3)
-    if (cl_value.has_value()) {
+    if (!cl_values.empty()) {
       return ParseError::ConflictingFraming;
     }
     std::vector<std::string_view> codings;
-    for (const auto& c : detail::split_commas(*te_value)) {
-      codings.push_back(c);
+    for (const auto& te : te_values) {
+      for (const auto& c : detail::split_commas(te)) {
+        codings.push_back(c);
+      }
     }
     if (codings.empty() || codings.back().empty()) {
       return ParseError::BadHeader;
@@ -552,9 +557,8 @@ ParseError RequestParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::Chunked, 0);
     return ParseError::None;
   }
-  if (cl_value.has_value()) {
+  if (!cl_values.empty()) {
     std::uint64_t length = 0;
-    const std::array<std::string_view, 1> cl_values{*cl_value};
     const ParseError e = detail::parse_content_length_list(cl_values, length);
     if (e != ParseError::None) {
       return e;
@@ -755,12 +759,14 @@ ParseError ResponseParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::None, 0);
     return ParseError::None;
   }
-  const auto te_value = response_.headers.get("transfer-encoding");
-  if (te_value.has_value()) {
+  const auto te_values = response_.headers.get_all("transfer-encoding");
+  if (!te_values.empty()) {
     // Transfer-Encoding overrides Content-Length in a response (RFC 9112 section 6.3)
     std::vector<std::string_view> codings;
-    for (const auto& c : detail::split_commas(*te_value)) {
-      codings.push_back(c);
+    for (const auto& te : te_values) {
+      for (const auto& c : detail::split_commas(te)) {
+        codings.push_back(c);
+      }
     }
     if (codings.empty() || codings.back().empty()) {
       return ParseError::BadHeader;
@@ -780,10 +786,9 @@ ParseError ResponseParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::Chunked, 0);
     return ParseError::None;
   }
-  const auto cl_value = response_.headers.get("content-length");
-  if (cl_value.has_value()) {
+  const auto cl_values = response_.headers.get_all("content-length");
+  if (!cl_values.empty()) {
     std::uint64_t length = 0;
-    const std::array<std::string_view, 1> cl_values{*cl_value};
     const ParseError e = detail::parse_content_length_list(cl_values, length);
     if (e != ParseError::None) {
       return e;

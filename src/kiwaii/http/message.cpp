@@ -396,45 +396,19 @@ std::string serialize_request(const ClientRequest& request) {
   out += ' ';
   out += to_string(request.version);
   out += "\r\n";
-  // A field is emitted only when its name/value is valid and its name was not
-  // already emitted (a writer only allows duplicates through append; a
-  // duplicated field is ambiguous to the peer). Framing is decided on the
+  // An untrusted field (e.g. reflected by a caller) must never inject CRLF into
+  // the request head, so an invalid field is dropped. Framing is decided on the
   // fields that are actually emitted, so a dropped Content-Length or
   // Transfer-Encoding never leaves the body framed by a header that is absent
-  // from the wire.
-  const auto is_emitted = [&request](std::uint64_t index, std::string_view name, std::string_view value) {
-    if (!is_valid_header_name(name) || !is_valid_header_value(value)) {
-      return false;
-    }
-    std::uint64_t previous_index = 0;
-    for (auto previous = request.headers.begin(); previous_index < index; ++previous, previous_index += 1) {
-      if (header_name_equals(std::get<0>(*previous), name)) {
-        return false;
-      }
-    }
-    return true;
-  };
+  // from the wire. A repeated field name is allowed (RFC 9110 section 5.2).
   bool has_cl = false;
   bool has_te = false;
-  {
-    std::uint64_t index = 0;
-    for (auto it = request.headers.begin(); it != request.headers.end(); ++it, index += 1) {
-      const auto& [name, value, hash] = *it;
-      (void)hash;
-      if (!is_emitted(index, name, value)) {
-        continue;
-      }
-      has_cl = has_cl || header_name_equals(name, "content-length");
-      has_te = has_te || header_name_equals(name, "transfer-encoding");
-    }
-  }
-  std::uint64_t index = 0;
-  for (auto it = request.headers.begin(); it != request.headers.end(); ++it, index += 1) {
-    const auto& [name, value, hash] = *it;
-    (void)hash;
-    if (!is_emitted(index, name, value)) {
+  for (const auto& [name, value] : request.headers) {
+    if (!is_valid_header_name(name) || !is_valid_header_value(value)) {
       continue;
     }
+    has_cl = has_cl || header_name_equals(name, "content-length");
+    has_te = has_te || header_name_equals(name, "transfer-encoding");
     out += name;
     out += ": ";
     out += value;

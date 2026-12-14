@@ -160,8 +160,7 @@ TEST_CASE("parser: errors") {
   }
   SUBCASE("duplicated Host on HTTP/1.1") {
     http::RequestParser parser{k_default_max_header};
-    // a duplicated field name is rejected when the header reader is built
-    CHECK(parser.feed("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").error == http::ParseError::BadHeader);
+    CHECK(parser.feed("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").error == http::ParseError::MissingHost);
   }
   SUBCASE("Host optional on HTTP/1.0") {
     http::RequestParser parser{k_default_max_header};
@@ -190,9 +189,8 @@ TEST_CASE("parser: errors") {
     CHECK(parser.feed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n").error ==
           http::ParseError::BadContentLength);
     http::RequestParser p2{k_default_max_header};
-    // duplicated Content-Length fields are rejected as a duplicate field name
     CHECK(p2.feed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n").error ==
-          http::ParseError::BadHeader);
+          http::ParseError::BadContentLength);
   }
   SUBCASE("identical Content-Length list is accepted") {
     http::RequestParser parser{k_default_max_header};
@@ -345,4 +343,14 @@ TEST_CASE("parser: detail helpers") {
   CHECK_FALSE(http::detail::parse_version_token("HTTP/2.0", major).has_value());
   CHECK(major);
   CHECK_FALSE(http::detail::parse_version_token("HTTP/1", major).has_value());
+}
+
+TEST_CASE("parser: repeated request fields are preserved") {
+  http::RequestParser parser{k_default_max_header};
+  const auto r = parser.feed("GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n");
+  CHECK(r.step == http::RequestParser::Step::Message);
+  const auto all = parser.request().headers.get_all("cookie");
+  REQUIRE(all.size() == 2);
+  CHECK(all[0] == "a=1");
+  CHECK(all[1] == "b=2");
 }

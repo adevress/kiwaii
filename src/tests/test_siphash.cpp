@@ -1,7 +1,6 @@
 #include <doctest/doctest.h>
 
 #include <kiwaii/http/headers.hpp>
-#include <kiwaii/http/headers_internal.hpp>
 #include <kiwaii/siphash.hpp>
 
 #include <array>
@@ -102,15 +101,4 @@ TEST_CASE("siphash24: long inputs and the length byte") {
     CAPTURE(c.size);
     CHECK(kiwaii::siphash24(data, k_key_low, k_key_high) == c.expected);
   }
-}
-
-TEST_CASE("header_name_hash (internal): ASCII case-insensitive") {
-  using kiwaii::http::detail::header_name_hash;
-  CHECK(header_name_hash("Content-Type") == header_name_hash("content-type"));
-  CHECK(header_name_hash("Content-Type") == header_name_hash("CONTENT-TYPE"));
-  CHECK(header_name_hash("Content-Type") == header_name_hash("cOnTeNt-TyPe"));
-  CHECK(header_name_hash("Host") == header_name_hash("hOsT"));
-  CHECK(header_name_hash("") == header_name_hash(""));
-  // a name and its longer variant are distinct
-  CHECK(header_name_hash("Accept") != header_name_hash("Accept-Encoding"));
 }

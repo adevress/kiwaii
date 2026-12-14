@@ -267,8 +267,7 @@ struct HttpServer::Core {
     out += ' ';
     out += reason_phrase(res.status);
     out += "\r\n";
-    for (const auto& [name, header_value, hash] : res.headers) {
-      (void)hash;
+    for (const auto& [name, header_value] : res.headers) {
       // never serialize an invalid field: a handler reflecting attacker data
       // into a header value could otherwise split the response
       if (!is_valid_header_name(name) || !is_valid_header_value(header_value)) {
@@ -647,10 +646,9 @@ struct ServerConnState {
           // the request header section is an immutable reader: rebuild it so the
           // handler sees the decoded entity (no Content-Encoding, new length)
           HeadersWriter rewritten{server_.options_.resource};
-          for (const auto& [name, header_value, hash] : req.headers) {
-            (void)hash;
+          for (const auto& [name, header_value] : req.headers) {
             if (!header_name_equals(name, "content-encoding")) {
-              rewritten.set(name, header_value);
+              rewritten.append(name, header_value);
             }
           }
           char len_buf[20];

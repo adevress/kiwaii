@@ -159,3 +159,13 @@ TEST_CASE("response parser: pipelined responses in one buffer") {
   CHECK(http::value(parser.response().status) == 404);
   CHECK(parser.response().body == "B");
 }
+
+TEST_CASE("response parser: repeated Set-Cookie fields are preserved") {
+  http::ResponseParser parser{k_max_header};
+  const auto r = parser.feed("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n");
+  CHECK(r.step == http::ResponseParser::Step::Message);
+  const auto all = parser.response().headers.get_all("set-cookie");
+  REQUIRE(all.size() == 2);
+  CHECK(all[0] == "a=1");
+  CHECK(all[1] == "b=2");
+}

@@ -255,8 +255,7 @@ private:
     if (options_.include() || options_.head()) {
       out +=
           fmt::format("{} {} {}\r\n", http::to_string(response.version), status, http::reason_phrase(response.status));
-      for (const auto& [name, value, hash] : response.headers) {
-        (void)hash;
+      for (const auto& [name, value] : response.headers) {
         out += fmt::format("{}: {}\r\n", name, value);
       }
       out += "\r\n";

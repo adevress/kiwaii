@@ -576,10 +576,9 @@ struct HttpSessionCache::Impl::Connection {
         // the header section is an immutable reader: rebuild it without the
         // Content-Encoding field and with the decoded length
         http::HeadersWriter rewritten{impl->options.resource};
-        for (const auto& [name, header_value, hash] : res.headers) {
-          (void)hash;
+        for (const auto& [name, header_value] : res.headers) {
           if (!http::header_name_equals(name, "content-encoding")) {
-            rewritten.set(name, header_value);
+            rewritten.append(name, header_value);
           }
         }
         char len_buf[20];
