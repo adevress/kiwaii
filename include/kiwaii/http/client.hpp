@@ -3,11 +3,11 @@
 /// Asynchronous HTTP/1.1 client built entirely on dojio (io_uring): one
 /// dojio::RingEngine drives the connection with non-blocking operations only.
 ///
-/// The client speaks HTTP/1.1 (RFC 9112 / RFC 9110): keep-alive, pipelined
-/// requests with responses delivered in order, Content-Length and chunked
-/// bodies, read-until-close responses, transparent gzip/deflate decoding of
-/// responses, and Expect-free request sending with Content-Length or chunked
-/// framing.
+/// The client speaks HTTP/1.1 (RFC 9112 / RFC 9110): keep-alive (one request in
+/// flight per connection, the connection returned to the pool for reuse),
+/// Content-Length and chunked bodies, read-until-close responses, transparent
+/// gzip/deflate decoding of responses, and Expect-free request sending with
+/// Content-Length or chunked framing.
 ///
 /// The API is value based and follows the dojio operation model:
 ///  - HttpSessionCache::make() builds a shared, pimpl session cache (the

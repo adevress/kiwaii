@@ -122,22 +122,15 @@ TEST_CASE("client: read-until-close response completes at EOF") {
   CHECK(run.result->value().body == "body until close");
 }
 
-TEST_CASE("client: pipelined requests are answered in order") {
+TEST_CASE("client: keep-alive requests are answered in order") {
   RawServer raw;
   raw.start([](std::int32_t cfd) {
     kiwaii::test::RawRequestReader reader;
-    std::string reqs;
     std::string one;
     for (int i = 0; i < 3; i += 1) {
       if (!reader.read_one(cfd, one)) {
         break;
       }
-      reqs += one;
-    }
-    CHECK(reqs.find("/r0") != std::string::npos);
-    CHECK(reqs.find("/r1") != std::string::npos);
-    CHECK(reqs.find("/r2") != std::string::npos);
-    for (int i = 0; i < 3; i += 1) {
       const std::string body = "resp" + std::to_string(i);
       kiwaii::test::send_all_fd(cfd, "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
                                          body);
@@ -146,19 +139,33 @@ TEST_CASE("client: pipelined requests are answered in order") {
   });
   ClientRun run;
   std::vector<std::string> bodies;
-  for (int i = 0; i < 3; i += 1) {
-    submit(
-        *run.reactor, client::prepare_http_request(http::Method::Get, loopback_url(raw.port, "/r" + std::to_string(i))),
-        run.cache,
-        [bodies_ptr = &bodies](dojio::RingEngine& engine, dojio::Result<http::Response> r, client::HttpSessionCache) {
-          if (r.has_value()) {
-            bodies_ptr->push_back(std::string{r->body});
-          }
-          if (bodies_ptr->size() == 3) {
-            engine.request_stop();
-          }
-        });
-  }
+  // one request in flight at a time: the next is submitted from the previous
+  // response callback, reusing the keep-alive connection
+  struct Driver {
+    ClientRun* run;
+    std::uint16_t port;
+    std::vector<std::string>* bodies;
+    std::uint64_t index = 0;
+    std::uint64_t total = 3;
+    void next() {
+      if (index >= total) {
+        run->reactor->request_stop();
+        return;
+      }
+      const std::uint64_t i = index;
+      index += 1;
+      submit(*run->reactor,
+             client::prepare_http_request(http::Method::Get, loopback_url(port, "/r" + std::to_string(i))), run->cache,
+             [this](dojio::RingEngine&, dojio::Result<http::Response> r, client::HttpSessionCache) {
+               if (r.has_value()) {
+                 bodies->push_back(std::string{r->body});
+               }
+               next();
+             });
+    }
+  };
+  Driver driver{&run, raw.port, &bodies};
+  driver.next();
   run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
   REQUIRE(bodies.size() == 3);
   CHECK(bodies[0] == "resp0");

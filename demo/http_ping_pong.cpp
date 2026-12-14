@@ -20,11 +20,10 @@
 // SharedValue session state, so the callbacks never hold a pointer to a stack
 // resource either.
 //
-// Two client driver modes share one keep-alive connection (HTTP/1.1
-// pipelining):
-//  - --pipeline D keeps D requests in flight at all times (a sliding window);
-//  - --batch B sends B requests in one go, waits for the whole batch to come
-//    back, then sends the next batch (a strict barrier between batches).
+// The client uses one keep-alive connection (HTTP/1.1) and keeps exactly one
+// request in flight: it submits the next request from the previous response
+// callback. --pipeline and --batch are accepted for compatibility but the
+// connection is not pipelined.
 //
 // Usage: demo_http_ping_pong [--requests N] [--pipeline D] [--batch B] [--entries E] [--sqpoll]
 
@@ -244,67 +243,30 @@ struct ClientSession {
            });
   }
 
-  /// Pipelined mode: keeps `pipeline` requests in flight until `target`
-  /// responses have been received.
-  void fill(const Ptr& self, dojio::RingEngine& ring) {
-    while (self->phase == Phase::Running && self->sent < self->target && self->sent - self->received < self->pipeline) {
-      self->sent += 1;
-      submit(
-          ring, self->make_request(self->ping), self->cache,
-          [self](dojio::RingEngine& inner, dojio::Result<http::Response> response, kiwaii::client::HttpSessionCache) {
-            if (self->phase == Phase::Done) {
-              return;
-            }
-            self->received += 1;
-            if (!response.has_value()) {
-              self->phase = Phase::Done;
-              inner.request_stop();
-              return;
-            }
-            if (self->received >= self->target) {
-              self->finish(self, inner);
-              return;
-            }
-            self->fill(self, inner);
-          });
-    }
-  }
-
-  /// Batch mode: submits up to `batch` requests in one go, then waits for every
-  /// one of them before arming the next batch.
-  void send_batch(const Ptr& self, dojio::RingEngine& ring) {
-    if (self->phase != Phase::Running) {
+  /// Keep-alive mode: one request in flight at a time; the next request is
+  /// submitted when the previous response arrives.
+  void next(const Ptr& self, dojio::RingEngine& ring) {
+    if (self->phase != Phase::Running || self->sent >= self->target) {
       return;
     }
-    const std::uint64_t count = std::min(self->batch, self->target - self->sent);
-    if (count == 0) {
-      return;
-    }
-    self->batch_left = count;
-    for (std::uint64_t i = 0; i < count; i += 1) {
-      self->sent += 1;
-      submit(
-          ring, self->make_request(self->ping), self->cache,
-          [self](dojio::RingEngine& inner, dojio::Result<http::Response> response, kiwaii::client::HttpSessionCache) {
-            if (self->phase == Phase::Done) {
-              return;
-            }
-            self->received += 1;
-            if (!response.has_value()) {
-              self->phase = Phase::Done;
-              inner.request_stop();
-              return;
-            }
-            if (self->received >= self->target) {
-              self->finish(self, inner);
-              return;
-            }
-            self->batch_left -= 1;
-            if (self->batch_left == 0) {
-              self->send_batch(self, inner);
-            }
-          });
-    }
+    self->sent += 1;
+    submit(ring, self->make_request(self->ping), self->cache,
+           [self](dojio::RingEngine& inner, dojio::Result<http::Response> response, kiwaii::client::HttpSessionCache) {
+             if (self->phase == Phase::Done) {
+               return;
+             }
+             self->received += 1;
+             if (!response.has_value()) {
+               self->phase = Phase::Done;
+               inner.request_stop();
+               return;
+             }
+             if (self->received >= self->target) {
+               self->finish(self, inner);
+               return;
+             }
+             self->next(self, inner);
+           });
   }
 };
 
@@ -343,11 +305,7 @@ void run_client(const Options& options) {
       return;
     }
     session->start = std::chrono::steady_clock::now();
-    if (session->batch > 0) {
-      session->send_batch(session, **engine);
-    } else {
-      session->fill(session, **engine);
-    }
+    session->next(session, **engine);
     (**engine).process(dojio::RingEngine::ProcessMode::Forever);
   }
 
@@ -362,13 +320,7 @@ void run_client(const Options& options) {
   }
   const double requests_per_second = static_cast<double>(session->received) / seconds;
   constexpr double pong_bytes = 4.0; // "pong"
-  if (options.batch > 0) {
-    fmt::print("kiwaii HTTP ping/pong (1 client thread, batch {}{})\n", options.batch,
-               options.sqpoll ? ", sqpoll" : "");
-  } else {
-    fmt::print("kiwaii HTTP ping/pong (1 client thread, pipeline {}{})\n", options.pipeline,
-               options.sqpoll ? ", sqpoll" : "");
-  }
+  fmt::print("kiwaii HTTP ping/pong (1 client thread, keep-alive{})\n", options.sqpoll ? ", sqpoll" : "");
   fmt::print("  server: 1 thread, registered-buffer pool, keep-alive, 1 connection\n");
   fmt::print("  requests: {} in {:.3f} s\n", session->received, seconds);
   fmt::print("  throughput: {:.0f} requests/s ({:.1f} MiB/s of \"pong\")\n", requests_per_second,
