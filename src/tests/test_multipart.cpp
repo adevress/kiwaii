@@ -79,12 +79,9 @@ TEST_CASE("multipart: quoted-string escapes in content-disposition") {
 
 TEST_CASE("multipart: build then parse round trip") {
   const std::string boundary = "roundtrip-boundary";
-  http::MultipartPart text;
-  text.headers.set("content-disposition", "form-data; name=\"comment\"");
+  auto text = http::make_multipart_part("comment");
   text.data = "hello multipart";
-  http::MultipartPart file;
-  file.headers.set("content-disposition", "form-data; name=\"f\"; filename=\"a.txt\"");
-  file.headers.set("content-type", "text/plain");
+  auto file = http::make_multipart_part("f", "a.txt", "text/plain");
   file.data = "file\r\ncontent\r\n";
   std::vector<http::MultipartPart> parts;
   parts.push_back(std::move(text));
@@ -105,4 +102,32 @@ TEST_CASE("multipart: empty form (close delimiter only)") {
   auto form = http::parse_multipart("--b--\r\n", "b");
   REQUIRE(form.has_value());
   CHECK(form->parts.empty());
+}
+
+TEST_CASE("multipart: build escapes a quoted filename and drops injected headers") {
+  auto part = http::make_multipart_part("f", "a\"b.txt", "text/plain");
+  part.data = "x";
+  std::vector<http::MultipartPart> parts;
+  parts.push_back(std::move(part));
+  const std::string body = http::build_multipart_body("b", parts);
+  // the quote inside the filename is backslash-escaped on the wire
+  CHECK(body.find("filename=\"a\\\"b.txt\"") != std::string::npos);
+  // and the body round-trips to the same filename
+  auto form = http::parse_multipart(body, "b");
+  REQUIRE(form.has_value());
+  REQUIRE(form->parts.size() == 1);
+  CHECK(form->parts[0].filename() == "a\"b.txt");
+}
+
+TEST_CASE("multipart: an invalid boundary or injected name cannot break the framing") {
+  // a boundary with CRLF is rejected: no body is produced
+  CHECK(http::build_multipart_body("bad\r\nboundary", {}).empty());
+  // a name carrying CRLF cannot inject a header: the value is dropped by the
+  // header reader (its writer rejects the field) and never reaches the wire
+  auto part = http::make_multipart_part("x\r\ninjected: 1");
+  part.data = "y";
+  std::vector<http::MultipartPart> parts;
+  parts.push_back(std::move(part));
+  const std::string body = http::build_multipart_body("b", parts);
+  CHECK(body.find("\r\ninjected:") == std::string::npos);
 }

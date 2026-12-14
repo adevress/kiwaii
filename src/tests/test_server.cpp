@@ -166,12 +166,9 @@ TEST_CASE("server: multipart/form-data upload is parsed") {
   srv.start(test_handler());
   RawConn c{srv.port};
   REQUIRE(c.ok());
-  http::MultipartPart text;
-  text.headers.set("content-disposition", "form-data; name=\"comment\"");
+  auto text = http::make_multipart_part("comment");
   text.data = "hello upload";
-  http::MultipartPart file;
-  file.headers.set("content-disposition", "form-data; name=\"doc\"; filename=\"a.txt\"");
-  file.headers.set("content-type", "text/plain");
+  auto file = http::make_multipart_part("doc", "a.txt", "text/plain");
   file.data = "file\r\ncontent\r\n";
   const std::string boundary = "test-boundary-1";
   std::vector<http::MultipartPart> parts;

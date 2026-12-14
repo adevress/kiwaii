@@ -44,9 +44,9 @@ namespace kiwaii::http {
 
 /// Immutable, parsed view of the header section of a received message.
 ///
-/// The reader owns the whole header text blob it was created from and stores
-/// one (name, value, hash) entry per field as views into it, so parsing a
-/// message never copies a field twice. The field names are compared
+/// create() parses the whole header text blob into one (name, value, hash)
+/// entry per field, copying each name and value into owned strings allocated
+/// from the blob's memory resource. The field names are compared
 /// case-insensitively.
 ///
 /// create() rejects a field that is malformed, carries a forbidden character

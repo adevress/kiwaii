@@ -398,11 +398,26 @@ std::string serialize_request(const ClientRequest& request) {
   out += "\r\n";
   const bool has_cl = request.headers.contains("content-length");
   const bool has_te = request.headers.contains("transfer-encoding");
-  for (const auto& [name, value, hash] : request.headers) {
+  std::uint64_t index = 0;
+  for (auto it = request.headers.begin(); it != request.headers.end(); ++it, index += 1) {
+    const auto& [name, value, hash] = *it;
     (void)hash;
     // an untrusted field value (e.g. reflected by a caller) must never inject
     // CRLF into the request head (request smuggling)
     if (!is_valid_header_name(name) || !is_valid_header_value(value)) {
+      continue;
+    }
+    // never emit the same field name twice (a writer only allows it through
+    // append; a duplicated field is ambiguous to the peer)
+    bool duplicate = false;
+    std::uint64_t previous_index = 0;
+    for (auto previous = request.headers.begin(); previous_index < index; ++previous, previous_index += 1) {
+      if (header_name_equals(std::get<0>(*previous), name)) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) {
       continue;
     }
     out += name;

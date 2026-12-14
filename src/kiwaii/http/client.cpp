@@ -213,6 +213,7 @@ struct HttpSessionCache::Impl::Connection {
     }
     // resolve the host name through the cache's DNS resolver (A records only:
     // dojio connects over IPv4)
+    resolving_ = true;
     auto callback = kiwaii::detail::make_callback<dojio::Result<std::vector<dns::ResourceRecord>>>(
         impl->options.resource,
         [impl, conn = this](dojio::RingEngine&, dojio::Result<std::vector<dns::ResourceRecord>> result) {
@@ -222,6 +223,7 @@ struct HttpSessionCache::Impl::Connection {
   }
 
   void on_resolved(const dojio::SharedValue<Impl>& impl, dojio::Result<std::vector<dns::ResourceRecord>> result) {
+    resolving_ = false;
     if (closed()) {
       return;
     }
@@ -840,6 +842,14 @@ struct HttpSessionCache::Impl::Connection {
   using Flags = std::bitset<9>;
   Flags flags_{};
   bool started_ = false;
+  /// True while a DNS resolve of the connection's host is in flight.
+  bool resolving_ = false;
+
+  /// True when no operation of this connection is in flight, so it is safe to
+  /// destroy it even though a reactor callback may still reference it.
+  [[nodiscard]] bool idle() const noexcept {
+    return !recv_in_flight() && !send_in_flight() && !write_busy() && !connecting() && !resolving_;
+  }
 
   [[nodiscard]] bool connecting() const noexcept { return flags_.test(k_connecting); }
   void set_connecting(bool value) noexcept { flags_.set(k_connecting, value); }
@@ -868,19 +878,15 @@ HttpSessionCache::Impl::Connection* HttpSessionCache::Impl::get_or_create(dojio:
     return it->second.get();
   }
   if (connections.size() >= options.max_connections) {
-    // evict a closed connection first, otherwise the oldest inserted one
-    auto victim = connections.end();
+    // Evict only a connection that is both closed and fully idle: a reactor
+    // callback may still hold a raw pointer to it (e.g. an in-flight DNS
+    // resolve), so destroying it earlier would leave that callback dangling.
+    // The pool may therefore grow past the soft cap while connections are busy.
     for (auto scan = connections.begin(); scan != connections.end(); ++scan) {
-      if (scan->second->closed()) {
-        victim = scan;
+      if (scan->second->closed() && scan->second->idle()) {
+        connections.erase(scan);
         break;
       }
-      if (victim == connections.end()) {
-        victim = scan;
-      }
-    }
-    if (victim != connections.end()) {
-      connections.erase(victim);
     }
   }
   auto connection =

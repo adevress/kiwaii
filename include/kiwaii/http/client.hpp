@@ -162,6 +162,10 @@ private:
 /// Submits request through cache. The callback is invoked as
 /// callback(RingEngine&, dojio::Result<Response>, HttpSessionCache). Found by
 /// ADL on the PreparedHttpRequest / HttpSessionCache arguments.
+///
+/// Returns k_invalid_operation_id: the send may begin with an asynchronous DNS
+/// resolve and spans several reactor operations, so it is not cancellable as a
+/// single operation id.
 template <class Callback>
 dojio::OperationId submit(dojio::RingEngine& engine, PreparedHttpRequest request, HttpSessionCache cache,
                           Callback callback) {

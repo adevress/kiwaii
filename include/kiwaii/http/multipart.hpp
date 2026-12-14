@@ -27,9 +27,9 @@ struct ContentType {
 /// Parses a Content-Type header value, e.g. `multipart/form-data; boundary=abc`.
 [[nodiscard]] std::optional<ContentType> parse_content_type(std::string_view value);
 
-/// One part of a multipart body: its header fields and its content.
+/// One part of a multipart body: its parsed header fields and its content.
 struct MultipartPart {
-  HeadersWriter headers;
+  HeadersReader headers;
   std::string data;
 
   /// "name" parameter of the Content-Disposition field (form field name).
@@ -39,6 +39,12 @@ struct MultipartPart {
   /// Part Content-Type, if any.
   [[nodiscard]] std::optional<std::string_view> content_type() const;
 };
+
+/// Builds a part (with a parsed header reader) carrying a Content-Disposition
+/// (form name / optional filename) and an optional Content-Type, for
+/// build_multipart_body().
+[[nodiscard]] MultipartPart make_multipart_part(std::string_view name, std::string_view filename = {},
+                                                std::string_view content_type = {});
 
 /// A parsed multipart body.
 struct MultipartForm {

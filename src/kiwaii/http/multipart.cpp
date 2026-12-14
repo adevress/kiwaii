@@ -87,7 +87,7 @@ namespace {
 
 /// Extracts a parameter from a Content-Disposition value (returned by value:
 /// the parsed parameters are local to this call).
-[[nodiscard]] std::optional<std::string> disposition_param(const HeadersWriter& headers, std::string_view param) {
+[[nodiscard]] std::optional<std::string> disposition_param(const HeadersReader& headers, std::string_view param) {
   const auto cd = headers.get("content-disposition");
   if (!cd.has_value()) {
     return std::nullopt;
@@ -170,8 +170,10 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
     pos += 2;
-    // part header section: lines until an empty line
+    // part header section: lines until an empty line, accumulated into a
+    // builder then parsed into the part's header reader
     MultipartPart part;
+    HeadersWriter part_headers;
     for (;;) {
       const auto nl = body.find('\n', static_cast<std::size_t>(pos));
       if (nl == std::string_view::npos) {
@@ -185,11 +187,20 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
       if (line.empty()) {
         break; // end of the part header section
       }
-      const ParseError e = detail::parse_header_line(line, part.headers);
+      const ParseError e = detail::parse_header_line(line, part_headers);
       if (e != ParseError::None) {
         return tl::unexpected(dojio::IoError{-EBADMSG});
       }
     }
+    auto part_blob = part_headers.finalize();
+    if (!part_blob.has_value()) {
+      return tl::unexpected(dojio::IoError{-EBADMSG});
+    }
+    auto part_reader = HeadersReader::create(std::move(*part_blob));
+    if (!part_reader.has_value()) {
+      return tl::unexpected(dojio::IoError{-EBADMSG});
+    }
+    part.headers = std::move(*part_reader);
     // part body: everything up to the next CRLF + delimiter
     const auto next = body.find(part_sep, static_cast<std::size_t>(pos));
     if (next == std::string_view::npos) {
@@ -216,7 +227,62 @@ dojio::Result<MultipartForm> parse_multipart_body(std::string_view content_type,
   return parse_multipart(body, *boundary);
 }
 
+namespace {
+
+/// Appends value as the content of an RFC 2046 quoted-string: backslash and
+/// double quote are escaped, CR and LF are dropped so a caller-controlled name
+/// or filename can neither break out of the quotes nor inject a part header.
+void append_quoted(std::string& out, std::string_view value) {
+  for (const char c : value) {
+    if (c == '\r' || c == '\n') {
+      continue;
+    }
+    if (c == '"' || c == '\\') {
+      out += '\\';
+    }
+    out += c;
+  }
+}
+
+/// True when boundary can be safely used as an RFC 2046 boundary delimiter.
+[[nodiscard]] bool is_valid_boundary(std::string_view boundary) {
+  if (boundary.empty() || boundary.size() > 70) {
+    return false;
+  }
+  return boundary.find('\r') == std::string_view::npos && boundary.find('\n') == std::string_view::npos;
+}
+
+} // namespace
+
+MultipartPart make_multipart_part(std::string_view name, std::string_view filename, std::string_view content_type) {
+  HeadersWriter writer;
+  std::string disposition = "form-data; name=\"";
+  disposition += name;
+  disposition += '"';
+  if (!filename.empty()) {
+    disposition += "; filename=\"";
+    disposition += filename;
+    disposition += '"';
+  }
+  writer.set("content-disposition", disposition);
+  if (!content_type.empty()) {
+    writer.set("content-type", content_type);
+  }
+  MultipartPart part;
+  auto blob = writer.finalize();
+  if (blob.has_value()) {
+    auto reader = HeadersReader::create(std::move(*blob));
+    if (reader.has_value()) {
+      part.headers = std::move(*reader);
+    }
+  }
+  return part;
+}
+
 std::string build_multipart_body(std::string_view boundary, const std::vector<MultipartPart>& parts) {
+  if (!is_valid_boundary(boundary)) {
+    return {};
+  }
   std::string out;
   const std::string delimiter = "--" + std::string{boundary};
   for (const auto& part : parts) {
@@ -225,26 +291,29 @@ std::string build_multipart_body(std::string_view boundary, const std::vector<Mu
     const auto name = part.name();
     if (name.has_value()) {
       out += "; name=\"";
-      out += *name;
+      append_quoted(out, *name);
       out += "\"";
     }
     const auto filename = part.filename();
     if (filename.has_value()) {
       out += "; filename=\"";
-      out += *filename;
+      append_quoted(out, *filename);
       out += "\"";
     }
     out += "\r\n";
     const auto ct = part.content_type();
-    if (ct.has_value()) {
+    if (ct.has_value() && is_valid_header_value(*ct)) {
       out += "content-type: ";
       out += *ct;
       out += "\r\n";
     }
-    // keep any other explicitly set headers
+    // keep any other explicitly set headers, never emitting an invalid field
     for (const auto& [hname, hvalue, hhash] : part.headers) {
       (void)hhash;
       if (header_name_equals(hname, "content-disposition") || header_name_equals(hname, "content-type")) {
+        continue;
+      }
+      if (!is_valid_header_name(hname) || !is_valid_header_value(hvalue)) {
         continue;
       }
       out += hname;

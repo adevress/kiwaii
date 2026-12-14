@@ -126,6 +126,10 @@ struct DnsRequest {
 
 /// Submits a resolve through cache. The callback is invoked as
 /// callback(RingEngine&, dojio::Result<std::vector<ResourceRecord>>, ResolverCache).
+///
+/// Returns k_invalid_operation_id: a resolve is a sequence of UDP/TCP reactor
+/// operations (and may be a synchronous cache hit), so it is not cancellable as
+/// a single operation id.
 template <class Callback>
 dojio::OperationId submit(dojio::RingEngine& engine, DnsRequest request, ResolverCache cache, Callback callback) {
   static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, DnsRequest::result, ResolverCache>,
