@@ -18,8 +18,10 @@
 ///    HttpSessionCache).
 ///
 /// The cache holds no reference to itself: a submit() creates one independent
-/// per-request state (with a 16 KiB scratch arena) that keeps the cache alive
-/// while its operations are in flight and is moved from callback to callback.
+/// per-request state that keeps the cache alive while its operations are in
+/// flight. Each request owns a 16 KiB monotonic scratch arena that backs its
+/// transient header parsing; the response fields are allocated from the cache
+/// resource so they outlive the request.
 ///
 /// NOT THREAD SAFE (the reactor is not): one cache per reactor thread.
 

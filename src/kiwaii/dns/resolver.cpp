@@ -124,8 +124,8 @@ struct ResolverCache::Impl {
   /// Caches an answer for max(min_ttl, smallest record TTL), evicting entries
   /// when the cache is full.
   void store(const std::pmr::string& name, RecordType type, const std::vector<ResourceRecord>& records) {
-    if (records.empty()) {
-      return; // negative answers are not cached
+    if (records.empty() || options.max_entries == 0) {
+      return; // negative answers are not cached, a zero limit disables caching
     }
     std::uint32_t ttl = 0;
     bool first = true;
@@ -444,7 +444,24 @@ private:
     }
   }
 
+  /// True when the response answers the question that was asked (same
+  /// normalized name, type and class). A mismatched question must not be
+  /// accepted, and above all must not be cached under the requested name.
+  [[nodiscard]] bool question_matches(const Message& message) const {
+    if (!message.is_response() || message.questions.size() != 1) {
+      return false;
+    }
+    const Question& question = message.questions.front();
+    const std::string normalized_question = normalize_name(question.name);
+    return question.type == type_ && question.klass == RecordClass::In &&
+           normalized_question == std::string_view{current_name_};
+  }
+
   void handle_response(const Ptr& self, Message message) {
+    if (!question_matches(message)) {
+      retry_or_fail(self, dojio::IoError{-EBADMSG});
+      return;
+    }
     if (message.rcode == ResponseCode::NameError) {
       // NXDOMAIN: try the next search-domain candidate, if any
       if (candidate_index_ + 1 < candidates_.size()) {
@@ -539,6 +556,14 @@ dojio::OperationId ResolverCache::resolve(dojio::RingEngine& engine, std::string
   }
 
   const std::string normalized = normalize_name(name);
+  if (!is_valid_name(normalized)) {
+    // an invalid name would otherwise be encoded as a root query and possibly
+    // cached under a bogus key
+    if (callback) {
+      (*callback)(engine, tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}}));
+    }
+    return dojio::k_invalid_operation_id;
+  }
   const bool fully_qualified = !name.empty() && name.back() == '.';
 
   // resolv.conf(5) search semantics: a name with at least `ndots` dots is tried

@@ -53,6 +53,21 @@ dojio::Result<Url> parse_url(std::string_view text, std::pmr::memory_resource* r
   if (host.empty()) {
     return tl::unexpected(dojio::IoError{-EINVAL});
   }
+  // the target is concatenated verbatim into the request line: reject any
+  // control byte (space included) so a caller cannot inject a header or a
+  // second request-line (RFC 9112 section 3)
+  for (const char c : path_query) {
+    const auto u = static_cast<unsigned char>(c);
+    if (u <= 0x20 || u == 0x7F) {
+      return tl::unexpected(dojio::IoError{-EINVAL});
+    }
+  }
+  for (const char c : host) {
+    const auto u = static_cast<unsigned char>(c);
+    if (u <= 0x20 || u == 0x7F) {
+      return tl::unexpected(dojio::IoError{-EINVAL});
+    }
+  }
   url.scheme = tls ? "https" : "http";
   url.host.assign(host.data(), host.size());
   url.target.assign(path_query.data(), path_query.size());

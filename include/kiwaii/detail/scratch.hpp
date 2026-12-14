@@ -10,7 +10,7 @@
 ///
 /// monotonic_buffer_resource is neither movable nor copyable (it points into its
 /// inline buffer), so a ScratchArena is always held behind a stable address
-/// (e.g. a std::unique_ptr) and moved by pointer.
+/// (e.g. a std::unique_ptr) and the owning handle is moved instead.
 
 #include <array>
 #include <cstddef>

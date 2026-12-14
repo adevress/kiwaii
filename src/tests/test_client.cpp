@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <memory_resource>
@@ -322,4 +323,55 @@ TEST_CASE("client: end-to-end against the kiwaii server") {
   REQUIRE(big_result->has_value());
   CHECK(std::string{big_result->value().body} == std::string(20000, 'y'));
   CHECK_FALSE(big_result->value().headers.contains("content-encoding"));
+}
+
+TEST_CASE("client: a closed pooled connection is replaced by a fresh one") {
+  std::atomic<std::uint64_t> connections{0};
+  RawServer raw;
+  raw.start([&](std::int32_t cfd) {
+    connections.fetch_add(1);
+    kiwaii::test::read_http_request_raw(cfd);
+    kiwaii::test::send_all_fd(cfd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+  });
+  ClientRun run;
+  bool first_ok = false;
+  std::string second_body;
+  submit(*run.reactor, client::prepare_http_request(http::Method::Get, loopback_url(raw.port, "/first")), run.cache,
+         [&](dojio::RingEngine& engine, dojio::Result<http::Response> first, client::HttpSessionCache cache) {
+           first_ok = first.has_value();
+           // the first response carried Connection: close: the second request
+           // must be sent on a fresh connection for the same origin
+           submit(engine, client::prepare_http_request(http::Method::Get, loopback_url(raw.port, "/second")), cache,
+                  [&](dojio::RingEngine& inner, dojio::Result<http::Response> second, client::HttpSessionCache) {
+                    if (second.has_value()) {
+                      second_body = std::string{second->body};
+                    }
+                    inner.request_stop();
+                  });
+         });
+  run.reactor->process(dojio::RingEngine::ProcessMode::Forever);
+  CHECK(first_ok);
+  CHECK(second_body == "ok");
+  CHECK(connections.load() >= 2);
+}
+
+TEST_CASE("client: an invalid request target is rejected without any I/O") {
+  ClientRun run;
+  auto request = client::prepare_http_request(http::Method::Get, loopback_url(1, "/ok"));
+  request.url.target = "/bad\r\ninjected: 1";
+  bool called = false;
+  bool ok = true;
+  submit(*run.reactor, std::move(request), run.cache,
+         [&](dojio::RingEngine&, dojio::Result<http::Response> r, client::HttpSessionCache) {
+           called = true;
+           ok = r.has_value();
+         });
+  CHECK(called);
+  CHECK_FALSE(ok);
+}
+
+TEST_CASE("url: parse_url rejects a control byte in the target or host") {
+  CHECK_FALSE(http::parse_url("http://example.com/a b").has_value());
+  CHECK_FALSE(http::parse_url("http://example.com/a\r\nb").has_value());
+  CHECK_FALSE(http::parse_url("http://exa mple.com/").has_value());
 }

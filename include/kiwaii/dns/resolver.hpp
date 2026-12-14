@@ -89,8 +89,9 @@ public:
 
   /// Builds a cache. When options.nameservers is empty the nameservers, search
   /// list, timeout and attempts are read from /etc/resolv.conf; only IPv4
-  /// nameservers can be queried (dojio connects over IPv4), so an IPv6-only
-  /// configuration makes every resolve fail with DojioError{NotSupported}.
+  /// nameservers can be queried (dojio connects over IPv4), so a configuration
+  /// with no usable IPv4 nameserver makes every resolve fail with
+  /// IoError{-ENOENT} (no resolv.conf) or IoError{-ENOTSUP} (no IPv4 server).
   [[nodiscard]] static ResolverCache make(ResolverCacheOptions options = {});
 
   /// True when the cache is usable (it owns an implementation).
