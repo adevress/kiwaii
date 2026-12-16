@@ -37,6 +37,7 @@
 #include <dojio/socket.hpp>
 
 #include <kiwaii/http/message.hpp>
+#include <kiwaii/tls/tls.hpp>
 
 namespace kiwaii::http {
 
@@ -118,6 +119,31 @@ struct ServerOptions {
   void set_auto_date(bool value) noexcept { flags.set(k_auto_date, value); }
 };
 
+/// Tunables of an HTTPS (TLS-enabled) HttpServer, extending ServerOptions with
+/// certificate and TLS protocol settings. Defaults to TLS 1.3.
+struct TlsServerOptions : ServerOptions {
+  /// Path to a PEM certificate (or full certificate chain) file.
+  std::string cert_file;
+  /// Path to the matching PEM private key file.
+  std::string key_file;
+  /// In-memory PEM certificate (or full chain), used when cert_file is empty.
+  std::string cert_pem;
+  /// In-memory PEM private key, used when key_file is empty.
+  std::string key_pem;
+  /// Optional PEM CA file for verifying client certificates (mTLS).
+  std::string client_ca_file;
+  /// Optional OpenSSL TLS 1.3 cipher suites list.
+  std::string cipher_suites;
+  /// Minimum TLS protocol version accepted by the server (default: TLS 1.3).
+  tls::ProtocolVersion min_version = tls::ProtocolVersion::Tls1_3;
+  /// Maximum TLS protocol version accepted by the server (default: TLS 1.3).
+  tls::ProtocolVersion max_version = tls::ProtocolVersion::Tls1_3;
+  /// Total time allowed for the TLS handshake to complete; 0 disables it.
+  std::chrono::milliseconds handshake_timeout{10000};
+  /// Require and verify a client certificate against client_ca_file.
+  bool require_client_cert = false;
+};
+
 namespace detail {
 
 /// Type-erased per-request server handler: invoked once per complete request
@@ -177,6 +203,20 @@ public:
     return listen(dojio::IpEndpoint{endpoint}, std::move(options));
   }
 
+  /// Creates the socket, binds, listens and configures a TLS context (TLS 1.3
+  /// by default). Returns an error if the certificate/key configuration is
+  /// invalid or binding fails.
+  [[nodiscard]] static dojio::Result<HttpServer> listen_tls(dojio::IpEndpoint endpoint, TlsServerOptions options);
+
+  /// Overload for an IPv4 TLS endpoint.
+  [[nodiscard]] static dojio::Result<HttpServer> listen_tls(dojio::Ipv4Endpoint endpoint, TlsServerOptions options) {
+    return listen_tls(dojio::IpEndpoint{endpoint}, std::move(options));
+  }
+  /// Overload for an IPv6 TLS endpoint.
+  [[nodiscard]] static dojio::Result<HttpServer> listen_tls(dojio::Ipv6Endpoint endpoint, TlsServerOptions options) {
+    return listen_tls(dojio::IpEndpoint{endpoint}, std::move(options));
+  }
+
   HttpServer(HttpServer&& other) noexcept;
   HttpServer& operator=(HttpServer&& other) noexcept;
   HttpServer(const HttpServer&) = delete;
@@ -208,6 +248,8 @@ public:
   [[nodiscard]] std::uint16_t port() const noexcept;
   /// Endpoint the server is bound to.
   [[nodiscard]] dojio::IpEndpoint endpoint() const noexcept;
+  /// True when this server was created with listen_tls().
+  [[nodiscard]] bool is_tls() const noexcept;
 
 private:
   struct Impl;

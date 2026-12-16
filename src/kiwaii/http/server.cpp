@@ -132,6 +132,8 @@ struct HttpServer::Impl {
   dojio::FileDescriptor fd{-1};
   dojio::IpEndpoint endpoint{};
   ServerOptions options;
+  dojio::SharedValue<tls::Context> tls_context;
+  std::chrono::milliseconds tls_handshake_timeout{10000};
   std::uint16_t bound_port = 0;
   std::string date_cache;
   std::time_t date_time = 0;
@@ -157,32 +159,330 @@ struct HttpServer::Impl {
     }
     return "kiwaii/0.1";
   }
+
+  static dojio::Result<std::unique_ptr<Impl>> create(dojio::IpEndpoint ep, ServerOptions opts,
+                                                     dojio::SharedValue<tls::Context> tls_ctx,
+                                                     std::chrono::milliseconds hs_timeout);
 };
+
+namespace {
+
+/// Plain TCP transport for ServerConnection.
+struct PlainTransport {
+  dojio::FileDescriptor fd{-1};
+  kiwaii::detail::IoBuffer rx;
+
+  PlainTransport(dojio::FileDescriptor socket_fd, std::uint32_t read_buffer_size)
+      : fd(socket_fd), rx(read_buffer_size) {}
+
+  [[nodiscard]] bool handshake(std::chrono::milliseconds) { return true; }
+
+  [[nodiscard]] bool write(std::string_view data, std::chrono::milliseconds timeout) {
+    if (dojio::effio::check_cancelled()) {
+      return false;
+    }
+    return kiwaii::detail::send_all(fd, data, timeout).has_value();
+  }
+
+  /// Receives more bytes into input. Returns 1 on data, 0 on EOF, -2 on timeout, -1 on error.
+  [[nodiscard]] int recv_more(std::string& input, std::chrono::milliseconds timeout, std::chrono::milliseconds) {
+    if (dojio::effio::check_cancelled()) {
+      return -1;
+    }
+    rx.reset();
+    auto received = kiwaii::detail::io_with_timeout(dojio::recv(fd, std::move(rx)), timeout);
+    if (!received.has_value()) {
+      if (is_io_timeout(received.error())) {
+        return -2; // timeout of the current phase deadline
+      }
+      return -1;
+    }
+    rx = std::move(received->buffer);
+    if (received->size == 0) {
+      return 0;
+    }
+    input.append(rx.data(), static_cast<std::size_t>(received->size));
+    return 1;
+  }
+
+  void close(std::chrono::milliseconds) {
+    if (fd) {
+      kiwaii::detail::close_fd(fd);
+      fd = dojio::FileDescriptor{-1};
+    }
+  }
+};
+
+/// TLS transport for ServerConnection, pumping an OpenSSL memory-BIO Session
+/// over the non-blocking dojio socket.
+struct TlsTransport {
+  dojio::FileDescriptor fd{-1};
+  std::unique_ptr<tls::Session> session;
+  kiwaii::detail::IoBuffer rx;
+  std::vector<std::byte> plain_buf;
+  std::string tls_out;
+  std::chrono::milliseconds handshake_timeout{10000};
+
+  TlsTransport(dojio::FileDescriptor socket_fd, std::unique_ptr<tls::Session> tls_session,
+               std::uint32_t read_buffer_size, std::chrono::milliseconds hs_timeout)
+      : fd(socket_fd), session(std::move(tls_session)), rx(read_buffer_size),
+        plain_buf(static_cast<std::size_t>(std::max<std::uint32_t>(read_buffer_size, 512U))),
+        handshake_timeout(hs_timeout) {}
+
+  [[nodiscard]] bool flush_tls_output(std::chrono::milliseconds timeout) {
+    for (;;) {
+      const std::uint64_t pending = session->pending_output();
+      if (pending == 0) {
+        return true;
+      }
+      tls_out.resize(static_cast<std::size_t>(pending));
+      const std::uint64_t drained =
+          session->drain_output(std::span<std::byte>{reinterpret_cast<std::byte*>(tls_out.data()), tls_out.size()});
+      if (drained == 0) {
+        return true;
+      }
+      auto sent =
+          kiwaii::detail::send_all(fd, std::string_view{tls_out.data(), static_cast<std::size_t>(drained)}, timeout);
+      if (!sent.has_value()) {
+        return false;
+      }
+    }
+  }
+
+  /// Reads raw encrypted bytes from fd and feeds them to the TLS session.
+  /// Returns 1 on data, 0 on EOF, -2 on timeout, -1 on error.
+  [[nodiscard]] int raw_tls_read(std::chrono::milliseconds timeout) {
+    if (dojio::effio::check_cancelled()) {
+      return -1;
+    }
+    rx.reset();
+    auto received = kiwaii::detail::io_with_timeout(dojio::recv(fd, std::move(rx)), timeout);
+    if (!received.has_value()) {
+      if (is_io_timeout(received.error())) {
+        return -2;
+      }
+      return -1;
+    }
+    rx = std::move(received->buffer);
+    if (received->size == 0) {
+      return 0;
+    }
+    session->feed(std::span<const std::byte>{reinterpret_cast<const std::byte*>(rx.data()),
+                                             static_cast<std::size_t>(received->size)});
+    return 1;
+  }
+
+  [[nodiscard]] bool handshake(std::chrono::milliseconds write_timeout) {
+    const bool has_deadline = handshake_timeout.count() > 0;
+    const auto deadline =
+        has_deadline ? std::chrono::steady_clock::now() + handshake_timeout : std::chrono::steady_clock::time_point{};
+    auto remaining_timeout = [&]() -> std::optional<std::chrono::milliseconds> {
+      if (!has_deadline) {
+        return write_timeout;
+      }
+      const auto rem =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+      if (rem.count() <= 0) {
+        return std::nullopt;
+      }
+      return rem;
+    };
+
+    for (;;) {
+      if (dojio::effio::check_cancelled()) {
+        return false;
+      }
+      const auto timeout = remaining_timeout();
+      if (!timeout.has_value()) {
+        return false;
+      }
+      const auto status = session->handshake();
+      switch (status) {
+      case tls::Session::Status::Ok:
+        if (session->pending_output() > 0) {
+          if (!flush_tls_output(*timeout)) {
+            return false;
+          }
+        }
+        return true;
+      case tls::Session::Status::WantWrite:
+        if (!flush_tls_output(*timeout)) {
+          return false;
+        }
+        break;
+      case tls::Session::Status::WantRead: {
+        if (session->pending_output() > 0) {
+          if (!flush_tls_output(*timeout)) {
+            return false;
+          }
+        }
+        const auto read_timeout = remaining_timeout();
+        if (!read_timeout.has_value()) {
+          return false;
+        }
+        if (raw_tls_read(*read_timeout) <= 0) {
+          return false;
+        }
+        break;
+      }
+      case tls::Session::Status::Closed:
+      case tls::Session::Status::Error:
+      default:
+        // Best-effort flush of any TLS alert generated by OpenSSL.
+        if (session->pending_output() > 0 && !dojio::effio::check_cancelled()) {
+          static_cast<void>(flush_tls_output(std::chrono::milliseconds{500}));
+        }
+        return false;
+      }
+    }
+  }
+
+  [[nodiscard]] bool write(std::string_view data, std::chrono::milliseconds timeout) {
+    if (dojio::effio::check_cancelled()) {
+      return false;
+    }
+    std::uint64_t offset = 0;
+    const std::uint64_t size = static_cast<std::uint64_t>(data.size());
+    while (offset < size || session->pending_output() > 0) {
+      if (dojio::effio::check_cancelled()) {
+        return false;
+      }
+      if (session->pending_output() > 0) {
+        if (!flush_tls_output(timeout)) {
+          return false;
+        }
+        continue;
+      }
+      std::uint64_t written = 0;
+      const auto status =
+          session->write(std::span<const std::byte>{reinterpret_cast<const std::byte*>(data.data()) + offset,
+                                                    static_cast<std::size_t>(size - offset)},
+                         written);
+      offset += written;
+      switch (status) {
+      case tls::Session::Status::Ok:
+        if (written == 0) {
+          return false;
+        }
+        break;
+      case tls::Session::Status::WantWrite:
+        break;
+      case tls::Session::Status::WantRead:
+        if (raw_tls_read(timeout) <= 0) {
+          return false;
+        }
+        break;
+      case tls::Session::Status::Closed:
+      case tls::Session::Status::Error:
+      default:
+        if (session->pending_output() > 0 && !dojio::effio::check_cancelled()) {
+          static_cast<void>(flush_tls_output(std::chrono::milliseconds{500}));
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] int recv_more(std::string& input, std::chrono::milliseconds timeout,
+                              std::chrono::milliseconds write_timeout) {
+    const bool has_deadline = timeout.count() > 0;
+    const auto deadline =
+        has_deadline ? std::chrono::steady_clock::now() + timeout : std::chrono::steady_clock::time_point{};
+    for (;;) {
+      if (dojio::effio::check_cancelled()) {
+        return -1;
+      }
+      std::uint64_t n = 0;
+      const auto status = session->read(plain_buf, n);
+      switch (status) {
+      case tls::Session::Status::Ok:
+        if (n > 0) {
+          input.append(reinterpret_cast<const char*>(plain_buf.data()), static_cast<std::size_t>(n));
+          return 1;
+        }
+        break;
+      case tls::Session::Status::Closed:
+        return 0;
+      case tls::Session::Status::WantWrite:
+        if (!flush_tls_output(write_timeout)) {
+          return -1;
+        }
+        break;
+      case tls::Session::Status::WantRead: {
+        if (session->pending_output() > 0) {
+          if (!flush_tls_output(write_timeout)) {
+            return -1;
+          }
+        }
+        std::chrono::milliseconds read_timeout = timeout;
+        if (has_deadline) {
+          read_timeout =
+              std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+          if (read_timeout.count() <= 0) {
+            return -2;
+          }
+        }
+        const int raw = raw_tls_read(read_timeout);
+        if (raw <= 0) {
+          return raw;
+        }
+        break;
+      }
+      case tls::Session::Status::Error:
+      default:
+        if (session->pending_output() > 0 && !dojio::effio::check_cancelled()) {
+          static_cast<void>(flush_tls_output(std::chrono::milliseconds{500}));
+        }
+        return -1;
+      }
+    }
+  }
+
+  void close(std::chrono::milliseconds write_timeout) {
+    if (fd) {
+      if (session && session->handshake_completed() && !dojio::effio::check_cancelled()) {
+        static_cast<void>(session->shutdown());
+        if (session->pending_output() > 0) {
+          const auto close_timeout = write_timeout.count() > 0
+                                         ? std::min(write_timeout, std::chrono::milliseconds{1000})
+                                         : std::chrono::milliseconds{1000};
+          static_cast<void>(flush_tls_output(close_timeout));
+        }
+      }
+      kiwaii::detail::close_fd(fd);
+      fd = dojio::FileDescriptor{-1};
+    }
+  }
+};
+
+using ServerTransport = std::variant<PlainTransport, TlsTransport>;
+
+} // namespace
 
 /// Direct-style connection handler running on its own fiber.
 struct ServerConnection {
-  ServerConnection(HttpServer::Impl& server, dojio::FileDescriptor fd, detail::RequestHandlerBase& handler)
-      : server_(server), fd_(fd), handler_(handler),
+  ServerConnection(HttpServer::Impl& server, ServerTransport transport, detail::RequestHandlerBase& handler)
+      : server_(server), transport_(std::move(transport)), handler_(handler),
         arena_(arena_storage_.data(), arena_storage_.size(), server.options.resource),
         parser_(server.options.max_header_size, server.options.max_body_size, &arena_, &arena_),
-        rx_(server.options.read_buffer_size),
         stream_chunk_size_(server.options.stream_chunk_size != 0 ? server.options.stream_chunk_size : 256 * 1024) {}
 
   void run();
 
   void close_if_open() {
-    if (fd_) {
-      kiwaii::detail::close_fd(fd_);
-      fd_ = dojio::FileDescriptor{-1};
-    }
+    std::visit([this](auto& transport) { transport.close(server_.options.write_timeout); }, transport_);
   }
 
 private:
+  [[nodiscard]] bool handshake() {
+    return std::visit([this](auto& transport) { return transport.handshake(server_.options.write_timeout); },
+                      transport_);
+  }
+
   [[nodiscard]] bool write(std::string_view data) {
-    if (dojio::effio::check_cancelled()) {
-      return false;
-    }
-    return kiwaii::detail::send_all(fd_, data, server_.options.write_timeout).has_value();
+    return std::visit([this, data](auto& transport) { return transport.write(data, server_.options.write_timeout); },
+                      transport_);
   }
 
   [[nodiscard]] bool flush_out();
@@ -199,16 +499,21 @@ private:
                            std::optional<std::uint64_t> content_length);
   [[nodiscard]] bool decompress_request(Request& request, bool& close_after);
 
-  /// Receives more bytes into rx_. Returns 1 on data, 0 on EOF, -1 on timeout/error.
-  int recv_more(std::string& input, std::chrono::milliseconds timeout);
+  /// Receives more bytes into input. Returns 1 on data, 0 on EOF, -2 on timeout, -1 on error.
+  int recv_more(std::string& input, std::chrono::milliseconds timeout) {
+    return std::visit(
+        [this, &input, timeout](auto& transport) {
+          return transport.recv_more(input, timeout, server_.options.write_timeout);
+        },
+        transport_);
+  }
 
   HttpServer::Impl& server_;
-  dojio::FileDescriptor fd_;
+  ServerTransport transport_;
   detail::RequestHandlerBase& handler_;
   std::array<std::byte, 16 * 1024> arena_storage_{};
   std::pmr::monotonic_buffer_resource arena_;
   RequestParser parser_;
-  kiwaii::detail::IoBuffer rx_;
   std::string out_;
   std::vector<std::byte> stream_buffer_;
   std::uint64_t stream_chunk_size_ = 0;
@@ -624,27 +929,11 @@ bool ServerConnection::handle_request(Request& request, bool& close_after) {
   return send_response(request, response, close_after);
 }
 
-int ServerConnection::recv_more(std::string& input, std::chrono::milliseconds timeout) {
-  if (dojio::effio::check_cancelled()) {
-    return -1;
-  }
-  rx_.reset();
-  auto received = kiwaii::detail::io_with_timeout(dojio::recv(fd_, std::move(rx_)), timeout);
-  if (!received.has_value()) {
-    if (is_io_timeout(received.error())) {
-      return -2; // timeout of the current phase deadline
-    }
-    return -1;
-  }
-  rx_ = std::move(received->buffer);
-  if (received->size == 0) {
-    return 0;
-  }
-  input.append(rx_.data(), static_cast<std::size_t>(received->size));
-  return 1;
-}
-
 void ServerConnection::run() {
+  if (!handshake()) {
+    close_if_open();
+    return;
+  }
   const auto& opt = server_.options;
   std::string input;
   std::size_t input_pos = 0;
@@ -835,7 +1124,10 @@ HttpServer::~HttpServer() {
   }
 }
 
-dojio::Result<HttpServer> HttpServer::listen(dojio::IpEndpoint endpoint, ServerOptions options) {
+dojio::Result<std::unique_ptr<HttpServer::Impl>>
+HttpServer::Impl::create(dojio::IpEndpoint endpoint, ServerOptions options,
+                         dojio::SharedValue<tls::Context> tls_context,
+                         std::chrono::milliseconds tls_handshake_timeout) {
   if (options.read_buffer_size < 512 || options.read_buffer_size > 16 * 1024 * 1024 || options.max_connections == 0 ||
       options.backlog <= 0 || options.max_output_buffer_size == 0 || options.stream_chunk_size > 64 * 1024 * 1024 ||
       options.compression_level < 1 || options.compression_level > 9) {
@@ -881,9 +1173,44 @@ dojio::Result<HttpServer> HttpServer::listen(dojio::IpEndpoint endpoint, ServerO
   impl->fd = fd;
   impl->endpoint = endpoint;
   impl->options = std::move(options);
+  impl->tls_context = std::move(tls_context);
+  impl->tls_handshake_timeout = tls_handshake_timeout;
   impl->bound_port = port;
   impl->stop_signal = std::make_unique<dojio::effio::Promise<void>>();
-  return HttpServer{std::move(impl)};
+  return impl;
+}
+
+dojio::Result<HttpServer> HttpServer::listen(dojio::IpEndpoint endpoint, ServerOptions options) {
+  auto impl = Impl::create(endpoint, std::move(options), {}, std::chrono::milliseconds{0});
+  if (!impl.has_value()) {
+    return tl::unexpected(impl.error());
+  }
+  return HttpServer{std::move(*impl)};
+}
+
+dojio::Result<HttpServer> HttpServer::listen_tls(dojio::IpEndpoint endpoint, TlsServerOptions options) {
+  tls::ServerConfig tls_config;
+  tls_config.cert_file = options.cert_file;
+  tls_config.key_file = options.key_file;
+  tls_config.cert_pem = options.cert_pem;
+  tls_config.key_pem = options.key_pem;
+  tls_config.client_ca_file = options.client_ca_file;
+  tls_config.cipher_suites = options.cipher_suites;
+  tls_config.min_version = options.min_version;
+  tls_config.max_version = options.max_version;
+  tls_config.require_client_cert = options.require_client_cert;
+
+  auto ctx = tls::Context::create_server(tls_config);
+  if (!ctx.has_value()) {
+    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+  }
+  const std::chrono::milliseconds hs_timeout = options.handshake_timeout;
+  ServerOptions base_options = static_cast<ServerOptions>(std::move(options));
+  auto impl = Impl::create(endpoint, std::move(base_options), std::move(*ctx), hs_timeout);
+  if (!impl.has_value()) {
+    return tl::unexpected(impl.error());
+  }
+  return HttpServer{std::move(*impl)};
 }
 
 dojio::Result<void> HttpServer::serve_impl(dojio::BoxPtr<detail::RequestHandlerBase> handler) {
@@ -930,11 +1257,29 @@ dojio::Result<void> HttpServer::serve_impl(dojio::BoxPtr<detail::RequestHandlerB
       }
       impl->active_connections += 1;
       sw.fork([impl, handler_ptr, client_fd]() mutable {
-        ServerConnection connection{*impl, client_fd, *handler_ptr};
-        try {
-          connection.run();
-        } catch (...) {
-          connection.close_if_open();
+        if (impl->tls_context) {
+          auto session = tls::Session::create_server(*impl->tls_context);
+          if (!session.has_value()) {
+            kiwaii::detail::close_fd(client_fd);
+            impl->active_connections -= 1;
+            return;
+          }
+          ServerTransport transport{std::in_place_type<TlsTransport>, client_fd, std::move(*session),
+                                    impl->options.read_buffer_size, impl->tls_handshake_timeout};
+          ServerConnection connection{*impl, std::move(transport), *handler_ptr};
+          try {
+            connection.run();
+          } catch (...) {
+            connection.close_if_open();
+          }
+        } else {
+          ServerTransport transport{std::in_place_type<PlainTransport>, client_fd, impl->options.read_buffer_size};
+          ServerConnection connection{*impl, std::move(transport), *handler_ptr};
+          try {
+            connection.run();
+          } catch (...) {
+            connection.close_if_open();
+          }
         }
         impl->active_connections -= 1;
       });
@@ -967,5 +1312,7 @@ dojio::IpEndpoint HttpServer::endpoint() const noexcept {
   }
   return impl_->endpoint;
 }
+
+bool HttpServer::is_tls() const noexcept { return impl_ != nullptr && static_cast<bool>(impl_->tls_context); }
 
 } // namespace kiwaii::http

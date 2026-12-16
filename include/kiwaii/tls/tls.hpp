@@ -1,13 +1,15 @@
 #pragma once
 
-/// TLS client support for kiwaii, built on OpenSSL with memory BIOs.
+/// TLS client and server support for kiwaii, built on OpenSSL with memory BIOs.
 ///
 /// The session never touches a socket directly: the caller pumps the encrypted
 /// bytes between the session and the (dojio-driven, non-blocking) socket, so
 /// the whole TLS exchange stays asynchronous and single threaded.
 ///
-/// Certificate verification is always on: the peer chain is validated against
-/// the system trust store and the expected host name (SNI is sent as well).
+/// Client contexts verify the peer chain against the system trust store (or an
+/// explicit CA bundle) and check the expected host name (SNI is sent as well).
+/// Server contexts default to TLS 1.3 and load certificates from PEM files or
+/// in-memory PEM buffers.
 
 #include <cstdint>
 #include <memory>
@@ -22,8 +24,40 @@
 
 namespace kiwaii::tls {
 
-/// Shared TLS client context: trust store and protocol defaults. Create one per
-/// process (or per thread) and share it between sessions.
+/// Supported TLS protocol versions.
+enum class ProtocolVersion : std::uint8_t {
+  Tls1_2 = 0,
+  Tls1_3 = 1,
+};
+
+/// Configuration for creating a server-side TLS Context.
+///
+/// Provide either (cert_file, key_file) or (cert_pem, key_pem). When both are
+/// omitted or mismatched, Context::create_server returns an error message.
+struct ServerConfig {
+  /// Path to a PEM certificate file (or full certificate chain file).
+  std::string cert_file;
+  /// Path to the matching PEM private key file.
+  std::string key_file;
+  /// In-memory PEM certificate (or full chain), used when cert_file is empty.
+  std::string cert_pem;
+  /// In-memory PEM private key, used when key_file is empty.
+  std::string key_pem;
+  /// Optional PEM CA file used to verify client certificates (mTLS).
+  std::string client_ca_file;
+  /// Optional OpenSSL TLS 1.3 cipher suites list (e.g. "TLS_AES_256_GCM_SHA384").
+  std::string cipher_suites;
+  /// Minimum TLS protocol version accepted by the server (default: TLS 1.3).
+  ProtocolVersion min_version = ProtocolVersion::Tls1_3;
+  /// Maximum TLS protocol version accepted by the server (default: TLS 1.3).
+  ProtocolVersion max_version = ProtocolVersion::Tls1_3;
+  /// When true, require and verify a client certificate against client_ca_file.
+  bool require_client_cert = false;
+};
+
+/// Shared TLS context (client or server): trust store / certificate chain and
+/// protocol defaults. Create one per process (or per thread) and share it
+/// between sessions.
 class Context {
 public:
   /// Creates a client context. With an empty ca_file the system trust store is
@@ -35,6 +69,11 @@ public:
   /// The shared context is returned through a dojio::SharedValue (dojio rule #2),
   /// the non-atomic shared owner dojio recommends over std::shared_ptr.
   static dojio::SharedValue<Context> create(std::string_view ca_file = {}, bool verify_peer = true);
+
+  /// Creates a server context from config (defaults to TLS 1.3).
+  /// Validates the certificate chain and verifies that the private key matches
+  /// the leaf certificate.
+  [[nodiscard]] static tl::expected<dojio::SharedValue<Context>, std::string> create_server(const ServerConfig& config);
 
   ~Context();
   Context(const Context&) = delete;
@@ -49,6 +88,9 @@ public:
 
   /// True when this context verifies the peer certificate.
   [[nodiscard]] bool verify_peer() const;
+
+  /// True when this context was created for server-side sessions.
+  [[nodiscard]] bool is_server() const;
 
   /// Adopts a configured implementation. Public so dojio::SharedValue can
   /// construct the context; not meant to be called directly.
@@ -70,8 +112,11 @@ public:
     Error,     ///< a fatal TLS error (see last_error())
   };
 
-  /// Creates a session for server_name (SNI + certificate host name check).
+  /// Creates a client session for server_name (SNI + certificate host name check).
   static tl::expected<std::unique_ptr<Session>, std::string> create(Context& context, std::string server_name);
+
+  /// Creates a server session bound to a server Context.
+  [[nodiscard]] static tl::expected<std::unique_ptr<Session>, std::string> create_server(Context& context);
 
   ~Session();
   Session(const Session&) = delete;
@@ -97,6 +142,15 @@ public:
   [[nodiscard]] std::uint64_t pending_output() const;
   /// Copies up to out.size() pending encrypted bytes into out; returns the count.
   std::uint64_t drain_output(std::span<std::byte> out);
+
+  /// Initiates a clean TLS shutdown (sends close_notify into the output BIO).
+  Status shutdown();
+
+  /// Negotiated TLS protocol version string (e.g. "TLSv1.3"), or empty before handshake.
+  [[nodiscard]] std::string protocol_version() const;
+
+  /// Negotiated TLS cipher name, or empty before handshake.
+  [[nodiscard]] std::string cipher_name() const;
 
   /// Human readable description of the last error.
   [[nodiscard]] std::string last_error() const;
