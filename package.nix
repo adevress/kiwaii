@@ -25,12 +25,14 @@
   # public/runtime dependencies from nixpkgs
   fmt,
   tl-expected,
+  simdjson,
   # test and benchmark only dependencies: their sources are handed to CMake
   # FetchContent instead of being fetched again
   doctest,
   nanobench,
   cxxopts,
   sanitizer ? null,
+  enableJsonRpc ? true,
 }:
 
 let
@@ -75,12 +77,14 @@ stdenv.mkDerivation (finalAttrs: {
     dojio
     fmt
     tl-expected
-  ];
+  ]
+  ++ lib.optionals enableJsonRpc [ simdjson ];
 
   cmakeFlags = [
     # LTO is disabled to avoid potential toolchain mismatches with the
     # pre-built dojio dependency.
     "-DKIWAII_LTO_OPT=OFF"
+    "-DKIWAII_ENABLE_JSON_RPC=${if enableJsonRpc then "ON" else "OFF"}"
     # the nixpkgs CMake hook passes absolute install dirs, which dojio's and
     # kiwaii's relocatable .pc templates join into a broken `${prefix}//...`;
     # keep them relative so the generated pkg-config files are valid

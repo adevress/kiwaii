@@ -9,6 +9,7 @@ option(KIWAII_SANITIZER_ADDRESS "Enable AddressSanitizer for testing and debug" 
 option(KIWAII_SANITIZER_MEMORY "Enable MemorySanitizer for testing and debug (clang + instrumented libc++)" OFF)
 option(KIWAII_SANITIZER_UNDEFINED "Enable UndefinedBehaviorSanitizer for testing and debug" OFF)
 option(KIWAII_LTO_OPT "Enable LTO optimization" ON)
+option(KIWAII_ENABLE_JSON_RPC "Enable JSON-RPC 2.0 client and server support (requires simdjson)" OFF)
 
 # the Address and Memory sanitizers install incompatible runtimes and cannot be
 # linked into the same binary
@@ -136,6 +137,15 @@ set(KIWAII_FMT_TARGET PkgConfig::FMT)
 # tl::expected: used by the public headers
 find_package(tl-expected REQUIRED)
 set(KIWAII_TL_EXPECTED_TARGET tl::expected)
+
+# simdjson: optional private dependency used only when JSON-RPC 2.0 is enabled
+set(KIWAII_PC_PRIVATE_REQUIRES "fmt zlib libssl libcrypto")
+set(KIWAII_SIMDJSON_TARGET "")
+if(KIWAII_ENABLE_JSON_RPC)
+pkg_check_modules(SIMDJSON REQUIRED IMPORTED_TARGET simdjson)
+set(KIWAII_SIMDJSON_TARGET PkgConfig::SIMDJSON)
+set(KIWAII_PC_PRIVATE_REQUIRES "${KIWAII_PC_PRIVATE_REQUIRES} simdjson")
+endif()
 
 ##
 ## Build/test-only tools: doctest (unit tests), nanobench (benchmarks) and

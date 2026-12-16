@@ -35,6 +35,7 @@ fi
 cmake -G Ninja -S . -B "$build_dir" \
   -DCMAKE_BUILD_TYPE="$build_type" \
   -DKIWAII_LTO_OPT=OFF \
+  -DKIWAII_ENABLE_JSON_RPC=ON \
   -DCMAKE_C_COMPILER="$cc" \
   -DCMAKE_CXX_COMPILER="$cxx"
 cmake --build "$build_dir"

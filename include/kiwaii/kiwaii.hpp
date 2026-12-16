@@ -18,3 +18,6 @@
 #include <kiwaii/http/url.hpp>
 #include <kiwaii/siphash.hpp>
 #include <kiwaii/tls/tls.hpp>
+#if defined(KIWAII_HAS_JSON_RPC)
+#include <kiwaii/jsonrpc/jsonrpc.hpp>
+#endif
