@@ -286,6 +286,32 @@ struct ServerResponseBuilder {
 
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
+
+  /// Builds a response with a text body and Content-Type header.
+  [[nodiscard]] static ServerResponseBuilder
+  text(Status status_code, std::string_view payload, std::string_view content_type = "text/plain; charset=utf-8",
+       std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
+    ServerResponseBuilder response{resource};
+    response.status = status_code;
+    response.headers.set(header_names::content_type, content_type);
+    response.body.emplace<std::pmr::string>(resource).assign(payload.data(), payload.size());
+    return response;
+  }
+
+  /// Builds a response with an application/json body.
+  [[nodiscard]] static ServerResponseBuilder
+  json(Status status_code, std::string_view payload,
+       std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
+    return text(status_code, payload, "application/json; charset=utf-8", resource);
+  }
+
+  /// Builds an empty response with the given status code.
+  [[nodiscard]] static ServerResponseBuilder
+  empty(Status status_code, std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
+    ServerResponseBuilder response{resource};
+    response.status = status_code;
+    return response;
+  }
 };
 
 /// Automatic defaults filled by a client engine when the request does not

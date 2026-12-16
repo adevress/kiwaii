@@ -11,8 +11,16 @@ target_sources(demo_http_file_server PRIVATE "http_file_server.cpp")
 target_link_libraries(demo_http_file_server PRIVATE kiwaii ${KIWAII_FMT_TARGET} cxxopts Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
 target_compile_options(demo_http_file_server PRIVATE ${KIWAII_COMMON_FLAGS})
 
-# end-to-end smoke test: a short pipelined ping/pong run must complete every request
+# HTTP router REST API demo (cats/dogs registry with prefix groups, PUT/POST/GET/HEAD/DELETE)
+add_executable(demo_http_router_pets)
+target_sources(demo_http_router_pets PRIVATE "http_router_pets.cpp")
+target_link_libraries(demo_http_router_pets PRIVATE kiwaii ${KIWAII_FMT_TARGET} Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
+target_compile_options(demo_http_router_pets PRIVATE ${KIWAII_COMMON_FLAGS})
+
+# end-to-end smoke tests
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 add_test(NAME demo_http_ping_pong_test COMMAND demo_http_ping_pong --requests 20000 --pipeline 512)
 set_tests_properties(demo_http_ping_pong_test PROPERTIES LABELS "demo" TIMEOUT 120)
+add_test(NAME demo_http_router_pets_test COMMAND demo_http_router_pets --self-test)
+set_tests_properties(demo_http_router_pets_test PROPERTIES LABELS "demo" TIMEOUT 60)
 endif()

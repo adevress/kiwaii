@@ -20,8 +20,10 @@
 /// dojio::Result<ServerResponseBuilder> and may suspend the fiber on direct-style I/O.
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -66,6 +68,57 @@ public:
       }
     }
     return {};
+  }
+
+  /// Value of the parameter named name, or std::nullopt when absent.
+  [[nodiscard]] std::optional<std::string_view> get_opt(std::string_view name) const noexcept {
+    for (std::uint32_t i = 0; i < size_; i += 1) {
+      if (params_[i].name == name) {
+        return params_[i].value;
+      }
+    }
+    return std::nullopt;
+  }
+
+  /// Value of the parameter named name, or fallback when absent.
+  [[nodiscard]] std::string_view get_or(std::string_view name, std::string_view fallback) const noexcept {
+    const auto found = get_opt(name);
+    return found.has_value() ? *found : fallback;
+  }
+
+  /// Parses the parameter named name as an unsigned base-10 integer.
+  template <class UInt = std::uint64_t>
+  [[nodiscard]] std::optional<UInt> get_uint(std::string_view name) const noexcept {
+    static_assert(std::is_unsigned_v<UInt>, "get_uint requires an unsigned integer type");
+    const auto raw = get_opt(name);
+    if (!raw.has_value() || raw->empty()) {
+      return std::nullopt;
+    }
+    UInt value = 0;
+    const char* begin = raw->data();
+    const char* end = begin + raw->size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
+    if (ec != std::errc{} || ptr != end) {
+      return std::nullopt;
+    }
+    return value;
+  }
+
+  /// Parses the parameter named name as a signed base-10 integer.
+  template <class SInt = std::int64_t> [[nodiscard]] std::optional<SInt> get_int(std::string_view name) const noexcept {
+    static_assert(std::is_signed_v<SInt> && std::is_integral_v<SInt>, "get_int requires a signed integer type");
+    const auto raw = get_opt(name);
+    if (!raw.has_value() || raw->empty()) {
+      return std::nullopt;
+    }
+    SInt value = 0;
+    const char* begin = raw->data();
+    const char* end = begin + raw->size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
+    if (ec != std::errc{} || ptr != end) {
+      return std::nullopt;
+    }
+    return value;
   }
 
   /// True when the parameter named name is present.
@@ -190,6 +243,8 @@ struct RouteNode {
 
 } // namespace detail
 
+class RouteGroup;
+
 /// Fast, allocation-free-at-dispatch HTTP router.
 class Router {
 public:
@@ -214,16 +269,42 @@ public:
   /// Registers a type-erased handler. Returns false when the pattern is invalid.
   bool add(Method method, std::string_view pattern, dojio::BoxPtr<detail::RouteHandlerBase> handler);
 
-  /// Convenience registration helpers.
+  /// Convenience registration helpers for all common HTTP methods.
   template <class Handler> bool get(std::string_view pattern, Handler handler) {
     return add(Method::Get, pattern, std::move(handler));
+  }
+  template <class Handler> bool head(std::string_view pattern, Handler handler) {
+    return add(Method::Head, pattern, std::move(handler));
   }
   template <class Handler> bool post(std::string_view pattern, Handler handler) {
     return add(Method::Post, pattern, std::move(handler));
   }
+  template <class Handler> bool put(std::string_view pattern, Handler handler) {
+    return add(Method::Put, pattern, std::move(handler));
+  }
+  template <class Handler> bool patch(std::string_view pattern, Handler handler) {
+    return add(Method::Patch, pattern, std::move(handler));
+  }
+  template <class Handler> bool del(std::string_view pattern, Handler handler) {
+    return add(Method::Delete, pattern, std::move(handler));
+  }
+  template <class Handler> bool options(std::string_view pattern, Handler handler) {
+    return add(Method::Options, pattern, std::move(handler));
+  }
+
+  /// Returns a prefix-scoped RouteGroup that prepends prefix to every route
+  /// registered through it.
+  [[nodiscard]] RouteGroup group(std::string_view prefix);
+
+  /// Sets a custom handler invoked when no route matches the request path (404).
+  template <class Handler> void set_not_found(Handler handler) {
+    not_found_handler_ = detail::make_route_handler(resource_, std::move(handler));
+  }
 
   /// Matches request and returns the selected handler's response, or a
-  /// generated 404 / 405 response. May suspend through the selected handler.
+  /// generated 404 / 405 response. For HEAD requests with no explicit HEAD
+  /// route, falls back to the matching GET route (the server omits the body).
+  /// May suspend through the selected handler.
   [[nodiscard]] dojio::Result<ServerResponseBuilder> dispatch(const Request& request) const;
 
   /// Callable facade so a Router can be passed directly to HttpServer::serve.
@@ -237,8 +318,80 @@ public:
 private:
   std::pmr::memory_resource* resource_;
   std::pmr::vector<detail::RouteNode> nodes_;
+  dojio::BoxPtr<detail::RouteHandlerBase> not_found_handler_;
   std::uint64_t route_count_ = 0;
 };
+
+/// Lightweight prefix-scoped view over a Router for grouping routes under a
+/// common path prefix (e.g. "/api/v1"). Supports nested groups.
+class RouteGroup {
+public:
+  RouteGroup(Router& router, std::string prefix) : router_(&router), prefix_(normalize_prefix(std::move(prefix))) {}
+
+  template <class Handler> bool add(Method method, std::string_view pattern, Handler handler) {
+    return router_->add(method, join_path(prefix_, pattern), std::move(handler));
+  }
+  template <class Handler> bool get(std::string_view pattern, Handler handler) {
+    return add(Method::Get, pattern, std::move(handler));
+  }
+  template <class Handler> bool head(std::string_view pattern, Handler handler) {
+    return add(Method::Head, pattern, std::move(handler));
+  }
+  template <class Handler> bool post(std::string_view pattern, Handler handler) {
+    return add(Method::Post, pattern, std::move(handler));
+  }
+  template <class Handler> bool put(std::string_view pattern, Handler handler) {
+    return add(Method::Put, pattern, std::move(handler));
+  }
+  template <class Handler> bool patch(std::string_view pattern, Handler handler) {
+    return add(Method::Patch, pattern, std::move(handler));
+  }
+  template <class Handler> bool del(std::string_view pattern, Handler handler) {
+    return add(Method::Delete, pattern, std::move(handler));
+  }
+  template <class Handler> bool options(std::string_view pattern, Handler handler) {
+    return add(Method::Options, pattern, std::move(handler));
+  }
+
+  /// Creates a nested RouteGroup with an appended path prefix.
+  [[nodiscard]] RouteGroup group(std::string_view sub_prefix) {
+    return RouteGroup{*router_, join_path(prefix_, sub_prefix)};
+  }
+
+  /// Normalized prefix of this group.
+  [[nodiscard]] std::string_view prefix() const noexcept { return prefix_; }
+
+private:
+  static std::string normalize_prefix(std::string raw) {
+    while (!raw.empty() && raw.back() == '/') {
+      raw.pop_back();
+    }
+    if (!raw.empty() && raw.front() != '/') {
+      raw.insert(raw.begin(), '/');
+    }
+    return raw;
+  }
+
+  static std::string join_path(std::string_view base, std::string_view sub) {
+    while (!sub.empty() && sub.front() == '/') {
+      sub.remove_prefix(1);
+    }
+    if (sub.empty()) {
+      return base.empty() ? std::string{"/"} : std::string{base};
+    }
+    std::string out;
+    out.reserve(base.size() + 1 + sub.size());
+    out.append(base.data(), base.size());
+    out.push_back('/');
+    out.append(sub.data(), sub.size());
+    return out;
+  }
+
+  Router* router_;
+  std::string prefix_;
+};
+
+inline RouteGroup Router::group(std::string_view prefix) { return RouteGroup{*this, std::string{prefix}}; }
 
 inline dojio::Result<void> HttpServer::serve(Router& router) {
   return serve([&router](const Request& request) { return router.dispatch(request); });

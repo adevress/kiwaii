@@ -253,15 +253,21 @@ dojio::Result<ServerResponseBuilder> Router::dispatch(const Request& request) co
   }
 
   RouteParams params;
-  const detail::RouteNode* node = match_node(nodes_, &nodes_[0], request.method, path, pos, params);
+  Method lookup_method = request.method;
+  const detail::RouteNode* node = match_node(nodes_, &nodes_[0], lookup_method, path, pos, params);
+  if (node == nullptr && request.method == Method::Head) {
+    params.clear();
+    lookup_method = Method::Get;
+    node = match_node(nodes_, &nodes_[0], lookup_method, path, pos, params);
+  }
   if (node != nullptr) {
     for (const auto& entry : node->handlers) {
-      if (entry.first == request.method) {
+      if (entry.first == lookup_method) {
         return entry.second->call(request, params);
       }
     }
     for (const auto& entry : node->catch_all_handlers) {
-      if (entry.first == request.method) {
+      if (entry.first == lookup_method) {
         return entry.second->call(request, params);
       }
     }
@@ -271,6 +277,10 @@ dojio::Result<ServerResponseBuilder> Router::dispatch(const Request& request) co
     std::string allow;
     append_allow(*other, allow);
     return make_status(Status::MethodNotAllowed, "405 method not allowed\n", resource_, allow);
+  }
+  if (not_found_handler_) {
+    params.clear();
+    return not_found_handler_->call(request, params);
   }
   return make_status(Status::NotFound, "404 not found\n", resource_);
 }
