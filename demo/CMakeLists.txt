@@ -8,7 +8,7 @@ target_compile_options(demo_http_ping_pong PRIVATE ${KIWAII_COMMON_FLAGS})
 # asynchronous static file server (dojio file I/O, MIME types, directory listing)
 add_executable(demo_http_file_server)
 target_sources(demo_http_file_server PRIVATE "http_file_server.cpp")
-target_link_libraries(demo_http_file_server PRIVATE kiwaii ${KIWAII_FMT_TARGET} cxxopts Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
+target_link_libraries(demo_http_file_server PRIVATE kiwaii ${KIWAII_FMT_TARGET} Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
 target_compile_options(demo_http_file_server PRIVATE ${KIWAII_COMMON_FLAGS})
 
 # HTTP router REST API demo (cats/dogs registry with prefix groups, PUT/POST/GET/HEAD/DELETE)

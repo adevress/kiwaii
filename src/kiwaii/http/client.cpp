@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -34,20 +35,10 @@ namespace kiwaii::http {
 
 namespace {
 
-/// Appends the decimal representation of value to out.
-void append_uint(std::string& out, std::uint64_t value) {
-  char buf[20];
-  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-  (void)ec;
-  out.append(buf, static_cast<std::size_t>(end - buf));
-}
-
-/// Formats value into buf and returns the view.
-std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
-  const auto [end, ec] = std::to_chars(buf, buf + size, value);
-  (void)ec;
-  return std::string_view{buf, static_cast<std::size_t>(end - buf)};
-}
+using kiwaii::detail::append_uint;
+using kiwaii::detail::format_uint;
+using kiwaii::detail::frame_chunk;
+using kiwaii::detail::set_tcp_nodelay;
 
 /// Validates a request target: origin-form starting with '/' and no control
 /// byte / space (never serialized raw into the request line).
@@ -91,20 +82,6 @@ std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
   return make(dojio::AddressFamily::Inet6);
 }
 
-void set_tcp_nodelay(std::int32_t fd) {
-  const std::int32_t one = 1;
-  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
-}
-
-/// Origin identity of a pooled connection.
-struct Origin {
-  std::string key;
-  std::string host;
-  std::string host_header;
-  std::uint16_t port = 80;
-  bool tls = false;
-};
-
 [[nodiscard]] std::string origin_key(std::string_view host, std::uint16_t port, bool tls) {
   std::string key = tls ? "https://" : "http://";
   key.append(host.data(), host.size());
@@ -113,31 +90,23 @@ struct Origin {
   return key;
 }
 
-void frame_chunk(std::string& out, std::string_view data) {
-  if (data.empty()) {
-    return;
-  }
-  char header[20];
-  const auto [end, ec] = std::to_chars(header, header + sizeof(header), static_cast<std::uint64_t>(data.size()), 16);
-  (void)ec;
-  out.append(header, static_cast<std::size_t>(end - header));
-  out += "\r\n";
-  out.append(data.data(), data.size());
-  out += "\r\n";
-}
-
 } // namespace
 
 /// One connection's implementation: socket, TLS pump, buffers and parser.
 struct Connection::Impl {
+  static constexpr std::size_t k_tls = 0;
+  static constexpr std::size_t k_server_close = 1;
+  static constexpr std::size_t k_broken = 2;
+
   Impl(const ClientOptions& opts, std::string host_name, std::uint16_t port_number, bool use_tls)
-      : options(opts), host(std::move(host_name)), port(port_number), tls(use_tls),
+      : options(opts), host(std::move(host_name)), port(port_number),
         parser(std::make_unique<ResponseParser>(opts.max_header_size, opts.max_body_size, false, opts.resource,
                                                 opts.resource)),
         rx(opts.read_buffer_size), tls_rx(opts.read_buffer_size) {
+    flags.set(k_tls, use_tls);
     plain_buf.resize(static_cast<std::size_t>(std::max<std::uint32_t>(opts.read_buffer_size, 512U)));
     host_header = host;
-    const std::uint16_t default_port = tls ? 443 : 80;
+    const std::uint16_t default_port = use_tls ? 443 : 80;
     if (port != default_port) {
       host_header += ':';
       append_uint(host_header, port);
@@ -149,7 +118,11 @@ struct Connection::Impl {
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
 
-  [[nodiscard]] bool reusable() const noexcept { return fd && !broken && !server_close; }
+  [[nodiscard]] bool is_broken() const noexcept { return flags.test(k_broken); }
+  void set_broken(bool v) noexcept { flags.set(k_broken, v); }
+  [[nodiscard]] bool is_server_close() const noexcept { return flags.test(k_server_close); }
+  void set_server_close(bool v) noexcept { flags.set(k_server_close, v); }
+  [[nodiscard]] bool reusable() const noexcept { return fd && !is_broken() && !is_server_close(); }
 
   void serialize_into(std::string& out, const ClientRequestBuilder& request) {
     const ClientRequestDefaults defaults{host_header, options.user_agent, options.compression, true};
@@ -525,13 +498,13 @@ struct Connection::Impl {
       }
     }
     if (!response.keep_alive()) {
-      server_close = true;
+      set_server_close(true);
     }
     return {};
   }
 
   [[nodiscard]] dojio::Result<Response> receive_response(Method method) {
-    if (!fd || broken) {
+    if (!fd || is_broken()) {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}});
     }
     parser->reset();
@@ -552,13 +525,13 @@ struct Connection::Impl {
         if (has_deadline) {
           rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
           if (rem.count() <= 0) {
-            broken = true;
+            set_broken(true);
             return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ETIMEDOUT}});
           }
         }
         auto more = recv_more(rem);
         if (!more.has_value()) {
-          broken = true;
+          set_broken(true);
           return tl::unexpected(more.error());
         }
         if (*more == 0) {
@@ -568,12 +541,12 @@ struct Connection::Impl {
             parser->reset();
             auto decoded = decode_response(response);
             if (!decoded.has_value()) {
-              broken = true;
+              set_broken(true);
               return tl::unexpected(decoded.error());
             }
             return response;
           }
-          broken = true;
+          set_broken(true);
           return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ECONNRESET}});
         }
         break;
@@ -581,7 +554,7 @@ struct Connection::Impl {
       case ResponseParser::Step::Interim:
         break;
       case ResponseParser::Step::Error:
-        broken = true;
+        set_broken(true);
         return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EBADMSG}});
       case ResponseParser::Step::Message: {
         Response response = parser->take_response();
@@ -589,7 +562,7 @@ struct Connection::Impl {
         compact_input();
         auto decoded = decode_response(response);
         if (!decoded.has_value()) {
-          broken = true;
+          set_broken(true);
           return tl::unexpected(decoded.error());
         }
         return response;
@@ -602,9 +575,7 @@ struct Connection::Impl {
   std::string host;
   std::string host_header;
   std::uint16_t port = 80;
-  bool tls = false;
-  bool server_close = false;
-  bool broken = false;
+  std::bitset<3> flags{};
   dojio::FileDescriptor fd{-1};
   dojio::SharedValue<tls::Context> tls_context;
   std::unique_ptr<tls::Session> tls_session;
@@ -711,7 +682,7 @@ dojio::Result<void> Connection::close() {
   if (!impl_) {
     return {};
   }
-  impl_->broken = true;
+  impl_->set_broken(true);
   impl_->tls_session.reset();
   if (impl_->fd) {
     auto closed = dojio::effio::close(impl_->fd);
@@ -724,7 +695,7 @@ dojio::Result<void> Connection::close() {
 }
 
 dojio::Result<void> Connection::send(ClientRequestBuilder request) {
-  if (!impl_ || !impl_->fd || impl_->broken) {
+  if (!impl_ || !impl_->fd || impl_->is_broken()) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}});
   }
   if (auto valid = validate_request_for_send(request); !valid.has_value()) {
@@ -732,7 +703,7 @@ dojio::Result<void> Connection::send(ClientRequestBuilder request) {
   }
   auto sent = impl_->send_request(request);
   if (!sent.has_value()) {
-    impl_->broken = true;
+    impl_->set_broken(true);
     return tl::unexpected(sent.error());
   }
   return {};
@@ -755,7 +726,7 @@ dojio::Result<Response> Connection::exchange(ClientRequestBuilder request) {
 }
 
 dojio::Result<std::vector<Response>> Connection::pipeline(const std::vector<ClientRequestBuilder>& requests) {
-  if (!impl_ || !impl_->fd || impl_->broken) {
+  if (!impl_ || !impl_->fd || impl_->is_broken()) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}});
   }
   std::vector<Method> methods;
@@ -774,13 +745,13 @@ dojio::Result<std::vector<Response>> Connection::pipeline(const std::vector<Clie
         auto sent = impl_->send_bytes(impl_->wire);
         impl_->wire.clear();
         if (!sent.has_value()) {
-          impl_->broken = true;
+          impl_->set_broken(true);
           return tl::unexpected(sent.error());
         }
       }
       auto sent = impl_->send_request(request);
       if (!sent.has_value()) {
-        impl_->broken = true;
+        impl_->set_broken(true);
         return tl::unexpected(sent.error());
       }
     }
@@ -789,7 +760,7 @@ dojio::Result<std::vector<Response>> Connection::pipeline(const std::vector<Clie
   if (!impl_->wire.empty()) {
     auto sent = impl_->send_bytes(impl_->wire);
     if (!sent.has_value()) {
-      impl_->broken = true;
+      impl_->set_broken(true);
       return tl::unexpected(sent.error());
     }
   }

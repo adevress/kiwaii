@@ -1,15 +1,11 @@
 #include <kiwaii/dns/resolver.hpp>
 
-#include <sys/random.h>
-
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <random>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +17,8 @@
 #include <kiwaii/dns/name.hpp>
 #include <kiwaii/dns/resolv_conf.hpp>
 #include <kiwaii/siphash.hpp>
+
+#include "../net_io.hpp"
 
 namespace kiwaii::dns {
 
@@ -46,18 +44,6 @@ struct CacheKeyHash {
     return static_cast<std::size_t>(h1 ^ (type_val * 0x9E3779B97F4A7C15ULL));
   }
 };
-
-std::pair<std::uint64_t, std::uint64_t> random_cache_key() {
-  std::array<std::uint64_t, 2> key{0, 0};
-  const ssize_t got = ::getrandom(key.data(), sizeof(key), 0); // C API boundary
-  if (got == static_cast<ssize_t>(sizeof(key))) {
-    return {key[0], key[1]};
-  }
-  std::random_device entropy;
-  key[0] = (static_cast<std::uint64_t>(entropy()) << 32U) ^ static_cast<std::uint64_t>(entropy());
-  key[1] = (static_cast<std::uint64_t>(entropy()) << 32U) ^ static_cast<std::uint64_t>(entropy());
-  return {key[0], key[1]};
-}
 
 /// Filters answer records to those whose owner name matches query_name or a
 /// verified CNAME chain starting at query_name (all in RecordClass::In),
@@ -110,7 +96,7 @@ struct Resolver::Impl {
   explicit Impl(ResolverOptions opts) : options(std::move(opts)), cache(0, make_hasher()) {}
 
   static CacheKeyHash make_hasher() {
-    const auto [k0, k1] = random_cache_key();
+    const auto [k0, k1] = kiwaii::detail::random_siphash_key();
     return CacheKeyHash{k0, k1};
   }
 

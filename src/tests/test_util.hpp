@@ -192,8 +192,10 @@ struct RawConn {
       (void)eol;
       return out;
     }
-    // no framing: read until close
-    return read_until_eof();
+    // no framing: read remaining bytes until close
+    while (more()) {
+    }
+    return out;
   }
 };
 

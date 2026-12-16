@@ -77,36 +77,10 @@ void add_vary_accept_encoding(HeadersWriter& headers) {
   }
 }
 
-/// Appends the decimal representation of value to out (hot path: no fmt).
-void append_uint(std::string& out, std::uint64_t value) {
-  char buf[20];
-  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-  (void)ec;
-  out.append(buf, static_cast<std::size_t>(end - buf));
-}
-
-/// Formats value into buf and returns the view (for a header value).
-std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
-  const auto [end, ec] = std::to_chars(buf, buf + size, value);
-  (void)ec;
-  return std::string_view{buf, static_cast<std::size_t>(end - buf)};
-}
-
-/// Appends one chunk in chunked transfer encoding to out.
-void frame_chunk(std::string& out, std::string_view data) {
-  char header[20];
-  const auto [end, ec] = std::to_chars(header, header + sizeof(header), data.size(), 16);
-  (void)ec;
-  out.append(header, static_cast<std::size_t>(end - header));
-  out += "\r\n";
-  out.append(data.data(), data.size());
-  out += "\r\n";
-}
-
-void set_tcp_nodelay(std::int32_t fd) {
-  const std::int32_t one = 1;
-  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
-}
+using kiwaii::detail::append_uint;
+using kiwaii::detail::format_uint;
+using kiwaii::detail::frame_chunk;
+using kiwaii::detail::set_tcp_nodelay;
 
 [[nodiscard]] bool is_io_timeout(const dojio::ErrorCode& error) {
   return std::holds_alternative<dojio::IoError>(error) && std::get<dojio::IoError>(error).value == -ETIMEDOUT;
@@ -699,75 +673,7 @@ void ServerConnection::serialize_memory_response(const Request& request, ServerR
       }
     }
   }
-  out += to_string(request.version);
-  out += ' ';
-  append_uint(out, value(response.status));
-  out += ' ';
-  out += reason_phrase(response.status);
-  out += "\r\n";
-  bool has_date = false;
-  bool has_server = false;
-  bool has_connection = false;
-  std::string_view handler_connection;
-  for (const auto& [name, header_value] : response.headers) {
-    if (!is_valid_header_name(name) || !is_valid_header_value(header_value)) {
-      continue;
-    }
-    if (header_name_equals(name, header_names::transfer_encoding) ||
-        header_name_equals(name, header_names::content_length)) {
-      continue;
-    }
-    if (header_name_equals(name, header_names::connection)) {
-      has_connection = true;
-      handler_connection = header_value;
-      continue;
-    }
-    if (header_name_equals(name, header_names::date)) {
-      has_date = true;
-    } else if (header_name_equals(name, header_names::server)) {
-      has_server = true;
-    }
-    out += name;
-    out += ": ";
-    out += header_value;
-    out += "\r\n";
-  }
-  if (!has_date && server_.options.auto_date()) {
-    out += header_names::date;
-    out += ": ";
-    out += server_.current_date();
-    out += "\r\n";
-  }
-  if (!has_server && !server_.safe_server_name().empty()) {
-    out += header_names::server;
-    out += ": ";
-    out += server_.safe_server_name();
-    out += "\r\n";
-  }
-  if (!content_length_forbidden(response.status)) {
-    char len_buf[20];
-    out += header_names::content_length;
-    out += ": ";
-    out += format_uint(len_buf, sizeof(len_buf), static_cast<std::uint64_t>(body.size()));
-    out += "\r\n";
-  }
-  if (!request.keep_alive()) {
-    out += header_names::connection;
-    out += ": close\r\n";
-    close_after = true;
-  } else if (has_connection) {
-    out += header_names::connection;
-    out += ": ";
-    out += handler_connection;
-    out += "\r\n";
-    if (connection_has_close(handler_connection)) {
-      close_after = true;
-    }
-  } else if (request.version == Version::Http10) {
-    out += header_names::connection;
-    out += ": keep-alive\r\n";
-  }
-  out += "\r\n";
+  serialize_head_only(request, response, out, false, static_cast<std::uint64_t>(body.size()), close_after);
   if (send_body) {
     out.append(body.data(), body.size());
   }

@@ -7,13 +7,21 @@
 /// there is no callback and no blocking syscall. Timeouts are zero-cost when
 /// disabled (timeout <= 0 bypasses effio::with_timeout entirely).
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/random.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <random>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -157,6 +165,56 @@ inline void close_fd_safe(dojio::FileDescriptor fd) {
 /// True when an ErrorCode is the Cancelled tag.
 [[nodiscard]] inline bool is_cancelled(const dojio::ErrorCode& error) noexcept {
   return std::holds_alternative<dojio::Cancelled>(error);
+}
+
+/// Appends the base-10 representation of value to out without fmt overhead.
+inline void append_uint(std::string& out, std::uint64_t value) {
+  std::array<char, 20> buf{};
+  const auto [end, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), value);
+  static_cast<void>(ec);
+  out.append(buf.data(), static_cast<std::size_t>(end - buf.data()));
+}
+
+/// Formats value into buf as base-10 and returns a view over the written digits.
+[[nodiscard]] inline std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
+  const auto [end, ec] = std::to_chars(buf, buf + size, value);
+  static_cast<void>(ec);
+  return std::string_view{buf, static_cast<std::size_t>(end - buf)};
+}
+
+/// Appends one HTTP/1.1 chunked-transfer frame ("<hex-len>\r\n<data>\r\n") to out.
+inline void frame_chunk(std::string& out, std::string_view data) {
+  if (data.empty()) {
+    return;
+  }
+  std::array<char, 20> header{};
+  const auto [end, ec] =
+      std::to_chars(header.data(), header.data() + header.size(), static_cast<std::uint64_t>(data.size()), 16);
+  static_cast<void>(ec);
+  out.append(header.data(), static_cast<std::size_t>(end - header.data()));
+  out += "\r\n";
+  out.append(data.data(), data.size());
+  out += "\r\n";
+}
+
+/// Enables or disables TCP_NODELAY on fd.
+inline void set_tcp_nodelay(std::int32_t fd, bool enabled = true) noexcept {
+  const std::int32_t value = enabled ? 1 : 0;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, static_cast<socklen_t>(sizeof(value))); // C API boundary
+}
+
+/// Generates a random 128-bit SipHash key from getrandom(2), falling back to
+/// std::random_device if getrandom fails.
+[[nodiscard]] inline std::pair<std::uint64_t, std::uint64_t> random_siphash_key() {
+  std::array<std::uint64_t, 2> key{0, 0};
+  const ssize_t got = ::getrandom(key.data(), sizeof(key), 0); // C API boundary
+  if (got == static_cast<ssize_t>(sizeof(key))) {
+    return {key[0], key[1]};
+  }
+  std::random_device entropy;
+  key[0] = (static_cast<std::uint64_t>(entropy()) << 32U) ^ static_cast<std::uint64_t>(entropy());
+  key[1] = (static_cast<std::uint64_t>(entropy()) << 32U) ^ static_cast<std::uint64_t>(entropy());
+  return {key[0], key[1]};
 }
 
 } // namespace kiwaii::detail

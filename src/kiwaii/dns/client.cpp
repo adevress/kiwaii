@@ -1,7 +1,5 @@
 #include <kiwaii/dns/client.hpp>
 
-#include <sys/random.h>
-
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -9,7 +7,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <random>
 #include <string>
 #include <utility>
 #include <variant>
@@ -80,25 +77,11 @@ create_socket_for(const dojio::IpEndpoint& endpoint, dojio::SocketType type, doj
   return {};
 }
 
-/// Fills two 64-bit key words from the kernel CSPRNG (getrandom(2)), falling
-/// back to std::random_device only if getrandom fails.
-std::pair<std::uint64_t, std::uint64_t> random_siphash_key() {
-  std::array<std::uint64_t, 2> key{0, 0};
-  const ssize_t got = ::getrandom(key.data(), sizeof(key), 0); // C API boundary
-  if (got == static_cast<ssize_t>(sizeof(key))) {
-    return {key[0], key[1]};
-  }
-  std::random_device entropy;
-  key[0] = (static_cast<std::uint64_t>(entropy()) << 32U) ^ static_cast<std::uint64_t>(entropy());
-  key[1] = (static_cast<std::uint64_t>(entropy()) << 32U) ^ static_cast<std::uint64_t>(entropy());
-  return {key[0], key[1]};
-}
-
 } // namespace
 
 struct Client::Impl {
   explicit Impl(ClientOptions opts) : options(std::move(opts)) {
-    const auto [k0, k1] = random_siphash_key();
+    const auto [k0, k1] = kiwaii::detail::random_siphash_key();
     txid_key_low = k0;
     txid_key_high = k1;
   }

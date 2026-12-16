@@ -611,7 +611,7 @@ int run_serve(int argc, char** argv) {
     return 2;
   }
 
-  struct sigaction action{};
+  struct sigaction action {};
   action.sa_handler = handle_sigint;
   ::sigaction(SIGINT, &action, nullptr);  // C API boundary
   ::sigaction(SIGTERM, &action, nullptr); // C API boundary

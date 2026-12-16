@@ -18,11 +18,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <memory_resource>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -259,26 +259,23 @@ int main(int argc, char** argv) {
   std::vector<std::thread> clients;
   clients.reserve(options.clients);
   for (std::uint32_t i = 0; i < options.clients; i += 1) {
-    clients.emplace_back([&, i] {
-      run_client(options, i, port, client_counts[i], completed, max_elapsed);
-    });
+    clients.emplace_back([&, i] { run_client(options, i, port, client_counts[i], completed, max_elapsed); });
   }
   for (auto& client_thread : clients) {
     client_thread.join();
   }
 
   // Ask the server to stop through the same direct-style client API.
-  auto stop_run = dojio::effio::run(
-      dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&]() -> bool {
-        http::ClientOptions client_options;
-        client_options.compression = false;
-        auto client = http::Client::create(client_options);
-        if (!client.has_value()) {
-          return false;
-        }
-        auto response = client->get(ping_url(port, "/quit"));
-        return response.has_value();
-      });
+  auto stop_run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&]() -> bool {
+    http::ClientOptions client_options;
+    client_options.compression = false;
+    auto client = http::Client::create(client_options);
+    if (!client.has_value()) {
+      return false;
+    }
+    auto response = client->get(ping_url(port, "/quit"));
+    return response.has_value();
+  });
   (void)stop_run;
   server_thread.join();
 

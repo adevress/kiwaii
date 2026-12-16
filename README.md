@@ -23,14 +23,17 @@ I/O underneath remains fully asynchronous through `io_uring`.
 
 Kiwaii provides:
 
-- A direct-style HTTP/1.1 server (fiber per connection, pipelining, keep-alive,
-  chunked bodies, streaming file/pull-based bodies, multipart, compression
-  negotiation, strict anti-smuggling parsing, timeouts and size limits) with a
-  fast segment-trie router.
+- A direct-style HTTP/1.1 & HTTPS (TLS 1.3 by default) server (fiber per
+  connection, pipelining, keep-alive, chunked bodies, streaming file/pull-based
+  bodies, multipart, compression negotiation, strict anti-smuggling parsing,
+  timeouts and size limits) with a fast segment-trie router and prefix groups.
 - A direct-style HTTP/1.1 client (keep-alive pool, explicit pipelined
   connections, Content-Length/chunked/read-until-close bodies, transparent
   gzip/deflate decoding, HTTPS with certificate verification, size limits and
   timeouts).
+- Optional JSON-RPC 2.0 client and server (`-DKIWAII_ENABLE_JSON_RPC=ON`,
+  powered by `simdjson`), designed to co-live with `HttpServer` and `Router`
+  (including MCP / Streamable HTTP support).
 - A direct-style DNS transport client (UDP with retries, TCP fallback on
   truncation, transaction/question validation) and a caching resolver with
   resolv.conf search semantics.
@@ -44,6 +47,7 @@ Kiwaii provides:
 - CMake 3.22 or newer, Ninja, pkg-config.
 - The `dojio` `main` branch (the flake pins it automatically).
 - zlib and OpenSSL for content codings and HTTPS.
+- `simdjson` (optional, required only when `-DKIWAII_ENABLE_JSON_RPC=ON`).
 
 ## API
 
@@ -110,6 +114,43 @@ the same scheduler thread. `ServerResponseBuilder::body` is a `std::variant` of
 `std::pmr::string`, `std::pmr::vector<std::byte>`, `ServerResponseBuilder::FileBody`,
 or `dojio::BoxPtr<BodySource>`, with fixed-length or chunked framing.
 
+### TLS (HTTPS) server
+
+`HttpServer::listen_tls()` starts the same direct-style server over TLS 1.3 by
+default using `TlsServerOptions` (inheriting from `ServerOptions`):
+
+```cpp
+kiwaii::http::TlsServerOptions tls_opts;
+tls_opts.cert_file = "/path/to/fullchain.pem";
+tls_opts.key_file = "/path/to/privkey.pem";
+// tls_opts.min_version defaults to kiwaii::tls::ProtocolVersion::Tls1_3
+auto server = kiwaii::http::HttpServer::listen_tls(dojio::Ipv4Endpoint::loopback(8443), std::move(tls_opts));
+```
+
+Certificates can also be provided in memory (`cert_pem` / `key_pem`), and mutual
+TLS (mTLS) is supported via `client_ca_file` + `require_client_cert = true`.
+
+### JSON-RPC 2.0 (optional)
+
+Enable with `-DKIWAII_ENABLE_JSON_RPC=ON` (automatically enabled in the Nix
+package):
+
+```cpp
+#include <kiwaii/jsonrpc/jsonrpc.hpp>
+
+kiwaii::jsonrpc::Server rpc;
+rpc.register_method("hello", [](const kiwaii::jsonrpc::RpcRequest& req) -> std::string {
+  const auto name = kiwaii::jsonrpc::extract_json_string(req.params_json, "name").value_or("world");
+  return "{\"greeting\":" + kiwaii::jsonrpc::quote_json("hello, " + name + "!") + "}";
+});
+
+kiwaii::http::Router router;
+router.get("/health", [](const kiwaii::http::Request&) {
+  return kiwaii::http::ServerResponseBuilder::text(kiwaii::http::Status::Ok, "ok");
+});
+rpc.mount(router, "/rpc"); // co-lives with regular HTTP routes
+```
+
 ### HTTP client
 
 ```cpp
@@ -169,10 +210,16 @@ Defaults are conservative:
   Content-Length, obs-fold, missing/duplicate Host and invalid chunks are
   rejected; response/request header serialization filters invalid names/values
   (no CRLF injection/response splitting).
-- DNS responses validate transaction id and echoed question; resolver TTLs are
-  respected (TTL 0 is not cached) with bounded cache size.
-- TLS certificate verification and hostname checking are enabled by default.
-- Filesystem helpers reject path traversal and symlink escapes in the demos.
+- DNS responses validate transaction id (CSPRNG-keyed SipHash PRF), echoed
+  question, and answer owner/CNAME chains; resolver cache uses a keyed SipHash
+  table with bounded entry and record caps.
+- TLS defaults to TLS 1.3 on the server, disables renegotiation, releases idle
+  buffers, and verifies peer certificates and hostnames / IP SANs on the client.
+- Filesystem helpers reject path traversal and intermediate symlink escapes in
+  the demos.
+
+See [`misc/SECURITY_ANALYSIS.md`](misc/SECURITY_ANALYSIS.md) for the full
+security audit report and remaining architectural recommendations.
 
 ## Building
 
@@ -218,6 +265,32 @@ benchmarks with [nanobench](https://github.com/martinus/nanobench).
 
 ```sh
 ./build-agent/demo/demo_http_file_server -d . -p 8080
+```
+
+- `demo_http_router_pets`: REST API demo showcasing `Router`, `RouteGroup`
+  prefix scoping, path/query/body parameters (`POST`, `PUT`, `GET`, `HEAD`,
+  `DELETE`), and typed `RouteParams`:
+
+```sh
+./build-agent/demo/demo_http_router_pets --self-test
+./build-agent/demo/demo_http_router_pets --port 8080 --prefix /api/v1
+```
+
+- `demo_jsonrpc_hello_10k` (requires `-DKIWAII_ENABLE_JSON_RPC=ON`): two-thread
+  JSON-RPC 2.0 client/server benchmark executing 10,000 hello-world RPC calls:
+
+```sh
+./build-agent/demo/demo_jsonrpc_hello_10k --requests 10000
+```
+
+- `demo_mcp_hello_server` (requires `-DKIWAII_ENABLE_JSON_RPC=ON`): MCP
+  (Model Context Protocol) Streamable HTTP hello-world server exposing
+  `initialize`, `ping`, `tools/list`, `tools/call` (`hello`, `add`,
+  `server_stats`), `resources/list`, and `resources/read` at `POST /mcp`:
+
+```sh
+./build-agent/demo/demo_mcp_hello_server --self-test
+./build-agent/demo/demo_mcp_hello_server --port 8088
 ```
 
 ### Sanitizers

@@ -32,7 +32,6 @@
 #include <utility>
 #include <vector>
 
-#include <cxxopts.hpp>
 #include <fmt/format.h>
 
 #include <dojio/dojio.hpp>
