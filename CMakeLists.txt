@@ -120,7 +120,7 @@ set(KIWAII_OPENSSL_TARGET PkgConfig::OPENSSL)
 ##
 ## External dependencies: dojio, libfmt and tl::expected
 ##
-## dojio (the effio/io_uring runtime, dojio-effects branch) and libfmt are resolved through pkg-config;
+## dojio (the effio/io_uring runtime, main branch) and libfmt are resolved through pkg-config;
 ## tl::expected is resolved through its CMake package because its header is part
 ## of the kiwaii public headers. kiwaii bundles none of them.
 ##

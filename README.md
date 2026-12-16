@@ -12,7 +12,7 @@
 
 `Kiwaii` is a direct-style asynchronous Web toolkit for C++, built entirely on
 the [`Dojio`](https://github.com/radiostreams/dojio) `effio` effect-handler API
-(the `dojio-effects` branch). The calling thread already runs inside a
+(the `main` branch). The calling thread already runs inside a
 `dojio::effio` fiber: every HTTP/DNS/file operation is an ordinary function that
 suspends the fiber until the asynchronous I/O completes and returns its result
 by value.
@@ -42,7 +42,7 @@ Kiwaii provides:
 - Linux with `io_uring` (dojio's runtime).
 - A C++20 compiler (gcc or clang).
 - CMake 3.22 or newer, Ninja, pkg-config.
-- The `dojio` `dojio-effects` branch (the flake pins it automatically).
+- The `dojio` `main` branch (the flake pins it automatically).
 - zlib and OpenSSL for content codings and HTTPS.
 
 ## API
@@ -186,9 +186,9 @@ ninja -v
 ```
 
 dojio, fmt, zlib and OpenSSL are resolved through pkg-config, so an installed
-dojio `dojio-effects` build is required. The Nix workflow (`nix develop` or
+dojio `main` build is required. The Nix workflow (`nix develop` or
 `nix build`) provides it automatically; otherwise install dojio from its
-`dojio-effects` branch. The test-only dependencies (doctest, nanobench and
+`main` branch. The test-only dependencies (doctest, nanobench and
 cxxopts) are fetched with CMake `FetchContent`, and a sibling `../dojio`
 checkout's already fetched sources are reused when present.
 
@@ -237,7 +237,7 @@ task nix-sanitizer-undefined
 The repository ships a Nix flake (`flake.nix`, `package.nix`, `default.nix`)
 based on the **nixos-25.11** package collection. `dependencies.nix` owns the
 pinned nixpkgs point and `package.nix` only receives dependencies as lambda
-arguments. The `dojio` flake input follows the `dojio-effects` branch; its
+arguments. The `dojio` flake input follows the `main` branch; its
 upstream recipe provides `dojio` and `dojio-clang` packages, consumed as
 pre-built dependencies rather than rebuilt here.
 

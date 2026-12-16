@@ -5,10 +5,10 @@
     # nixos-25.11 provides llvmPackages_18.clang-tools and go-task; the same
     # collection is the default of `nixpkgs` in default.nix
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
-    # dojio dojio-effects branch, which provides the Effio effect-handler
-    # API. Its upstream recipe provides packages.<system>.dojio and
+    # dojio main branch, which provides the Effio effect-handler API.
+    # Its upstream recipe provides packages.<system>.dojio and
     # packages.<system>.dojio-clang.
-    dojio.url = "github:radiostreams/dojio/dojio-effects";
+    dojio.url = "github:radiostreams/dojio/main";
     dojio.inputs.nixpkgs.follows = "nixpkgs";
   };
 
