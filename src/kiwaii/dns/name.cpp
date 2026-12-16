@@ -74,6 +74,9 @@ dojio::Result<std::vector<std::uint8_t>> encode_name(std::string_view name) {
   if (name.back() == '.') {
     name.remove_suffix(1);
   }
+  if (name.empty() || static_cast<std::uint64_t>(name.size()) + 2U > max_name_length) {
+    return tl::unexpected(dojio::IoError{-EINVAL});
+  }
   std::uint64_t label_length = 0;
   std::uint64_t label_start = 0;
   // reserve the first length byte lazily: push labels as they complete
@@ -112,7 +115,7 @@ dojio::Result<std::string> decode_name(std::span<const std::uint8_t> message, st
   std::uint64_t resume = 0; // offset to resume at after the first pointer
   bool jumped = false;
   std::uint32_t hops = 0;
-  std::uint64_t total = 0;
+  std::uint64_t total = 1; // account for the terminating root label (RFC 1035 section 2.3.4)
 
   for (;;) {
     if (pos >= message.size()) {
@@ -161,7 +164,9 @@ dojio::Result<std::string> decode_name(std::span<const std::uint8_t> message, st
     }
     for (std::uint8_t i = 0; i < length; i += 1) {
       const auto byte = message[static_cast<std::size_t>(pos + i)];
-      if (byte <= 0x20 || byte >= 0x7F) {
+      // Reject control bytes, non-ASCII, and unescaped '.' / '\\' inside labels
+      // to prevent domain label-boundary spoofing in presentation form.
+      if (byte <= 0x20 || byte >= 0x7F || byte == '.' || byte == '\\') {
         return tl::unexpected(dojio::IoError{-EBADMSG});
       }
       out.push_back(static_cast<char>(byte));
@@ -175,7 +180,14 @@ dojio::Result<std::string> decode_name(std::span<const std::uint8_t> message, st
 
 dojio::Result<std::string> wire_to_presentation(std::span<const std::uint8_t> wire) {
   std::uint64_t offset = 0;
-  return decode_name(wire, offset);
+  auto name = decode_name(wire, offset);
+  if (!name.has_value()) {
+    return tl::unexpected(name.error());
+  }
+  if (offset != static_cast<std::uint64_t>(wire.size())) {
+    return tl::unexpected(dojio::IoError{-EBADMSG});
+  }
+  return name;
 }
 
 } // namespace kiwaii::dns

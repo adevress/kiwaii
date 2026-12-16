@@ -496,7 +496,7 @@ private:
   void serialize_memory_response(const Request& request, ServerResponseBuilder& response, std::string& out,
                                  bool& close_after);
   void serialize_head_only(const Request& request, ServerResponseBuilder& response, std::string& out, bool chunked,
-                           std::optional<std::uint64_t> content_length);
+                           std::optional<std::uint64_t> content_length, bool& close_after);
   [[nodiscard]] bool decompress_request(Request& request, bool& close_after);
 
   /// Receives more bytes into input. Returns 1 on data, 0 on EOF, -2 on timeout, -1 on error.
@@ -605,7 +605,8 @@ bool ServerConnection::decompress_request(Request& request, bool& close_after) {
 }
 
 void ServerConnection::serialize_head_only(const Request& request, ServerResponseBuilder& response, std::string& out,
-                                           bool chunked, std::optional<std::uint64_t> content_length) {
+                                           bool chunked, std::optional<std::uint64_t> content_length,
+                                           bool& close_after) {
   out += to_string(request.version);
   out += ' ';
   append_uint(out, value(response.status));
@@ -664,11 +665,15 @@ void ServerConnection::serialize_head_only(const Request& request, ServerRespons
   if (!request.keep_alive()) {
     out += header_names::connection;
     out += ": close\r\n";
+    close_after = true;
   } else if (has_connection) {
     out += header_names::connection;
     out += ": ";
     out += handler_connection;
     out += "\r\n";
+    if (connection_has_close(handler_connection)) {
+      close_after = true;
+    }
   } else if (request.version == Version::Http10) {
     out += header_names::connection;
     out += ": keep-alive\r\n";
@@ -780,7 +785,7 @@ bool ServerConnection::stream_file_response(const Request& request, ServerRespon
   if (!request.keep_alive()) {
     close_after = true;
   }
-  serialize_head_only(request, response, out_, false, total_size);
+  serialize_head_only(request, response, out_, false, total_size, close_after);
   if (!send_body) {
     kiwaii::detail::close_fd(source);
     file_body.descriptor = dojio::FileDescriptor{-1};
@@ -836,7 +841,7 @@ bool ServerConnection::stream_source_response(const Request& request, ServerResp
   if (!request.keep_alive()) {
     close_after = true;
   }
-  serialize_head_only(request, response, out_, !announced.has_value(), announced);
+  serialize_head_only(request, response, out_, !announced.has_value(), announced, close_after);
   if (!send_body) {
     stream.reset();
     return true;
@@ -1067,7 +1072,9 @@ void ServerConnection::run() {
           const std::uint64_t received = parser_.body_bytes();
           const std::uint64_t delta = received > body_window_bytes ? received - body_window_bytes : 0;
           const std::uint64_t window_ms = static_cast<std::uint64_t>(opt.body_read_timeout.count());
-          if (delta == 0 || (opt.min_body_read_rate != 0 && delta * 1000ULL < opt.min_body_read_rate * window_ms)) {
+          const auto lhs = static_cast<unsigned __int128>(delta) * 1000U;
+          const auto rhs = static_cast<unsigned __int128>(opt.min_body_read_rate) * window_ms;
+          if (delta == 0 || (opt.min_body_read_rate != 0 && lhs < rhs)) {
             break;
           }
           body_window_start = std::chrono::steady_clock::now();
@@ -1091,7 +1098,9 @@ void ServerConnection::run() {
         const std::uint64_t bytes = parser_.body_bytes();
         const std::uint64_t delta = bytes > body_window_bytes ? bytes - body_window_bytes : 0;
         const std::uint64_t window_ms = static_cast<std::uint64_t>(opt.body_read_timeout.count());
-        if (delta == 0 || (opt.min_body_read_rate != 0 && delta * 1000ULL < opt.min_body_read_rate * window_ms)) {
+        const auto lhs = static_cast<unsigned __int128>(delta) * 1000U;
+        const auto rhs = static_cast<unsigned __int128>(opt.min_body_read_rate) * window_ms;
+        if (delta == 0 || (opt.min_body_read_rate != 0 && lhs < rhs)) {
           break;
         }
         body_window_start = std::chrono::steady_clock::now();

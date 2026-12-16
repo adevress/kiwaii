@@ -1,12 +1,16 @@
 #include <kiwaii/tls/tls.hpp>
 
+#include <arpa/inet.h>
+
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
+#include <algorithm>
 #include <array>
 #include <bitset>
+#include <climits>
 #include <cstring>
 #include <utility>
 
@@ -146,6 +150,15 @@ tl::expected<SSL*, std::string> create_ssl_with_memory_bios(SSL_CTX* ctx) {
   return ssl;
 }
 
+bool is_ip_literal(const std::string& host) {
+  in_addr v4{};
+  if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) { // C API boundary
+    return true;
+  }
+  in6_addr v6{};
+  return ::inet_pton(AF_INET6, host.c_str(), &v6) == 1; // C API boundary
+}
+
 } // namespace
 
 struct Context::Impl {
@@ -195,9 +208,10 @@ dojio::SharedValue<Context> Context::create(std::string_view ca_file, bool verif
   }
   impl->flags.set(Impl::k_verify_peer, verify_peer);
   impl->flags.set(Impl::k_is_server, false);
-  // modern protocol floor
-  SSL_CTX_set_min_proto_version(impl->ctx, TLS1_2_VERSION); // C API boundary
-  SSL_CTX_set_options(impl->ctx, SSL_OP_NO_COMPRESSION);    // C API boundary
+  // modern protocol floor + renegotiation DoS defense + buffer release on idle
+  SSL_CTX_set_min_proto_version(impl->ctx, TLS1_2_VERSION);                        // C API boundary
+  SSL_CTX_set_options(impl->ctx, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION); // C API boundary
+  SSL_CTX_set_mode(impl->ctx, SSL_MODE_RELEASE_BUFFERS);                           // C API boundary
   if (!verify_peer) {
     // accept any peer certificate, self-signed included (curl -k / --insecure)
     SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_NONE, nullptr); // C API boundary
@@ -250,8 +264,9 @@ tl::expected<dojio::SharedValue<Context>, std::string> Context::create_server(co
     return tl::unexpected(std::string{"failed to set TLS protocol version bounds: "} + drain_error_queue());
   }
   SSL_CTX_set_options(impl->ctx,
-                      SSL_OP_NO_COMPRESSION | SSL_OP_SINGLE_DH_USE | SSL_OP_SINGLE_ECDH_USE |
+                      SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION | SSL_OP_SINGLE_DH_USE | SSL_OP_SINGLE_ECDH_USE |
                           SSL_OP_CIPHER_SERVER_PREFERENCE); // C API boundary
+  SSL_CTX_set_mode(impl->ctx, SSL_MODE_RELEASE_BUFFERS);    // C API boundary
 
   if (!config.cipher_suites.empty()) {
     if (SSL_CTX_set_ciphersuites(impl->ctx, config.cipher_suites.c_str()) != 1) { // C API boundary
@@ -310,9 +325,17 @@ tl::expected<std::unique_ptr<Session>, std::string> Session::create(Context& con
   impl->ssl = *ssl;
   SSL_set_connect_state(impl->ssl); // C API boundary
   if (!server_name.empty()) {
-    // SNI (RFC 6066) and host name verification (RFC 6125)
-    SSL_set_tlsext_host_name(impl->ssl, server_name.c_str()); // C API boundary
-    SSL_set1_host(impl->ssl, server_name.c_str());            // C API boundary
+    if (is_ip_literal(server_name)) {
+      // RFC 6066 forbids IP literals in SNI; verify against IP SANs instead.
+      X509_VERIFY_PARAM* param = SSL_get0_param(impl->ssl);                                     // C API boundary
+      if (param == nullptr || X509_VERIFY_PARAM_set1_ip_asc(param, server_name.c_str()) != 1) { // C API boundary
+        return tl::unexpected(std::string{"X509_VERIFY_PARAM_set1_ip_asc failed: "} + drain_error_queue());
+      }
+    } else {
+      // SNI (RFC 6066) and host name verification (RFC 6125)
+      SSL_set_tlsext_host_name(impl->ssl, server_name.c_str()); // C API boundary
+      SSL_set1_host(impl->ssl, server_name.c_str());            // C API boundary
+    }
   }
   return std::unique_ptr<Session>(new Session(std::move(impl)));
 }
@@ -356,7 +379,8 @@ Session::Status Session::read(std::span<std::byte> out, std::uint64_t& n) {
   if (out.empty()) {
     return Status::Ok;
   }
-  const int ret = SSL_read(impl_->ssl, out.data(), static_cast<int>(out.size())); // C API boundary
+  const int chunk = static_cast<int>(std::min<std::size_t>(out.size(), static_cast<std::size_t>(INT_MAX)));
+  const int ret = SSL_read(impl_->ssl, out.data(), chunk); // C API boundary
   if (ret > 0) {
     n = static_cast<std::uint64_t>(ret);
     return Status::Ok;
@@ -370,7 +394,8 @@ Session::Status Session::write(std::span<const std::byte> in, std::uint64_t& n) 
   if (in.empty()) {
     return Status::Ok;
   }
-  const int ret = SSL_write(impl_->ssl, in.data(), static_cast<int>(in.size())); // C API boundary
+  const int chunk = static_cast<int>(std::min<std::size_t>(in.size(), static_cast<std::size_t>(INT_MAX)));
+  const int ret = SSL_write(impl_->ssl, in.data(), chunk); // C API boundary
   if (ret > 0) {
     n = static_cast<std::uint64_t>(ret);
     return Status::Ok;
@@ -387,9 +412,10 @@ void Session::feed(std::span<const std::byte> encrypted) {
   dojio::enforce_invariant(rbio != nullptr);
   std::uint64_t offset = 0;
   while (offset < static_cast<std::uint64_t>(encrypted.size())) {
+    const std::size_t rem = encrypted.size() - static_cast<std::size_t>(offset);
+    const int chunk = static_cast<int>(std::min<std::size_t>(rem, static_cast<std::size_t>(INT_MAX)));
     const int written =
-        BIO_write(rbio, encrypted.data() + static_cast<std::ptrdiff_t>(offset),
-                  static_cast<int>(encrypted.size() - static_cast<std::size_t>(offset))); // C API boundary
+        BIO_write(rbio, encrypted.data() + static_cast<std::ptrdiff_t>(offset), chunk); // C API boundary
     if (written <= 0) {
       break; // memory BIOs grow, so this should not happen
     }
@@ -417,7 +443,8 @@ std::uint64_t Session::drain_output(std::span<std::byte> out) {
   if (wbio == nullptr) {
     return 0;
   }
-  const int read = BIO_read(wbio, out.data(), static_cast<int>(out.size())); // C API boundary
+  const int chunk = static_cast<int>(std::min<std::size_t>(out.size(), static_cast<std::size_t>(INT_MAX)));
+  const int read = BIO_read(wbio, out.data(), chunk); // C API boundary
   return read > 0 ? static_cast<std::uint64_t>(read) : 0;
 }
 
@@ -450,5 +477,14 @@ std::string Session::cipher_name() const {
 }
 
 std::string Session::last_error() const { return impl_ != nullptr ? impl_->error : std::string{"no session"}; }
+
+bool is_ip_literal(const std::string& host) {
+  in_addr v4{};
+  if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) { // C API boundary
+    return true;
+  }
+  in6_addr v6{};
+  return ::inet_pton(AF_INET6, host.c_str(), &v6) == 1; // C API boundary
+}
 
 } // namespace kiwaii::tls

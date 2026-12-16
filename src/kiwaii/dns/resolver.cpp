@@ -1,13 +1,18 @@
 #include <kiwaii/dns/resolver.hpp>
 
+#include <sys/random.h>
+
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -15,6 +20,7 @@
 
 #include <kiwaii/dns/name.hpp>
 #include <kiwaii/dns/resolv_conf.hpp>
+#include <kiwaii/siphash.hpp>
 
 namespace kiwaii::dns {
 
@@ -29,17 +35,69 @@ struct CacheKey {
   bool operator==(const CacheKey& other) const noexcept { return type == other.type && name == other.name; }
 };
 
+/// Keyed SipHash-2-4 hash for DNS cache keys (defends against offline hash-flooding DoS).
 struct CacheKeyHash {
+  std::uint64_t key_low = 0;
+  std::uint64_t key_high = 0;
+
   [[nodiscard]] std::size_t operator()(const CacheKey& key) const noexcept {
-    std::uint64_t h = 1469598103934665603ULL;
-    for (const char c : key.name) {
-      h ^= static_cast<unsigned char>(c);
-      h *= 1099511628211ULL;
-    }
-    h ^= static_cast<std::uint64_t>(key.type);
-    return static_cast<std::size_t>(h);
+    const std::uint64_t h1 = kiwaii::siphash24(key.name, key_low, key_high);
+    const auto type_val = static_cast<std::uint64_t>(key.type);
+    return static_cast<std::size_t>(h1 ^ (type_val * 0x9E3779B97F4A7C15ULL));
   }
 };
+
+std::pair<std::uint64_t, std::uint64_t> random_cache_key() {
+  std::array<std::uint64_t, 2> key{0, 0};
+  const ssize_t got = ::getrandom(key.data(), sizeof(key), 0); // C API boundary
+  if (got == static_cast<ssize_t>(sizeof(key))) {
+    return {key[0], key[1]};
+  }
+  std::random_device entropy;
+  key[0] = (static_cast<std::uint64_t>(entropy()) << 32U) ^ static_cast<std::uint64_t>(entropy());
+  key[1] = (static_cast<std::uint64_t>(entropy()) << 32U) ^ static_cast<std::uint64_t>(entropy());
+  return {key[0], key[1]};
+}
+
+/// Filters answer records to those whose owner name matches query_name or a
+/// verified CNAME chain starting at query_name (all in RecordClass::In),
+/// preventing off-owner DNS cache poisoning.
+std::vector<ResourceRecord> filter_valid_answers(const std::string& query_name,
+                                                 const std::vector<ResourceRecord>& answers) {
+  constexpr std::uint32_t k_max_cname_depth = 8;
+  std::unordered_set<std::string> allowed_owners;
+  allowed_owners.insert(query_name);
+
+  std::string current = query_name;
+  for (std::uint32_t depth = 0; depth < k_max_cname_depth; depth += 1) {
+    bool advanced = false;
+    for (const auto& record : answers) {
+      if (record.klass != RecordClass::In || record.type != RecordType::Cname) {
+        continue;
+      }
+      if (normalize_name(record.name) == current && is_valid_name(record.target)) {
+        const std::string next = normalize_name(record.target);
+        if (allowed_owners.insert(next).second) {
+          current = next;
+          advanced = true;
+        }
+        break;
+      }
+    }
+    if (!advanced) {
+      break;
+    }
+  }
+
+  std::vector<ResourceRecord> filtered;
+  filtered.reserve(answers.size());
+  for (const auto& record : answers) {
+    if (record.klass == RecordClass::In && allowed_owners.find(normalize_name(record.name)) != allowed_owners.end()) {
+      filtered.push_back(record);
+    }
+  }
+  return filtered;
+}
 
 struct CacheEntry {
   std::vector<ResourceRecord> records;
@@ -49,7 +107,12 @@ struct CacheEntry {
 } // namespace
 
 struct Resolver::Impl {
-  explicit Impl(ResolverOptions opts) : options(std::move(opts)) {}
+  explicit Impl(ResolverOptions opts) : options(std::move(opts)), cache(0, make_hasher()) {}
+
+  static CacheKeyHash make_hasher() {
+    const auto [k0, k1] = random_cache_key();
+    return CacheKeyHash{k0, k1};
+  }
 
   [[nodiscard]] std::optional<std::vector<ResourceRecord>> lookup(const std::string& name, RecordType type) {
     const CacheKey key{name, type};
@@ -65,13 +128,18 @@ struct Resolver::Impl {
   }
 
   void store(const std::string& name, RecordType type, const std::vector<ResourceRecord>& records) {
-    if (records.empty() || options.max_entries == 0 || options.max_ttl.count() <= 0) {
+    constexpr std::size_t k_max_cached_records_per_entry = 64;
+    if (records.empty() || records.size() > k_max_cached_records_per_entry || options.max_entries == 0 ||
+        options.max_ttl.count() <= 0) {
       return;
     }
-    std::uint32_t ttl = records.front().ttl;
+    // RFC 2181 section 8: TTL values with MSB set (>= 2^31) must be treated as 0.
+    auto effective_ttl = [](std::uint32_t raw) noexcept -> std::uint32_t { return raw >= 0x80000000U ? 0U : raw; };
+    std::uint32_t ttl = effective_ttl(records.front().ttl);
     for (const auto& record : records) {
-      if (record.ttl < ttl) {
-        ttl = record.ttl;
+      const std::uint32_t rt = effective_ttl(record.ttl);
+      if (rt < ttl) {
+        ttl = rt;
       }
     }
     if (ttl == 0) {
@@ -81,8 +149,10 @@ struct Resolver::Impl {
     if (static_cast<std::uint64_t>(ttl) > max_seconds) {
       ttl = static_cast<std::uint32_t>(max_seconds);
     }
-    evict_if_full();
     const CacheKey key{name, type};
+    if (cache.find(key) == cache.end()) {
+      evict_if_full();
+    }
     cache.insert_or_assign(key, CacheEntry{records, std::chrono::steady_clock::now() + std::chrono::seconds{ttl}});
   }
 
@@ -144,10 +214,11 @@ dojio::Result<Resolver> Resolver::create(ResolverOptions options) {
   if (options.client.nameservers.empty()) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTSUP}});
   }
-  for (const auto& domain : options.search) {
-    if (!is_valid_name(normalize_name(domain))) {
+  for (auto& domain : options.search) {
+    if (!is_valid_name(domain)) {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
     }
+    domain = normalize_name(domain);
   }
   auto client = Client::create(options.client);
   if (!client.has_value()) {
@@ -169,10 +240,10 @@ dojio::Result<std::vector<ResourceRecord>> Resolver::resolve(std::string_view na
   if (!impl_ || !impl_->client) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
   }
-  const std::string normalized = normalize_name(name);
-  if (!is_valid_name(normalized)) {
+  if (!is_valid_name(name)) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
   }
+  const std::string normalized = normalize_name(name);
   const bool fully_qualified = !name.empty() && name.back() == '.';
 
   std::vector<std::string> candidates;
@@ -186,7 +257,10 @@ dojio::Result<std::vector<ResourceRecord>> Resolver::resolve(std::string_view na
     }
     for (const auto& domain : impl_->options.search) {
       if (!domain.empty()) {
-        candidates.push_back(normalized + "." + domain);
+        std::string combined = normalized + "." + domain;
+        if (is_valid_name(combined)) {
+          candidates.push_back(std::move(combined));
+        }
       }
     }
     if (!absolute_first) {
@@ -218,8 +292,9 @@ dojio::Result<std::vector<ResourceRecord>> Resolver::resolve(std::string_view na
     if (message->rcode != ResponseCode::NoError) {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
     }
-    impl_->store(candidate, type, message->answers);
-    return std::move(message->answers);
+    auto valid_answers = filter_valid_answers(candidate, message->answers);
+    impl_->store(candidate, type, valid_answers);
+    return valid_answers;
   }
   return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOENT}});
 }

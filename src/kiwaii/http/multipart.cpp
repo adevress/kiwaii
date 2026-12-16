@@ -36,7 +36,8 @@ namespace {
 }
 
 /// Parses the parameters of a Content-Type / Content-Disposition value:
-/// `type; name="value"; filename="f.txt"` (quoted-string escapes honored).
+/// `type; name="value"; filename="f.txt"` honoring RFC 9110 quoted-strings so
+/// semicolons inside quotes do not split parameters.
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> parse_params(std::string_view value,
                                                                             std::string& type_out) {
   std::vector<std::pair<std::string, std::string>> params;
@@ -45,44 +46,100 @@ namespace {
   if (semi == std::string_view::npos) {
     return params;
   }
-  std::string_view rest = value.substr(semi + 1);
-  while (!rest.empty()) {
-    // find the next parameter: name '=' value ';'
-    const auto next_semi = rest.find(';');
-    std::string_view chunk = next_semi == std::string_view::npos ? rest : rest.substr(0, next_semi);
-    rest = next_semi == std::string_view::npos ? std::string_view{} : rest.substr(next_semi + 1);
-    chunk = trim(chunk);
-    if (chunk.empty()) {
-      continue;
+  std::size_t pos = semi + 1;
+  const std::size_t n = value.size();
+  while (pos < n) {
+    while (pos < n && (value[pos] == ' ' || value[pos] == '\t' || value[pos] == ';')) {
+      pos += 1;
     }
-    const auto eq = chunk.find('=');
-    if (eq == std::string_view::npos) {
-      continue;
+    if (pos >= n) {
+      break;
     }
-    const std::string name = lower(trim(chunk.substr(0, eq)));
-    std::string_view raw = trim(chunk.substr(eq + 1));
+    const std::size_t name_start = pos;
+    while (pos < n && value[pos] != '=' && value[pos] != ';') {
+      pos += 1;
+    }
+    if (pos >= n || value[pos] == ';') {
+      continue; // bare parameter without '='
+    }
+    const std::string name = lower(trim(value.substr(name_start, pos - name_start)));
+    pos += 1; // skip '='
+    while (pos < n && (value[pos] == ' ' || value[pos] == '\t')) {
+      pos += 1;
+    }
     std::string value_str;
-    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
-      // quoted-string with backslash escapes
-      std::string_view inner = raw.substr(1, raw.size() - 2);
-      value_str.reserve(inner.size());
+    if (pos < n && value[pos] == '"') {
+      // RFC 9110 section 5.6.4 quoted-string
+      pos += 1;
       bool escaped = false;
-      for (const char c : inner) {
+      bool closed = false;
+      while (pos < n) {
+        const char c = value[pos];
+        pos += 1;
         if (escaped) {
           value_str.push_back(c);
           escaped = false;
         } else if (c == '\\') {
           escaped = true;
+        } else if (c == '"') {
+          closed = true;
+          break;
         } else {
           value_str.push_back(c);
         }
       }
+      // Advance to the next ';' (skipping any trailing whitespace).
+      while (pos < n && value[pos] != ';') {
+        pos += 1;
+      }
+      if (!closed) {
+        continue; // drop malformed unclosed quoted-string
+      }
     } else {
-      value_str = std::string{raw};
+      const std::size_t val_start = pos;
+      while (pos < n && value[pos] != ';') {
+        pos += 1;
+      }
+      value_str = std::string{trim(value.substr(val_start, pos - val_start))};
     }
-    params.emplace_back(std::move(name), std::move(value_str));
+    if (!name.empty()) {
+      params.emplace_back(std::move(name), std::move(value_str));
+    }
   }
   return params;
+}
+
+/// True when boundary matches RFC 2046 section 5.1.1 (1-70 bchars, no trailing space).
+[[nodiscard]] bool is_valid_boundary(std::string_view boundary) {
+  if (boundary.empty() || boundary.size() > 70 || boundary.back() == ' ') {
+    return false;
+  }
+  for (const char c : boundary) {
+    const auto u = static_cast<unsigned char>(c);
+    const bool alpha_num = (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9');
+    const bool special = c == '\'' || c == '(' || c == ')' || c == '+' || c == '_' || c == ',' || c == '-' ||
+                         c == '.' || c == '/' || c == ':' || c == '=' || c == '?' || c == ' ';
+    if (!alpha_num && !special) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Appends value as the content of an RFC 2046 quoted-string: backslash and
+/// double quote are escaped, CTL bytes are dropped so a caller-controlled name
+/// or filename can neither break out of quotes nor inject a header.
+void append_quoted(std::string& out, std::string_view value) {
+  for (const char c : value) {
+    const auto u = static_cast<unsigned char>(c);
+    if (u < 0x20U || u == 0x7FU) {
+      continue;
+    }
+    if (c == '"' || c == '\\') {
+      out += '\\';
+    }
+    out += c;
+  }
 }
 
 /// Extracts a parameter from a Content-Disposition value (returned by value:
@@ -105,8 +162,9 @@ namespace {
 } // namespace
 
 std::optional<std::string_view> ContentType::param(std::string_view name) const {
+  const std::string target = lower(name);
   for (const auto& [n, v] : params) {
-    if (n == name) {
+    if (n == target) {
       return std::string_view{v};
     }
   }
@@ -139,16 +197,19 @@ const MultipartPart* MultipartForm::find(std::string_view name) const {
 }
 
 dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_view boundary) {
-  if (boundary.empty() || boundary.size() > 70) {
-    // RFC 2046 section 5.1.1: boundary is 1-70 chars
+  if (!is_valid_boundary(boundary)) {
+    // RFC 2046 section 5.1.1: boundary is 1-70 valid bchars
     return tl::unexpected(dojio::IoError{-EINVAL});
   }
+  constexpr std::uint64_t k_max_parts = 1024;
+  constexpr std::uint64_t k_max_part_header_bytes = 64 * 1024;
+  constexpr std::uint64_t k_max_headers_per_part = 128;
   MultipartForm form;
   const std::string delimiter = "--" + std::string{boundary};
-  const std::string close_delimiter = delimiter + "--";
   const std::string part_sep = "\r\n" + delimiter;
 
   std::uint64_t pos = 0;
+  std::uint64_t total_header_bytes = 0;
   const std::uint64_t n = static_cast<std::uint64_t>(body.size());
   // the body must start with the delimiter (a leading CRLF preamble is tolerated)
   if (body.substr(0, delimiter.size()) == delimiter) {
@@ -163,6 +224,9 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
     if (pos + 2 <= n && body.substr(static_cast<std::size_t>(pos), 2) == "--") {
       return form; // close delimiter: done
     }
+    if (static_cast<std::uint64_t>(form.parts.size()) >= k_max_parts) {
+      return tl::unexpected(dojio::IoError{-EFBIG});
+    }
     while (pos < n && (body[static_cast<std::size_t>(pos)] == ' ' || body[static_cast<std::size_t>(pos)] == '\t')) {
       pos += 1; // transport padding (RFC 2046 section 5.1.1)
     }
@@ -170,14 +234,19 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
     pos += 2;
-    // part header section: lines until an empty line, accumulated into a
-    // builder then parsed into the part's header reader
+    // part header section: lines until an empty line
     MultipartPart part;
     HeadersWriter part_headers;
+    std::uint64_t part_header_count = 0;
     for (;;) {
       const auto nl = body.find('\n', static_cast<std::size_t>(pos));
       if (nl == std::string_view::npos) {
         return tl::unexpected(dojio::IoError{-EBADMSG});
+      }
+      const std::uint64_t line_consumed = static_cast<std::uint64_t>(nl) + 1 - pos;
+      total_header_bytes += line_consumed;
+      if (total_header_bytes > k_max_part_header_bytes) {
+        return tl::unexpected(dojio::IoError{-EFBIG});
       }
       std::string_view line = body.substr(static_cast<std::size_t>(pos), nl - static_cast<std::size_t>(pos));
       pos = static_cast<std::uint64_t>(nl) + 1;
@@ -187,16 +256,16 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
       if (line.empty()) {
         break; // end of the part header section
       }
+      part_header_count += 1;
+      if (part_header_count > k_max_headers_per_part) {
+        return tl::unexpected(dojio::IoError{-EFBIG});
+      }
       const ParseError e = detail::parse_header_line(line, part_headers);
       if (e != ParseError::None) {
         return tl::unexpected(dojio::IoError{-EBADMSG});
       }
     }
-    auto part_blob = part_headers.finalize();
-    if (!part_blob.has_value()) {
-      return tl::unexpected(dojio::IoError{-EBADMSG});
-    }
-    auto part_reader = HeadersReader::create(std::move(*part_blob));
+    auto part_reader = HeadersReader::create_from_writer(std::move(part_headers));
     if (!part_reader.has_value()) {
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
@@ -227,54 +296,24 @@ dojio::Result<MultipartForm> parse_multipart_body(std::string_view content_type,
   return parse_multipart(body, *boundary);
 }
 
-namespace {
-
-/// Appends value as the content of an RFC 2046 quoted-string: backslash and
-/// double quote are escaped, CR and LF are dropped so a caller-controlled name
-/// or filename can neither break out of the quotes nor inject a part header.
-void append_quoted(std::string& out, std::string_view value) {
-  for (const char c : value) {
-    if (c == '\r' || c == '\n') {
-      continue;
-    }
-    if (c == '"' || c == '\\') {
-      out += '\\';
-    }
-    out += c;
-  }
-}
-
-/// True when boundary can be safely used as an RFC 2046 boundary delimiter.
-[[nodiscard]] bool is_valid_boundary(std::string_view boundary) {
-  if (boundary.empty() || boundary.size() > 70) {
-    return false;
-  }
-  return boundary.find('\r') == std::string_view::npos && boundary.find('\n') == std::string_view::npos;
-}
-
-} // namespace
-
 MultipartPart make_multipart_part(std::string_view name, std::string_view filename, std::string_view content_type) {
   HeadersWriter writer;
   std::string disposition = "form-data; name=\"";
-  disposition += name;
+  append_quoted(disposition, name);
   disposition += '"';
   if (!filename.empty()) {
     disposition += "; filename=\"";
-    disposition += filename;
+    append_quoted(disposition, filename);
     disposition += '"';
   }
   writer.set(header_names::content_disposition, disposition);
-  if (!content_type.empty()) {
+  if (!content_type.empty() && is_valid_header_value(content_type)) {
     writer.set(header_names::content_type, content_type);
   }
   MultipartPart part;
-  auto blob = writer.finalize();
-  if (blob.has_value()) {
-    auto reader = HeadersReader::create(std::move(*blob));
-    if (reader.has_value()) {
-      part.headers = std::move(*reader);
-    }
+  auto reader = HeadersReader::create_from_writer(std::move(writer));
+  if (reader.has_value()) {
+    part.headers = std::move(*reader);
   }
   return part;
 }
@@ -285,7 +324,14 @@ std::string build_multipart_body(std::string_view boundary, const std::vector<Mu
   }
   std::string out;
   const std::string delimiter = "--" + std::string{boundary};
+  const std::string part_sep = "\r\n" + delimiter;
   for (const auto& part : parts) {
+    // Reject part payloads that collide with the boundary delimiter (multipart smuggling).
+    if (part.data.find(part_sep) != std::string::npos ||
+        (part.data.size() >= delimiter.size() &&
+         std::string_view{part.data}.substr(0, delimiter.size()) == delimiter)) {
+      return {};
+    }
     out += delimiter;
     out += "\r\n";
     out += header_names::content_disposition;

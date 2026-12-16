@@ -89,12 +89,14 @@ public:
   [[nodiscard]] Step feed_eof(ParseError& error);
 
   [[nodiscard]] const std::pmr::string& body() const { return body_; }
+  /// Moves the accumulated body out of the reader (avoids a 2x copy).
+  [[nodiscard]] std::pmr::string take_body() { return std::move(body_); }
   [[nodiscard]] Framing framing() const { return framing_; }
   /// Declared Content-Length that remains to be read (0 for other framings).
   [[nodiscard]] std::uint64_t remaining() const { return remaining_; }
 
 private:
-  enum class CState : std::uint8_t { Size, Data, DataEnd, Trailers };
+  enum class CState : std::uint8_t { Size, Data, DataEnd, DataEndLf, Trailers };
 
   bool append(std::string_view chunk, std::uint64_t max_body_size, ParseError& error);
 
@@ -106,6 +108,7 @@ private:
   std::pmr::string line_;
   std::uint64_t chunk_remaining_ = 0;
   std::uint64_t trailer_bytes_ = 0;
+  std::uint64_t chunk_overhead_bytes_ = 0;
 };
 
 } // namespace detail
@@ -170,7 +173,7 @@ public:
   void reset();
 
 private:
-  enum class State : std::uint8_t { Head, Body, Done };
+  enum class State : std::uint8_t { Head, Body, Done, Error };
 
   [[nodiscard]] ParseError parse_request_line(std::string_view line);
   [[nodiscard]] ParseError validate_head();
@@ -183,12 +186,14 @@ private:
   std::pmr::memory_resource* resource_;
   std::pmr::memory_resource* scratch_resource_;
   State state_ = State::Head;
+  ParseError sticky_error_ = ParseError::None;
   Request request_;
   detail::BodyReader body_reader_;
   std::pmr::string line_; // accumulator for a head line split across feeds
   HeadersWriter head_writer_;
   HeadersWriter trailers_writer_;
   std::uint64_t head_size_ = 0;
+  std::uint32_t header_count_ = 0;
   bool request_line_parsed_ = false;
 };
 
@@ -235,7 +240,7 @@ public:
   void reset();
 
 private:
-  enum class State : std::uint8_t { Head, Body, Done };
+  enum class State : std::uint8_t { Head, Body, Done, Error };
 
   [[nodiscard]] ParseError parse_status_line(std::string_view line);
   [[nodiscard]] ParseError validate_head();
@@ -253,12 +258,15 @@ private:
   std::pmr::memory_resource* resource_;
   std::pmr::memory_resource* scratch_resource_;
   State state_ = State::Head;
+  ParseError sticky_error_ = ParseError::None;
   Response response_;
   detail::BodyReader body_reader_;
   std::pmr::string line_; // accumulator for a head line split across feeds
   HeadersWriter head_writer_;
   HeadersWriter trailers_writer_;
   std::uint64_t head_size_ = 0;
+  std::uint32_t header_count_ = 0;
+  std::uint32_t interim_count_ = 0;
   Flags flags_{};
 };
 

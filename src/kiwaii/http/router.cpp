@@ -79,6 +79,11 @@ ServerResponseBuilder make_status(Status status, std::string_view body, std::pmr
 /// restored to its previous size when a branch fails.
 const detail::RouteNode* match_node(const std::pmr::vector<detail::RouteNode>& nodes, const detail::RouteNode* node,
                                     Method method, std::string_view path, Position pos, RouteParams& params) {
+  // Collapse repeated slashes iteratively so a hostile path with thousands of
+  // slashes ("////////...") cannot exhaust the fiber stack.
+  while (pos < path.size() && path[static_cast<std::size_t>(pos)] == '/') {
+    pos += 1;
+  }
   if (pos >= path.size()) {
     if (has_method(node->handlers, method)) {
       return node; // exact terminal
@@ -96,9 +101,6 @@ const detail::RouteNode* match_node(const std::pmr::vector<detail::RouteNode>& n
       path.substr(static_cast<std::size_t>(pos), static_cast<std::size_t>(slash_pos - pos));
   const Position next =
       slash == std::string_view::npos ? static_cast<Position>(path.size()) : static_cast<Position>(slash) + 1;
-  if (segment.empty()) {
-    return match_node(nodes, node, method, path, next, params); // collapse repeated slashes
-  }
   for (const auto& candidate : node->static_children) {
     if (candidate.segment == segment) {
       const std::uint32_t saved = params.size();
@@ -126,6 +128,9 @@ const detail::RouteNode* match_node(const std::pmr::vector<detail::RouteNode>& n
 /// Finds a node with a handler for the path, ignoring the method (405 detection).
 const detail::RouteNode* any_node(const std::pmr::vector<detail::RouteNode>& nodes, const detail::RouteNode* node,
                                   std::string_view path, Position pos) {
+  while (pos < path.size() && path[static_cast<std::size_t>(pos)] == '/') {
+    pos += 1;
+  }
   if (pos >= path.size()) {
     if (!node->handlers.empty() || !node->catch_all_handlers.empty()) {
       return node;
@@ -139,9 +144,6 @@ const detail::RouteNode* any_node(const std::pmr::vector<detail::RouteNode>& nod
       path.substr(static_cast<std::size_t>(pos), static_cast<std::size_t>(slash_pos - pos));
   const Position next =
       slash == std::string_view::npos ? static_cast<Position>(path.size()) : static_cast<Position>(slash) + 1;
-  if (segment.empty()) {
-    return any_node(nodes, node, path, next);
-  }
   for (const auto& candidate : node->static_children) {
     if (candidate.segment == segment) {
       if (const auto* matched = any_node(nodes, &nodes[candidate.child], path, next)) {

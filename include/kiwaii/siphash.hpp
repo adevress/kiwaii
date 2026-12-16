@@ -54,10 +54,10 @@ template <typename ByteAt>
 
   // compression: every full 8-byte block is mixed with two SipRounds
   std::uint64_t offset = 0;
-  while (offset + 8U <= size) {
+  while (size - offset >= 8U) {
     std::uint64_t block = 0;
     for (std::uint32_t i = 0; i < 8U; i += 1U) {
-      block |= static_cast<std::uint64_t>(byte_at(offset + i)) << (8U * i);
+      block |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(byte_at(offset + i))) << (8U * i);
     }
     v3 ^= block;
     sipround(v0, v1, v2, v3);
@@ -69,7 +69,7 @@ template <typename ByteAt>
   // final block: the remaining bytes followed by the input length in the top byte
   std::uint64_t tail = (size & 0xffU) << 56U;
   for (std::uint32_t i = 0; offset + i < size; i += 1U) {
-    tail |= static_cast<std::uint64_t>(byte_at(offset + i)) << (8U * i);
+    tail |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(byte_at(offset + i))) << (8U * i);
   }
   v3 ^= tail;
   sipround(v0, v1, v2, v3);

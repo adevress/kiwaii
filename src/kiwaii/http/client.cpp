@@ -57,7 +57,7 @@ std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
   }
   for (const char c : target) {
     const auto u = static_cast<unsigned char>(c);
-    if (u <= 0x20 || u == 0x7F) {
+    if (u <= 0x20U || u >= 0x7FU) {
       return false;
     }
   }
@@ -71,7 +71,9 @@ std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
   }
   for (const char c : host) {
     const auto u = static_cast<unsigned char>(c);
-    if (u <= 0x20 || u == 0x7F) {
+    const bool ok = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || c == '.' ||
+                    c == '-' || c == '_' || c == ':';
+    if (!ok) {
       return false;
     }
   }
@@ -274,9 +276,8 @@ struct Connection::Impl {
     return send_request_body(request.body, framing.chunked);
   }
 
-  [[nodiscard]] dojio::Result<void> raw_tls_read() {
+  [[nodiscard]] dojio::Result<void> raw_tls_read(std::chrono::milliseconds timeout) {
     tls_rx.reset();
-    const auto timeout = options.request_timeout.count() > 0 ? options.request_timeout : options.connect_timeout;
     auto received = kiwaii::detail::io_with_timeout(dojio::recv(fd, std::move(tls_rx)), timeout);
     if (!received.has_value()) {
       return tl::unexpected(received.error());
@@ -290,7 +291,7 @@ struct Connection::Impl {
     return {};
   }
 
-  [[nodiscard]] dojio::Result<void> flush_tls_output() {
+  [[nodiscard]] dojio::Result<void> flush_tls_output(std::chrono::milliseconds timeout) {
     for (;;) {
       const std::uint64_t pending = tls_session->pending_output();
       if (pending == 0) {
@@ -302,8 +303,8 @@ struct Connection::Impl {
       if (drained == 0) {
         return {};
       }
-      auto sent = kiwaii::detail::send_all(fd, std::string_view{tls_out.data(), static_cast<std::size_t>(drained)},
-                                           options.request_timeout);
+      auto sent =
+          kiwaii::detail::send_all(fd, std::string_view{tls_out.data(), static_cast<std::size_t>(drained)}, timeout);
       if (!sent.has_value()) {
         return tl::unexpected(sent.error());
       }
@@ -320,7 +321,26 @@ struct Connection::Impl {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
     }
     tls_session = std::move(*session);
+    const auto hs_budget = options.connect_timeout.count() > 0 ? options.connect_timeout : options.request_timeout;
+    const bool has_deadline = hs_budget.count() > 0;
+    const auto deadline =
+        has_deadline ? std::chrono::steady_clock::now() + hs_budget : std::chrono::steady_clock::time_point{};
+    auto remaining_timeout = [&]() -> dojio::Result<std::chrono::milliseconds> {
+      if (!has_deadline) {
+        return std::chrono::milliseconds{0};
+      }
+      const auto rem =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+      if (rem.count() <= 0) {
+        return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ETIMEDOUT}});
+      }
+      return rem;
+    };
     for (;;) {
+      auto rem = remaining_timeout();
+      if (!rem.has_value()) {
+        return tl::unexpected(rem.error());
+      }
       const auto status = tls_session->handshake();
       switch (status) {
       case tls::Session::Status::Ok:
@@ -329,7 +349,7 @@ struct Connection::Impl {
         }
         return {};
       case tls::Session::Status::WantWrite: {
-        auto flushed = flush_tls_output();
+        auto flushed = flush_tls_output(*rem);
         if (!flushed.has_value()) {
           return flushed;
         }
@@ -337,13 +357,13 @@ struct Connection::Impl {
       }
       case tls::Session::Status::WantRead: {
         if (tls_session->pending_output() > 0) {
-          auto flushed = flush_tls_output();
+          auto flushed = flush_tls_output(*rem);
           if (!flushed.has_value()) {
             return flushed;
           }
           break;
         }
-        auto raw = raw_tls_read();
+        auto raw = raw_tls_read(*rem);
         if (!raw.has_value()) {
           return tl::unexpected(raw.error());
         }
@@ -365,7 +385,7 @@ struct Connection::Impl {
     const std::uint64_t size = static_cast<std::uint64_t>(data.size());
     while (offset < size || tls_session->pending_output() > 0) {
       if (tls_session->pending_output() > 0) {
-        auto flushed = flush_tls_output();
+        auto flushed = flush_tls_output(options.request_timeout);
         if (!flushed.has_value()) {
           return flushed;
         }
@@ -386,7 +406,7 @@ struct Connection::Impl {
       case tls::Session::Status::WantWrite:
         break;
       case tls::Session::Status::WantRead: {
-        auto raw = raw_tls_read();
+        auto raw = raw_tls_read(options.request_timeout);
         if (!raw.has_value()) {
           return tl::unexpected(raw.error());
         }
@@ -401,12 +421,12 @@ struct Connection::Impl {
     return {};
   }
 
-  /// Appends more decrypted bytes to input_. Returns 1 on data, 0 on EOF,
+  /// Appends more decrypted bytes to input. Returns 1 on data, 0 on EOF,
   /// and an error code on failure.
-  [[nodiscard]] dojio::Result<int> recv_more() {
+  [[nodiscard]] dojio::Result<int> recv_more(std::chrono::milliseconds timeout) {
     if (!tls_session) {
       rx.reset();
-      auto received = kiwaii::detail::io_with_timeout(dojio::recv(fd, std::move(rx)), options.request_timeout);
+      auto received = kiwaii::detail::io_with_timeout(dojio::recv(fd, std::move(rx)), timeout);
       if (!received.has_value()) {
         return tl::unexpected(received.error());
       }
@@ -417,9 +437,19 @@ struct Connection::Impl {
       input.append(rx.data(), static_cast<std::size_t>(received->size));
       return 1;
     }
+    const bool has_deadline = timeout.count() > 0;
+    const auto deadline =
+        has_deadline ? std::chrono::steady_clock::now() + timeout : std::chrono::steady_clock::time_point{};
     for (;;) {
+      std::chrono::milliseconds rem = timeout;
+      if (has_deadline) {
+        rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (rem.count() <= 0) {
+          return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ETIMEDOUT}});
+        }
+      }
       if (tls_session->pending_output() > 0) {
-        auto flushed = flush_tls_output();
+        auto flushed = flush_tls_output(rem);
         if (!flushed.has_value()) {
           return tl::unexpected(flushed.error());
         }
@@ -437,15 +467,13 @@ struct Connection::Impl {
       case tls::Session::Status::WantWrite:
         break;
       case tls::Session::Status::WantRead: {
-        auto raw = raw_tls_read();
+        auto raw = raw_tls_read(rem);
         if (!raw.has_value()) {
           if (kiwaii::detail::is_cancelled(raw.error()) || std::holds_alternative<dojio::Cancelled>(raw.error())) {
             return tl::unexpected(raw.error());
           }
           if (std::holds_alternative<dojio::IoError>(raw.error()) &&
               std::get<dojio::IoError>(raw.error()).value == -ECONNRESET) {
-            // raw_tls_read maps a zero-length read to ECONNRESET: treat peer
-            // close as EOF for read-until-close bodies.
             return 0;
           }
           return tl::unexpected(raw.error());
@@ -508,6 +536,11 @@ struct Connection::Impl {
     }
     parser->reset();
     parser->set_head_request(method == Method::Head);
+    // Enforce an overall deadline across the entire response so a slow-drip
+    // server cannot keep a client fiber pinned indefinitely.
+    const bool has_deadline = options.request_timeout.count() > 0;
+    const auto deadline = has_deadline ? std::chrono::steady_clock::now() + options.request_timeout
+                                       : std::chrono::steady_clock::time_point{};
     for (;;) {
       const std::string_view remaining = std::string_view{input}.substr(input_pos);
       auto fed = parser->feed(remaining);
@@ -515,7 +548,15 @@ struct Connection::Impl {
       switch (fed.step) {
       case ResponseParser::Step::NeedMore: {
         compact_input();
-        auto more = recv_more();
+        std::chrono::milliseconds rem = options.request_timeout;
+        if (has_deadline) {
+          rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+          if (rem.count() <= 0) {
+            broken = true;
+            return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ETIMEDOUT}});
+          }
+        }
+        auto more = recv_more(rem);
         if (!more.has_value()) {
           broken = true;
           return tl::unexpected(more.error());
@@ -853,6 +894,9 @@ dojio::Result<Response> Client::send(ClientRequestBuilder request) {
         break;
       }
       static_cast<void>(candidate.close());
+    }
+    if (it->second.empty()) {
+      impl_->idle.erase(it);
     }
   }
   if (!connection.has_value()) {

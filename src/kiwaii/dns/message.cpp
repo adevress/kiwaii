@@ -49,6 +49,11 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
   const std::uint64_t rdata_start = offset;
   switch (record.type) {
   case RecordType::A:
+    if (record.klass != RecordClass::In) {
+      record.rdata.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
+                          data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+      break;
+    }
     if (rdlength != 4) {
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
@@ -59,6 +64,11 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
                   static_cast<std::uint32_t>(data[static_cast<std::size_t>(rdata_start + 3)]);
     break;
   case RecordType::Aaaa:
+    if (record.klass != RecordClass::In) {
+      record.rdata.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
+                          data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+      break;
+    }
     if (rdlength != 16) {
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
@@ -69,10 +79,13 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
   case RecordType::Cname:
   case RecordType::Ns:
   case RecordType::Ptr: {
+    // Clamp view to rdata end so decode_name cannot read into subsequent records
+    // while still permitting valid backward compression pointers.
+    const std::uint64_t rdata_end = rdata_start + rdlength;
     std::uint64_t name_offset = rdata_start;
-    auto target = decode_name(data, name_offset);
-    if (!target.has_value()) {
-      return tl::unexpected(target.error());
+    auto target = decode_name(data.subspan(0, static_cast<std::size_t>(rdata_end)), name_offset);
+    if (!target.has_value() || name_offset != rdata_end) {
+      return tl::unexpected(dojio::IoError{-EBADMSG});
     }
     record.target = std::move(*target);
     break;
@@ -102,7 +115,20 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
 }
 
 dojio::Result<void> parse_record_section(std::span<const std::uint8_t> data, std::uint64_t& offset, std::uint16_t count,
-                                         std::vector<ResourceRecord>& out) {
+                                         std::vector<ResourceRecord>& out, std::uint32_t& total_records) {
+  // Each wire RR requires at least 11 bytes (1-byte name + 10-byte fixed header).
+  // Reject impossible header counts before reserving to prevent 800,000x memory amplification.
+  constexpr std::uint64_t k_min_rr_wire_bytes = 11;
+  constexpr std::uint32_t k_max_total_records = 1024;
+  if (offset > static_cast<std::uint64_t>(data.size())) {
+    return tl::unexpected(dojio::IoError{-EBADMSG});
+  }
+  const std::uint64_t max_possible = (static_cast<std::uint64_t>(data.size()) - offset) / k_min_rr_wire_bytes;
+  if (static_cast<std::uint64_t>(count) > max_possible ||
+      total_records + static_cast<std::uint32_t>(count) > k_max_total_records) {
+    return tl::unexpected(dojio::IoError{-EBADMSG});
+  }
+  total_records += static_cast<std::uint32_t>(count);
   out.reserve(static_cast<std::size_t>(count));
   for (std::uint16_t i = 0; i < count; i += 1) {
     auto record = parse_record(data, offset);
@@ -243,6 +269,12 @@ dojio::Result<Message> parse_message(std::span<const std::uint8_t> data) {
   const std::uint16_t arcount = read_u16(data, 10);
 
   std::uint64_t offset = 12;
+  // Each wire question requires at least 5 bytes (1-byte root + 2 type + 2 class).
+  constexpr std::uint64_t k_min_question_wire_bytes = 5;
+  if (static_cast<std::uint64_t>(qdcount) >
+      (static_cast<std::uint64_t>(data.size()) - offset) / k_min_question_wire_bytes) {
+    return tl::unexpected(dojio::IoError{-EBADMSG});
+  }
   message.questions.reserve(static_cast<std::size_t>(qdcount));
   for (std::uint16_t i = 0; i < qdcount; i += 1) {
     Question question;
@@ -260,15 +292,16 @@ dojio::Result<Message> parse_message(std::span<const std::uint8_t> data) {
     message.questions.push_back(std::move(question));
   }
 
-  auto answers = parse_record_section(data, offset, ancount, message.answers);
+  std::uint32_t total_records = 0;
+  auto answers = parse_record_section(data, offset, ancount, message.answers, total_records);
   if (!answers.has_value()) {
     return tl::unexpected(answers.error());
   }
-  auto authority = parse_record_section(data, offset, nscount, message.authority);
+  auto authority = parse_record_section(data, offset, nscount, message.authority, total_records);
   if (!authority.has_value()) {
     return tl::unexpected(authority.error());
   }
-  auto additional = parse_record_section(data, offset, arcount, message.additional);
+  auto additional = parse_record_section(data, offset, arcount, message.additional, total_records);
   if (!additional.has_value()) {
     return tl::unexpected(additional.error());
   }

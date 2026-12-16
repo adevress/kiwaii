@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include <zlib.h>
@@ -87,7 +88,8 @@ private:
   Flags flags_{};
 };
 
-/// One-shot compression: window_bits 15+16 = gzip, 15 = zlib (deflate coding).
+/// Streaming compression with bounded chunks (avoids 32-bit zlib uInt
+/// truncation and upfront deflateBound over-allocation when max_output is set).
 dojio::Result<std::string> compress_once(std::string_view data, std::int32_t level, std::int32_t window_bits,
                                          std::uint64_t max_output) {
   ZStream zs;
@@ -95,27 +97,53 @@ dojio::Result<std::string> compress_once(std::string_view data, std::int32_t lev
     return tl::unexpected(dojio::IoError{-ENOMEM});
   }
   z_stream& s = zs.get();
-  s.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data())); // C API boundary
-  s.avail_in = static_cast<uInt>(data.size());                          // C API boundary
+  constexpr std::uint64_t k_max_uInt = static_cast<std::uint64_t>(std::numeric_limits<uInt>::max());
+  constexpr std::uint64_t k_chunk = 64 * 1024;
+  const std::uint64_t allowed = (max_output == 0 || max_output == UINT64_MAX) ? UINT64_MAX : max_output + 1;
   std::string out;
-  const std::uint64_t bound = static_cast<std::uint64_t>(deflateBound(&s, static_cast<uLong>(data.size()))); // C API
-  out.resize(static_cast<std::size_t>(bound));
-  s.next_out = reinterpret_cast<Bytef*>(out.data()); // C API boundary
-  s.avail_out = static_cast<uInt>(out.size());       // C API boundary
-  const int ret = deflate(&s, Z_FINISH);             // C API boundary
-  if (ret != Z_STREAM_END) {
-    return tl::unexpected(dojio::IoError{-EBADMSG});
+  std::uint64_t in_offset = 0;
+  const std::uint64_t total_in = static_cast<std::uint64_t>(data.size());
+  std::uint64_t produced = 0;
+  int ret = Z_OK;
+  for (;;) {
+    if (s.avail_in == 0 && in_offset < total_in) {
+      const std::uint64_t take_in = std::min<std::uint64_t>(total_in - in_offset, k_max_uInt);
+      s.next_in =
+          reinterpret_cast<Bytef*>(const_cast<char*>(data.data() + static_cast<std::size_t>(in_offset))); // C API
+      s.avail_in = static_cast<uInt>(take_in);                                                            // C API
+      in_offset += take_in;
+    }
+    if (produced >= allowed) {
+      return tl::unexpected(dojio::IoError{-EFBIG});
+    }
+    const std::uint64_t want = std::min<std::uint64_t>(k_chunk, allowed - produced);
+    out.resize(static_cast<std::size_t>(produced + want));
+    s.next_out = reinterpret_cast<Bytef*>(out.data() + static_cast<std::size_t>(produced)); // C API boundary
+    s.avail_out = static_cast<uInt>(want);                                                  // C API boundary
+    const int flush = (in_offset >= total_in) ? Z_FINISH : Z_NO_FLUSH;
+    ret = deflate(&s, flush); // C API boundary
+    produced += want - static_cast<std::uint64_t>(s.avail_out);
+    if (max_output != 0 && produced > max_output) {
+      return tl::unexpected(dojio::IoError{-EFBIG});
+    }
+    if (ret == Z_STREAM_END) {
+      out.resize(static_cast<std::size_t>(produced));
+      return out;
+    }
+    if (ret != Z_OK && ret != Z_BUF_ERROR) {
+      return tl::unexpected(dojio::IoError{-EBADMSG});
+    }
   }
-  out.resize(static_cast<std::size_t>(s.total_out));
-  if (max_output != 0 && static_cast<std::uint64_t>(out.size()) > max_output) {
-    return tl::unexpected(dojio::IoError{-EFBIG});
-  }
-  return out;
 }
 
 /// Streaming decompression with a raw-deflate fallback; window_bits -15 = raw.
 dojio::Result<std::string> decompress_stream(std::string_view data, std::int32_t window_bits, bool allow_raw_fallback,
                                              std::uint64_t max_output) {
+  constexpr std::uint64_t k_max_uInt = static_cast<std::uint64_t>(std::numeric_limits<uInt>::max());
+  constexpr std::uint64_t k_chunk = 64 * 1024;
+  constexpr std::uint32_t k_max_gzip_members = 16;
+  const std::uint64_t allowed = (max_output == 0 || max_output == UINT64_MAX) ? UINT64_MAX : max_output + 1;
+
   for (std::int32_t attempt = 0; attempt < (allow_raw_fallback ? 2 : 1); attempt += 1) {
     const std::int32_t wb = attempt == 0 ? window_bits : -15;
     ZStream zs;
@@ -123,37 +151,56 @@ dojio::Result<std::string> decompress_stream(std::string_view data, std::int32_t
       return tl::unexpected(dojio::IoError{-ENOMEM});
     }
     z_stream& s = zs.get();
-    s.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data())); // C API boundary
-    s.avail_in = static_cast<uInt>(data.size());                          // C API boundary
     std::string out;
-    constexpr std::uint64_t k_chunk = 64 * 1024;
-    // never allocate more than one byte past the cap: the produced count is
-    // what bounds the result, never the resize step
-    const std::uint64_t allowed = max_output == 0 ? UINT64_MAX : max_output + 1;
+    std::uint64_t in_offset = 0;
+    const std::uint64_t total_in = static_cast<std::uint64_t>(data.size());
     std::uint64_t produced = 0;
+    std::uint32_t members = 0;
     int ret = Z_OK;
-    do {
+    for (;;) {
+      if (s.avail_in == 0 && in_offset < total_in) {
+        const std::uint64_t take_in = std::min<std::uint64_t>(total_in - in_offset, k_max_uInt);
+        s.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data() + static_cast<std::size_t>(in_offset)));
+        s.avail_in = static_cast<uInt>(take_in);
+        in_offset += take_in;
+      }
       if (produced >= allowed) {
         return tl::unexpected(dojio::IoError{-EFBIG});
       }
-      const std::uint64_t want = std::min(k_chunk, allowed - produced);
+      const std::uint64_t want = std::min<std::uint64_t>(k_chunk, allowed - produced);
       out.resize(static_cast<std::size_t>(produced + want));
       s.next_out = reinterpret_cast<Bytef*>(out.data() + static_cast<std::size_t>(produced)); // C API boundary
       s.avail_out = static_cast<uInt>(want);                                                  // C API boundary
       ret = inflate(&s, Z_NO_FLUSH);                                                          // C API boundary
-      produced += want - s.avail_out; // bytes actually written by this call
+      produced += want - static_cast<std::uint64_t>(s.avail_out);
       if (max_output != 0 && produced > max_output) {
         return tl::unexpected(dojio::IoError{-EFBIG});
       }
-      if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {
+      if (ret == Z_STREAM_END) {
+        const bool has_more_input = (s.avail_in > 0 || in_offset < total_in);
+        if (!has_more_input) {
+          out.resize(static_cast<std::size_t>(produced));
+          return out;
+        }
+        // For gzip streams (RFC 1952), support concatenated members up to a cap;
+        // reject trailing garbage on deflate or excessive empty members.
+        if (wb >= 15 + 16 && members + 1 < k_max_gzip_members) {
+          members += 1;
+          if (inflateReset(&s) != Z_OK) { // C API boundary
+            ret = Z_DATA_ERROR;
+            break;
+          }
+          continue;
+        }
+        ret = Z_DATA_ERROR; // unexpected trailing bytes / too many members
+        break;
+      }
+      if (ret != Z_OK && ret != Z_BUF_ERROR) {
         break; // corrupt stream: try the fallback, if any
       }
-      // keep going while input remains or the output buffer filled up:
-      // pending buffered output must be flushed even after avail_in drops to 0
-    } while (ret == Z_OK && (s.avail_in > 0 || s.avail_out == 0));
-    if (ret == Z_STREAM_END) {
-      out.resize(static_cast<std::size_t>(produced));
-      return out;
+      if (ret == Z_BUF_ERROR && s.avail_in == 0 && in_offset >= total_in) {
+        break; // truncated stream
+      }
     }
   }
   return tl::unexpected(dojio::IoError{-EBADMSG});
@@ -229,18 +276,40 @@ std::optional<Encoding> select_encoding(std::string_view accept_encoding) {
     const auto semi = item.find(';');
     if (semi != std::string_view::npos) {
       coding = item.substr(0, semi);
-      std::string_view params = item.substr(semi + 1);
-      while (!params.empty() && (params.front() == ' ' || params.front() == '\t')) {
-        params.remove_prefix(1);
-      }
-      if (params.size() >= 2 && (params.substr(0, 2) == "q=" || params.substr(0, 2) == "Q=")) {
-        const std::string_view q_str = params.substr(2);
-        double parsed = 0.0;
-        const auto* first = q_str.data();
-        const auto* last = first + q_str.size();
-        const auto [ptr, ec] = std::from_chars(first, last, parsed);
-        if (ec == std::errc{} && ptr == last && parsed >= 0.0 && parsed <= 1.0) {
-          q = parsed;
+      std::string_view rest_params = item.substr(semi + 1);
+      while (!rest_params.empty()) {
+        const auto next_semi = rest_params.find(';');
+        std::string_view param = next_semi == std::string_view::npos ? rest_params : rest_params.substr(0, next_semi);
+        rest_params = next_semi == std::string_view::npos ? std::string_view{} : rest_params.substr(next_semi + 1);
+        while (!param.empty() && (param.front() == ' ' || param.front() == '\t')) {
+          param.remove_prefix(1);
+        }
+        while (!param.empty() && (param.back() == ' ' || param.back() == '\t')) {
+          param.remove_suffix(1);
+        }
+        const auto eq = param.find('=');
+        if (eq == std::string_view::npos) {
+          continue;
+        }
+        std::string_view key = param.substr(0, eq);
+        std::string_view val = param.substr(eq + 1);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
+          key.remove_suffix(1);
+        }
+        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
+          val.remove_prefix(1);
+        }
+        if (iequals(key, "q")) {
+          double parsed = 0.0;
+          const auto* first = val.data();
+          const auto* last = first + val.size();
+          const auto [ptr, ec] = std::from_chars(first, last, parsed);
+          if (ec == std::errc{} && ptr == last && parsed >= 0.0 && parsed <= 1.0) {
+            q = parsed;
+          } else {
+            q = 0.0; // reject malformed q-value instead of defaulting to 1.0
+          }
+          break;
         }
       }
     }

@@ -226,7 +226,7 @@ http::ServerResponseBuilder reply_text(http::Status status, std::string_view bod
 }
 
 http::ServerResponseBuilder list_directory(dojio::FileDescriptor root, const std::string& relative,
-                                    std::string_view url_path) {
+                                           std::string_view url_path) {
   auto generator = dojio::effio::opendir_generator(root, relative.empty() ? "." : relative);
   if (!generator.has_value()) {
     return reply_text(http::Status::InternalServerError, "listing error\n");
@@ -299,21 +299,49 @@ http::ServerResponseBuilder handle_request(const http::Request& request, dojio::
     return response;
   }
   const std::string_view target_path = request.path();
-  if (target_path.empty() || target_path.front() != '/' ||
-      (target_path.size() >= 2 && target_path[1] == '/')) {
+  if (target_path.empty() || target_path.front() != '/' || (target_path.size() >= 2 && target_path[1] == '/')) {
     return reply_text(http::Status::BadRequest, "bad request\n");
   }
   const std::optional<std::string> relative = safe_relative_path(target_path);
   if (!relative.has_value()) {
     return reply_text(http::Status::Forbidden, "forbidden\n");
   }
-  const std::string path = relative->empty() ? "." : *relative;
-  auto opened = dojio::effio::open_at(
-      root, path, static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-  if (!opened.has_value()) {
-    return reply_text(status_for_open_error(opened.error()), "not found\n");
+  // Traverse path segments one by one with O_NOFOLLOW so an intermediate
+  // symlink inside the document root can never escape outside root.
+  dojio::FileDescriptor current = root;
+  bool owns_current = false;
+  if (relative->empty()) {
+    auto opened = dojio::effio::open_at(root, ".", static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_DIRECTORY));
+    if (!opened.has_value()) {
+      return reply_text(status_for_open_error(opened.error()), "not found\n");
+    }
+    current = opened->fd;
+    owns_current = true;
+  } else {
+    std::size_t seg_pos = 0;
+    while (seg_pos < relative->size()) {
+      const std::size_t slash = relative->find('/', seg_pos);
+      const bool last = (slash == std::string::npos);
+      const std::string segment = last ? relative->substr(seg_pos) : relative->substr(seg_pos, slash - seg_pos);
+      const std::int32_t flags = last ? static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+                                      : static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
+      auto next_fd = dojio::effio::open_at(current, segment, flags);
+      if (owns_current) {
+        static_cast<void>(dojio::effio::close(current));
+        owns_current = false;
+      }
+      if (!next_fd.has_value()) {
+        return reply_text(status_for_open_error(next_fd.error()), "not found\n");
+      }
+      current = next_fd->fd;
+      owns_current = true;
+      if (last) {
+        break;
+      }
+      seg_pos = slash + 1;
+    }
   }
-  const dojio::FileDescriptor fd = opened->fd;
+  const dojio::FileDescriptor fd = current;
   auto info = dojio::effio::fstat(fd);
   if (!info.has_value()) {
     static_cast<void>(dojio::effio::close(fd));
@@ -321,7 +349,7 @@ http::ServerResponseBuilder handle_request(const http::Request& request, dojio::
   }
   if (S_ISDIR(info->st_mode)) {
     static_cast<void>(dojio::effio::close(fd));
-    return list_directory(root, path, target_path);
+    return list_directory(root, relative->empty() ? "." : *relative, target_path);
   }
   if (!S_ISREG(info->st_mode)) {
     static_cast<void>(dojio::effio::close(fd));

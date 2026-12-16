@@ -107,6 +107,7 @@ set(KIWAII_TEST_SOURCES
     "tests/test_dns_name.cpp"
     "tests/test_dns_message.cpp"
     "tests/test_dns_resolver.cpp"
+    "tests/test_security.cpp"
 )
 if(KIWAII_ENABLE_JSON_RPC)
     list(APPEND KIWAII_TEST_SOURCES "tests/test_jsonrpc.cpp")

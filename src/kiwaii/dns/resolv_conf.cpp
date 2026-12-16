@@ -2,14 +2,17 @@
 
 #include <fcntl.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
-#include <cstdlib>
 #include <string>
 #include <vector>
 
 #include <dojio/contracts.hpp>
 #include <dojio/dojio.hpp>
+
+#include "../net_io.hpp"
 
 namespace kiwaii::dns {
 
@@ -42,15 +45,19 @@ void parse_option(std::string_view option, ResolvConf& out) {
   const std::string_view key = colon == std::string_view::npos ? option : option.substr(0, colon);
   const std::string_view value = colon == std::string_view::npos ? std::string_view{} : option.substr(colon + 1);
   if (key == "timeout" && !value.empty()) {
-    // resolv.conf timeout is in seconds
-    const auto seconds = std::strtoul(std::string{value}.c_str(), nullptr, 10); // C API boundary
-    if (seconds > 0) {
-      out.timeout_ms = static_cast<std::uint32_t>(seconds) * 1000;
+    // resolv.conf timeout is in seconds; clamp to [1, 30] matching glibc RES_MAXRETRANS.
+    std::uint64_t seconds = 0;
+    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), seconds, 10);
+    if (ec == std::errc{} && ptr == value.data() + value.size() && seconds > 0) {
+      const std::uint64_t clamped = std::min<std::uint64_t>(seconds, 30U);
+      out.timeout_ms = static_cast<std::uint32_t>(clamped * 1000U);
     }
   } else if (key == "attempts" && !value.empty()) {
-    const auto attempts = std::strtoul(std::string{value}.c_str(), nullptr, 10); // C API boundary
-    if (attempts > 0) {
-      out.attempts = static_cast<std::uint32_t>(attempts);
+    // clamp to [1, 5] matching glibc RES_MAXRETRY.
+    std::uint64_t attempts = 0;
+    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), attempts, 10);
+    if (ec == std::errc{} && ptr == value.data() + value.size() && attempts > 0) {
+      out.attempts = static_cast<std::uint32_t>(std::min<std::uint64_t>(attempts, 5U));
     }
   }
 }
@@ -78,18 +85,22 @@ dojio::Result<ResolvConf> parse_resolv_conf(std::string_view text) {
     if (!tokens.empty()) {
       const std::string& keyword = tokens.front();
       if (keyword == "nameserver" && tokens.size() >= 2) {
-        // strip an optional "%zone" scope suffix from link-local IPv6 addresses
-        std::string address = tokens[1];
-        const auto percent = address.find('%');
-        if (percent != std::string::npos) {
-          address.resize(percent);
+        if (out.nameservers.size() < 8U) {
+          // strip an optional "%zone" scope suffix from link-local IPv6 addresses
+          std::string address = tokens[1];
+          const auto percent = address.find('%');
+          if (percent != std::string::npos) {
+            address.resize(percent);
+          }
+          out.nameservers.push_back(Nameserver{std::move(address), 53});
         }
-        out.nameservers.push_back(Nameserver{std::move(address), 53});
       } else if (keyword == "search" && tokens.size() >= 2) {
-        for (std::uint64_t i = 1; i < static_cast<std::uint64_t>(tokens.size()); i += 1) {
+        out.search.clear(); // last search/domain directive wins per resolv.conf(5)
+        for (std::uint64_t i = 1; i < static_cast<std::uint64_t>(tokens.size()) && out.search.size() < 6U; i += 1) {
           out.search.push_back(tokens[static_cast<std::size_t>(i)]);
         }
       } else if (keyword == "domain" && tokens.size() >= 2) {
+        out.search.clear();
         out.search.push_back(tokens[1]);
       } else if (keyword == "options") {
         for (std::uint64_t i = 1; i < static_cast<std::uint64_t>(tokens.size()); i += 1) {
@@ -109,7 +120,7 @@ dojio::Result<ResolvConf> load_resolv_conf(std::string_view path) {
   constexpr std::uint64_t max_config_size = 256 * 1024;
   auto opened = dojio::effio::open(std::string{path}, O_RDONLY | O_CLOEXEC);
   if (!opened.has_value()) {
-    return tl::unexpected(dojio::IoError{-ENOENT});
+    return tl::unexpected(opened.error());
   }
   const dojio::FileDescriptor fd = opened->fd;
   std::string content;
@@ -133,7 +144,7 @@ dojio::Result<ResolvConf> load_resolv_conf(std::string_view path) {
       break;
     }
   }
-  static_cast<void>(dojio::effio::close(fd));
+  kiwaii::detail::close_fd(fd);
   return result;
 }
 

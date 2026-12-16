@@ -22,24 +22,37 @@ dojio::Result<Url> parse_url(std::string_view text, std::pmr::memory_resource* r
     return tl::unexpected(dojio::IoError{-EPROTONOSUPPORT});
   }
   std::string_view rest = text.substr(sep + scheme_sep.size());
-  // authority ends at the first '/'
+  // RFC 3986 / RFC 9110: client-side #fragment must never be sent on the wire.
+  if (const auto hash = rest.find('#'); hash != std::string_view::npos) {
+    rest = rest.substr(0, hash);
+  }
+  // RFC 3986 section 3.2: authority ends at the first '/', '?' or end of string.
   std::string_view authority = rest;
   std::string_view path_query = "/";
-  const auto slash = rest.find('/');
-  if (slash != std::string_view::npos) {
-    authority = rest.substr(0, slash);
-    path_query = rest.substr(slash);
+  bool prepend_slash = false;
+  const auto delim = rest.find_first_of("/?");
+  if (delim != std::string_view::npos) {
+    authority = rest.substr(0, delim);
+    path_query = rest.substr(delim);
+    prepend_slash = (rest[delim] == '?');
   }
   if (authority.empty()) {
     return tl::unexpected(dojio::IoError{-EINVAL});
   }
+  // Reject userinfo ('@') and backslash ('\\') to prevent URL parser confusion / SSRF.
+  if (authority.find('@') != std::string_view::npos || authority.find('\\') != std::string_view::npos) {
+    return tl::unexpected(dojio::IoError{-EINVAL});
+  }
   Url url{resource};
   url.port = tls ? 443 : 80;
-  // host[:port]; IPv6 literals are not supported (dojio connects over IPv4)
+  // host[:port]; reject ambiguous multiple colons (unbracketed IPv6).
   const auto colon = authority.rfind(':');
   std::string_view host = authority;
   if (colon != std::string_view::npos) {
     host = authority.substr(0, colon);
+    if (host.find(':') != std::string_view::npos) {
+      return tl::unexpected(dojio::IoError{-EINVAL});
+    }
     const std::string_view port_str = authority.substr(colon + 1);
     std::uint64_t port = 0;
     const auto* first = port_str.data();
@@ -53,24 +66,30 @@ dojio::Result<Url> parse_url(std::string_view text, std::pmr::memory_resource* r
   if (host.empty()) {
     return tl::unexpected(dojio::IoError{-EINVAL});
   }
-  // the target is concatenated verbatim into the request line: reject any
-  // control byte (space included) so a caller cannot inject a header or a
-  // second request-line (RFC 9112 section 3)
+  // Reject control chars, spaces, and non-ASCII bytes in target (RFC 9112 section 3).
   for (const char c : path_query) {
     const auto u = static_cast<unsigned char>(c);
-    if (u <= 0x20 || u == 0x7F) {
+    if (u <= 0x20U || u >= 0x7FU) {
       return tl::unexpected(dojio::IoError{-EINVAL});
     }
   }
+  // Validate host characters strictly (DNS hostname / IPv4 literal).
   for (const char c : host) {
     const auto u = static_cast<unsigned char>(c);
-    if (u <= 0x20 || u == 0x7F) {
+    const bool ok =
+        (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || c == '.' || c == '-' || c == '_';
+    if (!ok) {
       return tl::unexpected(dojio::IoError{-EINVAL});
     }
   }
   url.scheme = tls ? "https" : "http";
   url.host.assign(host.data(), host.size());
-  url.target.assign(path_query.data(), path_query.size());
+  if (prepend_slash) {
+    url.target.assign("/");
+    url.target.append(path_query.data(), path_query.size());
+  } else {
+    url.target.assign(path_query.data(), path_query.size());
+  }
   return url;
 }
 

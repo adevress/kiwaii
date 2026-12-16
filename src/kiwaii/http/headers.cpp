@@ -129,14 +129,17 @@ HeadersReader::HeadersReader(std::pmr::memory_resource* resource) : entries_(res
 
 dojio::Result<HeadersReader> HeadersReader::create(std::pmr::string blob) {
   HeadersReader reader{blob.get_allocator().resource()};
-  // a field line is at most one LF away: reserve once from the newline count
+  // Cap initial reservation so a hostile newline-only blob cannot trigger large
+  // upfront allocations before the first line fails validation.
   std::uint64_t lines = 0;
   for (const char c : blob) {
     if (c == '\n') {
       lines += 1;
     }
   }
-  reader.entries_.reserve(static_cast<std::size_t>(lines));
+  const std::uint64_t max_valid_lines = static_cast<std::uint64_t>(blob.size()) / 4U;
+  const std::uint64_t initial_reserve = lines < max_valid_lines ? lines : max_valid_lines;
+  reader.entries_.reserve(static_cast<std::size_t>(initial_reserve < 1024U ? initial_reserve : 1024U));
 
   const std::string_view text{blob};
   std::uint64_t pos = 0;
@@ -164,6 +167,11 @@ dojio::Result<HeadersReader> HeadersReader::create(std::string_view blob, std::p
 }
 
 dojio::Result<HeadersReader> HeadersReader::create_from_writer(HeadersWriter&& writer) {
+  for (const auto& [name, header_value] : writer.entries_) {
+    if (!is_valid_header_name(name) || !is_valid_header_value(header_value)) {
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EBADMSG}});
+    }
+  }
   HeadersReader reader{writer.resource()};
   reader.entries_ = std::move(writer.entries_);
   return reader;
