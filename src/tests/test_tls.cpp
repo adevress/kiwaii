@@ -530,7 +530,18 @@ std::pair<bool, std::string> openssl_probe(std::uint16_t port, int min_proto, in
   }
   SSL* ssl = SSL_new(ctx); // C API boundary
   SSL_set_fd(ssl, conn.fd);
-  const int ok = SSL_connect(ssl); // C API boundary
+  int ok = 0;
+  for (;;) {
+    ok = SSL_connect(ssl); // C API boundary
+    if (ok == 1) {
+      break;
+    }
+    const int err = SSL_get_error(ssl, ok); // C API boundary
+    if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
   std::string version;
   bool success = (ok == 1);
   if (success) {
@@ -541,9 +552,33 @@ std::pair<bool, std::string> openssl_probe(std::uint16_t port, int min_proto, in
     // Send a minimal request so post-handshake TLS 1.3 alerts (e.g. mTLS cert failure)
     // are observed on read.
     static constexpr std::string_view req = "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    const int written = SSL_write(ssl, req.data(), static_cast<int>(req.size())); // C API boundary
+    int written = 0;
+    for (;;) {
+      written = SSL_write(ssl, req.data(), static_cast<int>(req.size())); // C API boundary
+      if (written > 0) {
+        break;
+      }
+      const int err = SSL_get_error(ssl, written); // C API boundary
+      if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
+        continue;
+      }
+      break;
+    }
     std::array<char, 512> resp{};
-    const int n = written > 0 ? SSL_read(ssl, resp.data(), static_cast<int>(resp.size())) : -1; // C API boundary
+    int n = -1;
+    if (written > 0) {
+      for (;;) {
+        n = SSL_read(ssl, resp.data(), static_cast<int>(resp.size())); // C API boundary
+        if (n > 0) {
+          break;
+        }
+        const int err = SSL_get_error(ssl, n); // C API boundary
+        if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+    }
     if (n <= 0) {
       success = false;
     }
