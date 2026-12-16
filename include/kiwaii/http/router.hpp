@@ -1,6 +1,6 @@
 #pragma once
 
-/// Fast HTTP router for the kiwaii server.
+/// Fast direct-style HTTP router for the kiwaii server.
 ///
 /// Routes are registered with a method and a path pattern whose parameters use a
 /// mustache-style placeholder: "/users/{{id}}/posts/{{post}}". A pattern is split
@@ -13,9 +13,11 @@
 /// (possibly several segments, including the empty tail) as a single parameter,
 /// which is how prefix routes are expressed ("/static/{{path...}}").
 ///
-/// Matching prefers a static segment over a parameter at every step. The router
-/// answers 404 when no route matches and 405 when a route matches the path but
-/// not the method.
+/// Matching prefers a static segment over a parameter at every step and
+/// backtracks when a static branch dead-ends. The router answers 404 when no
+/// route matches and 405 (with an Allow header) when a route matches the path
+/// but not the method. Handler callables return ServerResponse or
+/// dojio::Result<ServerResponse> and may suspend the fiber on direct-style I/O.
 
 #include <array>
 #include <cstdint>
@@ -23,11 +25,12 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <dojio/dojio_memory.hpp>
-#include <dojio/ring_engine.hpp>
+#include <dojio/result.hpp>
 
 #include <kiwaii/http/message.hpp>
 #include <kiwaii/http/server.hpp>
@@ -101,23 +104,46 @@ private:
 
 namespace detail {
 
-/// Type-erased route handler: invoked as
-/// handler(RingEngine&, ResponseWriter, const Request&, const RouteParams&).
+/// Type-erased route handler: invoked as handler(const Request&, const RouteParams&).
 struct RouteHandlerBase {
   RouteHandlerBase() = default;
   RouteHandlerBase(const RouteHandlerBase&) = delete;
   RouteHandlerBase& operator=(const RouteHandlerBase&) = delete;
   virtual ~RouteHandlerBase() = default;
 
-  virtual void call(dojio::RingEngine& ring, ResponseWriter slot, const Request& request,
-                    const RouteParams& params) = 0;
+  virtual dojio::Result<ServerResponse> call(const Request& request, const RouteParams& params) = 0;
 };
 
 template <class Function> struct RouteHandlerModel final : RouteHandlerBase {
   explicit RouteHandlerModel(Function function) : function_(std::move(function)) {}
 
-  void call(dojio::RingEngine& ring, ResponseWriter slot, const Request& request, const RouteParams& params) override {
-    function_(ring, std::move(slot), request, params);
+  dojio::Result<ServerResponse> call(const Request& request, const RouteParams& params) override {
+    using Return = std::decay_t<std::invoke_result_t<Function&, const Request&, const RouteParams&>>;
+    if constexpr (std::is_same_v<Return, ServerResponse>) {
+      return dojio::Result<ServerResponse>{function_(request, params)};
+    } else {
+      static_assert(std::is_same_v<Return, dojio::Result<ServerResponse>>,
+                    "route handler must return ServerResponse or Result<ServerResponse>");
+      return function_(request, params);
+    }
+  }
+
+  Function function_;
+};
+
+/// One-argument route handler adapter (request only, no params).
+template <class Function> struct RouteHandlerOneArgModel final : RouteHandlerBase {
+  explicit RouteHandlerOneArgModel(Function function) : function_(std::move(function)) {}
+
+  dojio::Result<ServerResponse> call(const Request& request, const RouteParams&) override {
+    using Return = std::decay_t<std::invoke_result_t<Function&, const Request&>>;
+    if constexpr (std::is_same_v<Return, ServerResponse>) {
+      return dojio::Result<ServerResponse>{function_(request)};
+    } else {
+      static_assert(std::is_same_v<Return, dojio::Result<ServerResponse>>,
+                    "route handler must return ServerResponse or Result<ServerResponse>");
+      return function_(request);
+    }
   }
 
   Function function_;
@@ -127,8 +153,15 @@ template <class Function> struct RouteHandlerModel final : RouteHandlerBase {
 template <class Function>
 [[nodiscard]] dojio::BoxPtr<RouteHandlerBase> make_route_handler(std::pmr::memory_resource* resource,
                                                                  Function function) {
-  std::pmr::polymorphic_allocator<RouteHandlerModel<Function>> allocator{resource};
-  return dojio::BoxPtr<RouteHandlerModel<Function>>::make_with_allocator(allocator, std::move(function));
+  if constexpr (std::is_invocable_v<Function&, const Request&, const RouteParams&>) {
+    std::pmr::polymorphic_allocator<RouteHandlerModel<Function>> allocator{resource};
+    return dojio::BoxPtr<RouteHandlerModel<Function>>::make_with_allocator(allocator, std::move(function));
+  } else {
+    static_assert(std::is_invocable_v<Function&, const Request&>,
+                  "route handler must be invocable as (const Request&, const RouteParams&) or (const Request&)");
+    std::pmr::polymorphic_allocator<RouteHandlerOneArgModel<Function>> allocator{resource};
+    return dojio::BoxPtr<RouteHandlerOneArgModel<Function>>::make_with_allocator(allocator, std::move(function));
+  }
 }
 
 /// One node of the segment trie. Children are addressed by index so the nodes
@@ -181,9 +214,20 @@ public:
   /// Registers a type-erased handler. Returns false when the pattern is invalid.
   bool add(Method method, std::string_view pattern, dojio::BoxPtr<detail::RouteHandlerBase> handler);
 
-  /// Matches request and invokes the matching route handler. Sends a 404 (no
-  /// route) or 405 (path matched, method did not) itself when needed.
-  void dispatch(dojio::RingEngine& engine, ResponseWriter slot, const Request& request) const;
+  /// Convenience registration helpers.
+  template <class Handler> bool get(std::string_view pattern, Handler handler) {
+    return add(Method::Get, pattern, std::move(handler));
+  }
+  template <class Handler> bool post(std::string_view pattern, Handler handler) {
+    return add(Method::Post, pattern, std::move(handler));
+  }
+
+  /// Matches request and returns the selected handler's response, or a
+  /// generated 404 / 405 response. May suspend through the selected handler.
+  [[nodiscard]] dojio::Result<ServerResponse> dispatch(const Request& request) const;
+
+  /// Callable facade so a Router can be passed directly to HttpServer::serve.
+  [[nodiscard]] dojio::Result<ServerResponse> operator()(const Request& request) const { return dispatch(request); }
 
   /// Number of registered (method, pattern) routes.
   [[nodiscard]] std::uint64_t size() const noexcept { return route_count_; }
@@ -193,5 +237,9 @@ private:
   std::pmr::vector<detail::RouteNode> nodes_;
   std::uint64_t route_count_ = 0;
 };
+
+inline dojio::Result<void> HttpServer::serve(Router& router) {
+  return serve([&router](const Request& request) { return router.dispatch(request); });
+}
 
 } // namespace kiwaii::http

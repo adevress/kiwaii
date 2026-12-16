@@ -1,18 +1,40 @@
 #include <kiwaii/http/headers.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
+#include <new>
 
 namespace kiwaii::http {
 
 namespace {
 
-[[nodiscard]] char lower_char(char c) {
-  const auto u = static_cast<unsigned char>(c);
-  if (u >= 'A' && u <= 'Z') {
-    return static_cast<char>(u + ('a' - 'A'));
+constexpr std::array<unsigned char, 256> make_lower_table() noexcept {
+  std::array<unsigned char, 256> table{};
+  for (std::size_t i = 0; i < table.size(); i += 1) {
+    unsigned char c = static_cast<unsigned char>(i);
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<unsigned char>(c + ('a' - 'A'));
+    }
+    table[i] = c;
   }
-  return c;
+  return table;
 }
+
+constexpr std::array<unsigned char, 256> k_lower = make_lower_table();
+
+constexpr std::array<bool, 256> make_token_table() noexcept {
+  std::array<bool, 256> table{};
+  for (std::size_t i = 0; i < table.size(); i += 1) {
+    const char c = static_cast<char>(static_cast<unsigned char>(i));
+    table[i] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' || c == '#' ||
+               c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
+               c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+  }
+  return table;
+}
+
+constexpr std::array<bool, 256> k_token = make_token_table();
 
 /// Removes the leading / trailing optional whitespace (SP / HTAB) of a value.
 [[nodiscard]] std::string_view trim_ows(std::string_view value) {
@@ -57,8 +79,8 @@ bool header_name_equals(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) {
     return false;
   }
-  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(a.size()); i += 1) {
-    if (lower_char(a[static_cast<std::size_t>(i)]) != lower_char(b[static_cast<std::size_t>(i)])) {
+  for (std::size_t i = 0; i < a.size(); i += 1) {
+    if (k_lower[static_cast<unsigned char>(a[i])] != k_lower[static_cast<unsigned char>(b[i])]) {
       return false;
     }
   }
@@ -70,11 +92,7 @@ bool is_valid_header_name(std::string_view name) {
     return false;
   }
   for (const char c : name) {
-    // RFC 9110 section 5.6.2 tchar
-    const bool token = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' ||
-                       c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' ||
-                       c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
-    if (!token) {
+    if (!k_token[static_cast<unsigned char>(c)]) {
       return false;
     }
   }
@@ -85,8 +103,7 @@ bool is_valid_header_value(std::string_view value) {
   for (const char c : value) {
     const auto u = static_cast<unsigned char>(c);
     // field-value = VCHAR / SP / HTAB / obs-text, and never CR, LF or NUL
-    const bool field_value_char = (u >= 0x20 && u != 0x7F) || u == '\t' || u >= 0x80;
-    if (!field_value_char) {
+    if (!(u == 0x09U || (u >= 0x20U && u != 0x7FU))) {
       return false;
     }
   }
@@ -95,12 +112,20 @@ bool is_valid_header_value(std::string_view value) {
 
 // ---------------------------------------------------------------- HeadersReader
 
-HeadersReader::HeadersReader() : entries_(std::make_unique<Container>()) {}
+HeadersReader::HeadersReader() : entries_(std::pmr::get_default_resource()) {}
 HeadersReader::HeadersReader(HeadersReader&& other) noexcept = default;
-HeadersReader& HeadersReader::operator=(HeadersReader&& other) noexcept = default;
+HeadersReader& HeadersReader::operator=(HeadersReader&& other) noexcept {
+  if (this != &other) {
+    // Move-construct into the storage so the destination adopts the source's
+    // memory resource and steals its vector buffer in O(1).
+    entries_.~Container();
+    ::new (static_cast<void*>(&entries_)) Container(std::move(other.entries_));
+  }
+  return *this;
+}
 HeadersReader::~HeadersReader() = default;
 
-HeadersReader::HeadersReader(std::pmr::memory_resource* resource) : entries_(std::make_unique<Container>(resource)) {}
+HeadersReader::HeadersReader(std::pmr::memory_resource* resource) : entries_(resource) {}
 
 dojio::Result<HeadersReader> HeadersReader::create(std::pmr::string blob) {
   HeadersReader reader{blob.get_allocator().resource()};
@@ -111,7 +136,7 @@ dojio::Result<HeadersReader> HeadersReader::create(std::pmr::string blob) {
       lines += 1;
     }
   }
-  reader.entries_->reserve(static_cast<std::size_t>(lines));
+  reader.entries_.reserve(static_cast<std::size_t>(lines));
 
   const std::string_view text{blob};
   std::uint64_t pos = 0;
@@ -123,7 +148,7 @@ dojio::Result<HeadersReader> HeadersReader::create(std::pmr::string blob) {
     if (!line.empty() && line.back() == '\r') {
       line.remove_suffix(1);
     }
-    if (!parse_reader_line(line, *reader.entries_)) {
+    if (!parse_reader_line(line, reader.entries_)) {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EBADMSG}});
     }
     if (nl == std::string_view::npos) {
@@ -138,8 +163,14 @@ dojio::Result<HeadersReader> HeadersReader::create(std::string_view blob, std::p
   return create(std::pmr::string{blob, resource});
 }
 
+dojio::Result<HeadersReader> HeadersReader::create_from_writer(HeadersWriter&& writer) {
+  HeadersReader reader{writer.resource()};
+  reader.entries_ = std::move(writer.entries_);
+  return reader;
+}
+
 std::optional<std::string_view> HeadersReader::get(std::string_view name) const {
-  for (const auto& entry : *entries_) {
+  for (const auto& entry : entries_) {
     if (header_name_equals(entry.first, name)) {
       return std::string_view{entry.second};
     }
@@ -149,7 +180,7 @@ std::optional<std::string_view> HeadersReader::get(std::string_view name) const 
 
 std::pmr::vector<std::string_view> HeadersReader::get_all(std::string_view name) const {
   std::pmr::vector<std::string_view> out{resource()};
-  for (const auto& entry : *entries_) {
+  for (const auto& entry : entries_) {
     if (header_name_equals(entry.first, name)) {
       out.emplace_back(entry.second);
     }

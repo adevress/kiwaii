@@ -325,7 +325,7 @@ std::string_view Request::query() const {
 }
 
 std::optional<std::uint64_t> Request::content_length() const {
-  const auto cl = header("content-length");
+  const auto cl = header(header_names::content_length);
   if (!cl.has_value() || cl->empty()) {
     return std::nullopt;
   }
@@ -340,7 +340,7 @@ std::optional<std::uint64_t> Request::content_length() const {
 }
 
 bool Request::chunked() const {
-  const auto te = header("transfer-encoding");
+  const auto te = header(header_names::transfer_encoding);
   if (!te.has_value()) {
     return false;
   }
@@ -353,7 +353,7 @@ bool Request::chunked() const {
 }
 
 bool Request::expect_continue() const {
-  const auto expect = header("expect");
+  const auto expect = header(header_names::expect);
   if (!expect.has_value()) {
     return false;
   }
@@ -369,13 +369,36 @@ ServerResponse ServerResponse::make(Status status, std::string_view body, std::s
                                     std::pmr::memory_resource* resource) {
   ServerResponse res{resource};
   res.status = status;
-  res.headers.set("content-type", content_type);
+  res.headers.set(header_names::content_type, content_type);
   res.body.assign(body.data(), body.size());
   return res;
 }
 
+ServerResponse ServerResponse::from_file(dojio::FileDescriptor source, std::uint64_t size,
+                                         std::string_view content_type, std::uint64_t offset,
+                                         std::pmr::memory_resource* resource) {
+  ServerResponse res{resource};
+  res.status = Status::Ok;
+  res.headers.set(header_names::content_type, content_type);
+  res.body_kind = BodyKind::File;
+  res.file = source;
+  res.file_offset = offset;
+  res.file_size = size;
+  return res;
+}
+
+ServerResponse ServerResponse::stream_response(dojio::BoxPtr<BodySource> source, std::string_view content_type,
+                                               std::pmr::memory_resource* resource) {
+  ServerResponse res{resource};
+  res.status = Status::Ok;
+  res.headers.set(header_names::content_type, content_type);
+  res.body_kind = BodyKind::Stream;
+  res.stream = std::move(source);
+  return res;
+}
+
 bool ClientRequest::expect_continue() const {
-  const auto expect = header("expect");
+  const auto expect = header(header_names::expect);
   if (!expect.has_value()) {
     return false;
   }
@@ -387,9 +410,7 @@ bool ClientRequest::expect_continue() const {
   return false;
 }
 
-std::string serialize_request(const ClientRequest& request) {
-  std::string out;
-  out.reserve(request.body.size() + 256);
+void serialize_request_into(std::string& out, const ClientRequest& request, const ClientRequestDefaults& defaults) {
   out += to_string(request.method);
   out += ' ';
   out += request.target;
@@ -403,19 +424,48 @@ std::string serialize_request(const ClientRequest& request) {
   // from the wire. A repeated field name is allowed (RFC 9110 section 5.2).
   bool has_cl = false;
   bool has_te = false;
+  bool has_host = false;
+  bool has_user_agent = false;
+  bool has_accept_encoding = false;
+  bool has_connection = false;
   for (const auto& [name, value] : request.headers) {
     if (!is_valid_header_name(name) || !is_valid_header_value(value)) {
       continue;
     }
-    has_cl = has_cl || header_name_equals(name, "content-length");
-    has_te = has_te || header_name_equals(name, "transfer-encoding");
+    has_cl = has_cl || header_name_equals(name, header_names::content_length);
+    has_te = has_te || header_name_equals(name, header_names::transfer_encoding);
+    has_host = has_host || header_name_equals(name, header_names::host);
+    has_user_agent = has_user_agent || header_name_equals(name, header_names::user_agent);
+    has_accept_encoding = has_accept_encoding || header_name_equals(name, header_names::accept_encoding);
+    has_connection = has_connection || header_name_equals(name, header_names::connection);
     out += name;
     out += ": ";
     out += value;
     out += "\r\n";
   }
+  if (!has_host && !defaults.host.empty()) {
+    out += header_names::host;
+    out += ": ";
+    out.append(defaults.host.data(), defaults.host.size());
+    out += "\r\n";
+  }
+  if (!has_user_agent && !defaults.user_agent.empty()) {
+    out += header_names::user_agent;
+    out += ": ";
+    out.append(defaults.user_agent.data(), defaults.user_agent.size());
+    out += "\r\n";
+  }
+  if (!has_accept_encoding && defaults.accept_encoding) {
+    out += header_names::accept_encoding;
+    out += ": gzip, deflate\r\n";
+  }
+  if (!has_connection && defaults.keep_alive) {
+    out += header_names::connection;
+    out += ": keep-alive\r\n";
+  }
   if (!has_te && !has_cl) {
-    out += "content-length: ";
+    out += header_names::content_length;
+    out += ": ";
     append_uint(out, static_cast<std::uint64_t>(request.body.size()));
     out += "\r\n";
   }
@@ -432,7 +482,17 @@ std::string serialize_request(const ClientRequest& request) {
   } else {
     out += request.body;
   }
+}
+
+std::string serialize_request(const ClientRequest& request, const ClientRequestDefaults& defaults) {
+  std::string out;
+  out.reserve(request.body.size() + 256);
+  serialize_request_into(out, request, defaults);
   return out;
+}
+
+std::string serialize_request(const ClientRequest& request) {
+  return serialize_request(request, ClientRequestDefaults{});
 }
 
 std::string http_date_now() {

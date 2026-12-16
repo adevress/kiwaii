@@ -2,7 +2,7 @@
 
 // Shared helpers for the kiwaii integration tests: a blocking raw TCP client
 // (to speak raw HTTP/1.1 at the server) and a running HttpServer on a loopback
-// ephemeral port in its own thread with its own dojio::RingEngine.
+// ephemeral port in its own thread with its own dojio::effio scheduler.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 
 #include <dojio/dojio.hpp>
 #include <kiwaii/kiwaii.hpp>
@@ -187,23 +188,17 @@ struct RawConn {
   }
 };
 
-/// An HttpServer running in its own thread with its own dojio::RingEngine,
-/// bound to 127.0.0.1:0. GET /__stop stops it (called from the handler, i.e.
-/// on the engine thread). The reactor lives in a dojio::SharedValue captured by
-/// value by the request handler (dojio rule #1: no `this`, no reference
-/// capture); the server handle lives in a separate SharedValue that the handler
-/// never sees, so no reference cycle forms with the server core that owns it.
+/// Runs fn on a fresh effio scheduler with a small io_uring ring and returns
+/// the value fn produced (or the scheduler creation error).
+template <class Fn> auto run_fiber(Fn&& fn) {
+  return dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, std::forward<Fn>(fn));
+}
+
+/// An HttpServer running in its own thread and its own effio scheduler, bound
+/// to 127.0.0.1:0. GET /__stop stops it. The server handle lives in the root
+/// fiber; request handlers are child fibers waited by serve() before the
+/// handle is destroyed.
 struct RunningServer {
-  struct ReactorSession {
-    using Ptr = dojio::SharedValue<ReactorSession>;
-    std::unique_ptr<dojio::RingEngine> reactor;
-  };
-
-  struct ServerHolder {
-    using Ptr = dojio::SharedValue<ServerHolder>;
-    std::optional<kiwaii::http::HttpServer> server;
-  };
-
   std::thread thread;
   std::uint16_t port = 0;
 
@@ -217,39 +212,35 @@ struct RunningServer {
     auto port_future = promise->get_future();
     thread = std::thread([handler = std::move(handler), options = std::move(options),
                           promise = std::move(promise)]() mutable {
-      auto session = ReactorSession::Ptr::make_with_allocator(std::pmr::new_delete_resource());
-      auto holder = ServerHolder::Ptr::make_with_allocator(std::pmr::new_delete_resource());
-      auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
-      if (!engine.has_value()) {
-        promise->set_value(0);
-        return;
-      }
-      session->reactor = std::move(*engine);
-      holder->server.emplace(*session->reactor, dojio::Ipv4Endpoint::loopback(0), std::move(options));
-      if (!holder->server->start()) {
-        promise->set_value(0);
-        return;
-      }
-      submit(*session->reactor, *holder->server,
-             kiwaii::http::prepare_accept([session, h = std::move(handler)](dojio::RingEngine& ring,
-                                                                            kiwaii::http::ResponseWriter slot,
-                                                                            const kiwaii::http::Request& req) mutable {
-               if (req.path() == "/__stop") {
-                 submit(ring, slot,
-                        kiwaii::http::prepare_response(
-                            kiwaii::http::ServerResponse::make(kiwaii::http::Status::Ok, "bye\n")),
-                        [](dojio::RingEngine&, dojio::Result<void>) {});
-                 session->reactor->request_stop();
-                 return;
-               }
-               kiwaii::http::ServerResponse response;
-               h(req, response);
-               submit(ring, slot, kiwaii::http::prepare_response(std::move(response)),
-                      [](dojio::RingEngine&, dojio::Result<void>) {});
-             }),
-             [](dojio::RingEngine&, dojio::Result<void>) {});
-      promise->set_value(holder->server->port());
-      session->reactor->process(dojio::RingEngine::ProcessMode::Forever);
+      auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [&]() -> std::uint16_t {
+        auto server = kiwaii::http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0), std::move(options));
+        if (!server.has_value()) {
+          promise->set_value(0);
+          return 0;
+        }
+        const std::uint16_t bound_port = server->port();
+        promise->set_value(bound_port);
+        auto* server_ptr = &*server;
+        auto served =
+            server->serve([&](const kiwaii::http::Request& req) -> dojio::Result<kiwaii::http::ServerResponse> {
+              if (req.path() == "/__stop") {
+                server_ptr->stop();
+                return kiwaii::http::ServerResponse::make(kiwaii::http::Status::Ok, "bye\n");
+              }
+              auto response = handler(req);
+              using Return = std::decay_t<decltype(response)>;
+              if constexpr (std::is_same_v<Return, kiwaii::http::ServerResponse>) {
+                return dojio::Result<kiwaii::http::ServerResponse>{std::move(response)};
+              } else {
+                return response;
+              }
+            });
+        if (!served.has_value()) {
+          return 0;
+        }
+        return bound_port;
+      });
+      (void)result;
     });
     port = port_future.get();
   }
@@ -262,10 +253,6 @@ struct RunningServer {
     if (c.ok()) {
       c.send_all("GET /__stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     }
-    // Keep the client socket alive until the server thread has exited so the stop
-    // request is delivered, but do not wait for the response: Core::stop() stops
-    // the engine as soon as the handler returns, so the connection may never be
-    // closed and waiting for EOF would just burn the recv timeout.
     thread.join();
     port = 0;
   }

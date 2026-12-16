@@ -1,146 +1,84 @@
 #pragma once
 
-/// Asynchronous DNS resolver built on dojio: queries the nameservers from
-/// /etc/resolv.conf (or an explicit list) over non-blocking UDP, retries on
-/// timeout, and falls back to TCP when a response is truncated. Resolves A,
-/// AAAA, CNAME and TXT records (and returns any other record raw).
+/// Direct-style DNS resolver built on the dojio::effio effect API.
 ///
-/// The resolver is a shared, pimpl ResolverCache: it owns the parsed
-/// configuration and the answer cache, holds no reference to itself and no
-/// engine, and is handed to submit() together with a prepared request and the
-/// engine:
+/// Resolver adds resolv.conf search semantics, retries/timeouts and an answer
+/// cache on top of the transport dns::Client. It is fully direct-style: a
+/// resolve() call suspends the calling fiber through dojio::effio until the
+/// answer is known and returns it by value. There is no callback, no operation
+/// handle and no blocking syscall.
 ///
-///   auto cache = kiwaii::dns::ResolverCache::make();
-///   submit(engine, kiwaii::dns::prepare_dns_request(RecordType::A, "example.com"), cache,
-///          [](dojio::RingEngine&, dojio::Result<std::vector<ResourceRecord>> r, dns::ResolverCache) { ... });
-///
-/// NOT THREAD SAFE: one cache per dojio::RingEngine / thread.
+/// The calling thread must already run inside a dojio::effio fiber (for
+/// example under dojio::effio::run(...)). A Resolver is intended to be owned by
+/// one fiber at a time.
 
 #include <chrono>
 #include <cstdint>
-#include <memory_resource>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <dojio/dojio_memory.hpp>
-#include <dojio/operation_id.hpp>
 #include <dojio/result.hpp>
-#include <dojio/ring_engine.hpp>
 #include <dojio/socket.hpp>
 
-#include <kiwaii/detail/callback.hpp>
+#include <kiwaii/dns/client.hpp>
 #include <kiwaii/dns/message.hpp>
 
 namespace kiwaii::dns {
 
-/// Tunables of a ResolverCache.
-struct ResolverCacheOptions {
-  /// Nameservers to query. Empty means: use the ones from /etc/resolv.conf.
-  std::vector<dojio::Ipv4Endpoint> nameservers;
-  /// Search domains tried for a relative name (appended to the query name).
+/// Tunables of a Resolver.
+struct ResolverOptions {
+  /// Transport client configuration (nameservers, timeout, attempts, ...).
+  /// Empty nameservers means: load /etc/resolv.conf asynchronously; the
+  /// resolv.conf timeout and attempts values then replace the ones in client.
+  ClientOptions client{};
+  /// Search domains tried for a relative name. Empty with empty nameservers
+  /// means: use the ones from /etc/resolv.conf.
   std::vector<std::string> search;
   /// Minimum number of dots a name must contain before it is queried as an
   /// absolute name first; below that threshold the search domains are tried
-  /// first. Caller-controlled (not read from resolv.conf); default 1.
+  /// first. Default 1.
   std::uint32_t ndots = 1;
-  /// Per-attempt timeout (UDP retransmission / TCP exchange).
-  std::chrono::milliseconds timeout{2000};
-  /// Number of attempts per nameserver before moving to the next one.
-  std::uint32_t attempts = 2;
-  /// Set the RD (recursion desired) bit on the queries.
-  bool recursion_desired = true;
-  /// Size of the UDP receive buffer (the EDNS0 / no-EDNS limit).
-  std::uint32_t max_udp_response = 4096;
-  /// Maximum number of cached answers (least-recently-expiring entry evicted).
+  /// Maximum number of cached answers (the soonest-expiring entry is evicted
+  /// when full). 0 disables caching.
   std::uint64_t max_entries = 1024;
-  /// Minimum lifetime of a cached answer; a record with a shorter TTL (or none)
-  /// is still cached for this long.
-  std::chrono::seconds min_ttl{30};
-  /// Upstream resource of the cache's local pool. The pool serves every
-  /// allocation up to 2048 bytes; larger allocations fall through to this
-  /// resource, whose own fallback is the global allocator. It must outlive the
-  /// engine: a pending reactor callback may hold the last reference to the
-  /// cache.
-  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  /// Upper bound applied to the TTL of a cached answer. Zero disables caching.
+  std::chrono::seconds max_ttl{3600};
 };
 
-namespace detail {
-
-/// Type-erased completion of a resolve (dojio::Result<records>).
-using DnsContinuation = kiwaii::detail::Callback<dojio::Result<std::vector<ResourceRecord>>>;
-
-} // namespace detail
-
-/// Shared, pimpl DNS answer cache and resolver configuration.
-///
-/// Copies of a ResolverCache share the same cache; the last one destroys it.
-/// The cache holds no self-reference: submit() drives one independent
-/// per-request state that holds the cache alive while its operations are in
-/// flight.
-class ResolverCache {
+/// Direct-style caching DNS resolver. Move-only.
+class Resolver {
 public:
-  ResolverCache();
-  ResolverCache(const ResolverCache& other);
-  ResolverCache(ResolverCache&& other) noexcept;
-  ResolverCache& operator=(const ResolverCache& other);
-  ResolverCache& operator=(ResolverCache&& other) noexcept;
-  ~ResolverCache();
+  /// Builds a resolver. When ResolverOptions::client.nameservers is empty,
+  /// /etc/resolv.conf is read through dojio::effio file I/O, so this must be
+  /// called from inside a fiber.
+  [[nodiscard]] static dojio::Result<Resolver> create(ResolverOptions options = {});
 
-  /// Builds a cache. When options.nameservers is empty the nameservers, search
-  /// list, timeout and attempts are read from /etc/resolv.conf; only IPv4
-  /// nameservers can be queried (dojio connects over IPv4), so a configuration
-  /// with no usable IPv4 nameserver makes every resolve fail with
-  /// IoError{-ENOENT} (no resolv.conf) or IoError{-ENOTSUP} (no IPv4 server).
-  [[nodiscard]] static ResolverCache make(ResolverCacheOptions options = {});
+  Resolver(Resolver&& other) noexcept;
+  Resolver& operator=(Resolver&& other) noexcept;
+  Resolver(const Resolver&) = delete;
+  Resolver& operator=(const Resolver&) = delete;
+  ~Resolver();
 
-  /// True when the cache is usable (it owns an implementation).
+  /// True when the resolver owns a usable configuration.
   [[nodiscard]] bool valid() const noexcept;
-  /// The options this cache was created with (empty for a default cache).
-  [[nodiscard]] const ResolverCacheOptions& options() const;
 
-  /// Asynchronously resolves name / type through the cache. On a cache hit the
-  /// callback fires before resolve() returns; otherwise it fires once the
-  /// answer (or an error) is known. The callback is invoked as
-  /// callback(RingEngine&, dojio::Result<records>).
-  dojio::OperationId resolve(dojio::RingEngine& engine, std::string_view name, RecordType type,
-                             dojio::BoxPtr<detail::DnsContinuation> callback) const;
+  /// Effective options (including any values loaded from resolv.conf).
+  [[nodiscard]] const ResolverOptions& options() const noexcept;
+
+  /// Resolves name / type, applying the resolv.conf search list and the answer
+  /// cache. Suspends the calling fiber for the duration of the DNS exchange.
+  [[nodiscard]] dojio::Result<std::vector<ResourceRecord>> resolve(std::string_view name, RecordType type);
+
+  /// Resolves a host name to connection endpoints (A first, then AAAA), each
+  /// with the requested port.
+  [[nodiscard]] dojio::Result<std::vector<dojio::IpEndpoint>> lookup_host(std::string_view name, std::uint16_t port);
 
 private:
   struct Impl;
-  explicit ResolverCache(dojio::SharedValue<Impl> impl);
-  dojio::SharedValue<Impl> impl_;
+  explicit Resolver(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
 };
-
-/// Operation resolving one name / record type through a ResolverCache.
-struct DnsRequest {
-  RecordType type = RecordType::A;
-  std::string name;
-  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
-  using result_value = std::vector<ResourceRecord>;
-  using result = dojio::Result<result_value>;
-};
-
-/// Builds a DnsRequest for name / type. resource backs the completion callback.
-[[nodiscard]] DnsRequest prepare_dns_request(RecordType type, std::string_view name,
-                                             std::pmr::memory_resource* resource = std::pmr::get_default_resource());
-
-/// Submits a resolve through cache. The callback is invoked as
-/// callback(RingEngine&, dojio::Result<std::vector<ResourceRecord>>, ResolverCache).
-///
-/// Returns k_invalid_operation_id: a resolve is a sequence of UDP/TCP reactor
-/// operations (and may be a synchronous cache hit), so it is not cancellable as
-/// a single operation id.
-template <class Callback>
-dojio::OperationId submit(dojio::RingEngine& engine, DnsRequest request, ResolverCache cache, Callback callback) {
-  static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, DnsRequest::result, ResolverCache>,
-                "callback must be invocable as callback(RingEngine&, Result<records>, ResolverCache)");
-  auto adapted = kiwaii::detail::make_callback<DnsRequest::result>(
-      request.resource,
-      [callback = std::move(callback), cache](dojio::RingEngine& ring, DnsRequest::result result) mutable {
-        callback(ring, std::move(result), cache);
-      });
-  return cache.resolve(engine, request.name, request.type, std::move(adapted));
-}
 
 } // namespace kiwaii::dns

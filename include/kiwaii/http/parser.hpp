@@ -73,7 +73,7 @@ public:
   enum class Step : std::uint8_t { NeedMore, Complete, Error };
 
   explicit BodyReader(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
-      : body_(resource), line_(resource) {}
+      : resource_(resource), body_(resource), line_(resource) {}
 
   void start(Framing framing, std::uint64_t content_length);
 
@@ -100,6 +100,7 @@ private:
 
   Framing framing_ = Framing::None;
   std::uint64_t remaining_ = 0;
+  std::pmr::memory_resource* resource_ = nullptr;
   std::pmr::string body_;
   CState cstate_ = CState::Size;
   std::pmr::string line_;
@@ -213,7 +214,8 @@ public:
                  std::pmr::memory_resource* scratch_resource = nullptr)
       : max_header_size_(max_header_size), max_body_size_(max_body_size), resource_(resource),
         scratch_resource_(scratch_resource != nullptr ? scratch_resource : resource), response_(resource),
-        body_reader_(resource), line_(resource), head_writer_(scratch_resource_), trailers_writer_(scratch_resource_) {
+        body_reader_(resource), line_(resource), head_writer_(scratch_resource_, 4),
+        trailers_writer_(scratch_resource_, 4) {
     flags_.set(k_head_request, head_request);
   }
 

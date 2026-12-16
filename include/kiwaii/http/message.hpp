@@ -12,6 +12,10 @@
 #include <string>
 #include <string_view>
 
+#include <dojio/dojio_memory.hpp>
+#include <dojio/fd.hpp>
+#include <dojio/result.hpp>
+
 #include <kiwaii/http/headers.hpp>
 
 namespace kiwaii::http {
@@ -170,7 +174,9 @@ struct Request {
   /// True when Transfer-Encoding: chunked is present.
   [[nodiscard]] bool chunked() const;
   /// Keep-alive semantics of this request.
-  [[nodiscard]] bool keep_alive() const { return keep_alive_for(version, header("connection").value_or("")); }
+  [[nodiscard]] bool keep_alive() const {
+    return keep_alive_for(version, header(header_names::connection).value_or(""));
+  }
   /// True when the request carries "Expect: 100-continue".
   [[nodiscard]] bool expect_continue() const;
 };
@@ -192,7 +198,9 @@ struct Response {
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
   /// Keep-alive semantics of this response.
-  [[nodiscard]] bool keep_alive() const { return keep_alive_for(version, header("connection").value_or("")); }
+  [[nodiscard]] bool keep_alive() const {
+    return keep_alive_for(version, header(header_names::connection).value_or(""));
+  }
 };
 
 /// An HTTP request being sent by a client: its header section is built with a
@@ -214,13 +222,47 @@ struct ClientRequest {
   [[nodiscard]] bool expect_continue() const;
 };
 
+/// Pull-based response body source for a server response.
+///
+/// next() is a direct-style call: it may suspend the connection fiber through
+/// dojio::effio (file or network I/O). The returned view stays valid until the
+/// next call to next() or the destruction of the source. Returning std::nullopt
+/// ends the body. A source whose size() is known is framed with Content-Length;
+/// otherwise the server uses chunked transfer encoding.
+class BodySource {
+public:
+  BodySource() = default;
+  BodySource(const BodySource&) = delete;
+  BodySource& operator=(const BodySource&) = delete;
+  virtual ~BodySource() = default;
+
+  /// Produces the next chunk, std::nullopt at end of body, or an error.
+  [[nodiscard]] virtual dojio::Result<std::optional<std::string_view>> next() = 0;
+  /// Total body length when known in advance.
+  [[nodiscard]] virtual std::optional<std::uint64_t> size() const noexcept { return std::nullopt; }
+};
+
 /// An HTTP response being sent by a server: its header section is built with a
-/// HeadersWriter.
+/// HeadersWriter, its body is either an in-memory string, a file descriptor
+/// range (streamed with effio::pread) or a pull-based BodySource.
 struct ServerResponse {
+  /// How the body is produced.
+  enum class BodyKind : std::uint8_t { Memory, File, Stream };
+
   Status status = Status::Ok;
   Version version = Version::Http11;
   HeadersWriter headers;
   std::pmr::string body;
+  BodyKind body_kind = BodyKind::Memory;
+  /// Kind::File: descriptor streamed by the server; ownership is transferred to
+  /// the response (the server closes it after sending or on failure).
+  dojio::FileDescriptor file{-1};
+  /// Kind::File: byte offset in file where the body starts.
+  std::uint64_t file_offset = 0;
+  /// Kind::File: number of bytes to stream.
+  std::uint64_t file_size = 0;
+  /// Kind::Stream: pull-based producer (owned by the response).
+  dojio::BoxPtr<BodySource> stream;
 
   ServerResponse() = default;
   /// Constructs an empty response whose fields are allocated with resource.
@@ -230,16 +272,40 @@ struct ServerResponse {
   static ServerResponse make(Status status, std::string_view body = {},
                              std::string_view content_type = "text/plain; charset=utf-8",
                              std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+  /// Builds a response whose body is streamed from source (Content-Length = size).
+  static ServerResponse from_file(dojio::FileDescriptor source, std::uint64_t size,
+                                  std::string_view content_type = "application/octet-stream", std::uint64_t offset = 0,
+                                  std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+  /// Builds a response whose body is pulled from source (chunked unless source
+  /// reports its size).
+  static ServerResponse stream_response(dojio::BoxPtr<BodySource> source,
+                                        std::string_view content_type = "application/octet-stream",
+                                        std::pmr::memory_resource* resource = std::pmr::get_default_resource());
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
 };
 
+/// Automatic defaults filled by a client engine when the request does not
+/// carry the corresponding field.
+struct ClientRequestDefaults {
+  std::string_view host{};
+  std::string_view user_agent{};
+  bool accept_encoding = false;
+  bool keep_alive = false;
+};
+
 /// Serializes a client request (request-line, header fields, body) to wire
-/// format.
-///
-/// A Content-Length field is added when neither Content-Length nor
-/// Transfer-Encoding is present; with Transfer-Encoding: chunked the body is
-/// sent with chunked framing.
+/// format, filling missing defaults (Host, User-Agent, Accept-Encoding, and
+/// Connection: keep-alive). A Content-Length field is added when neither
+/// Content-Length nor Transfer-Encoding is present; with Transfer-Encoding:
+/// chunked the body is sent with chunked framing.
+[[nodiscard]] std::string serialize_request(const ClientRequest& request, const ClientRequestDefaults& defaults);
+
+/// Appends the wire form of request (with defaults) to out, avoiding a temporary
+/// string on the client hot path.
+void serialize_request_into(std::string& out, const ClientRequest& request, const ClientRequestDefaults& defaults);
+
+/// Serializes a client request without default fields.
 [[nodiscard]] std::string serialize_request(const ClientRequest& request);
 
 /// Current time as an IMF-fixdate (RFC 9110 section 5.6.7), e.g. "Sun, 06 Nov 1994 08:49:37 GMT".

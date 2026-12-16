@@ -10,26 +10,159 @@
 
 ## Summary
 
-`Kiwaii`is a toolkit for Asynchronous Web operations in C++:
+`Kiwaii` is a direct-style asynchronous Web toolkit for C++, built entirely on
+the [`Dojio`](https://github.com/radiostreams/dojio) `effio` effect-handler API
+(the `dojio-effects` branch). The calling thread already runs inside a
+`dojio::effio` fiber: every HTTP/DNS/file operation is an ordinary function that
+suspends the fiber until the asynchronous I/O completes and returns its result
+by value.
+
+There are **no completion callbacks, no operation handles, no
+`std::function` and no blocking I/O** in the kiwaii API or implementation. The
+I/O underneath remains fully asynchronous through `io_uring`.
 
 Kiwaii provides:
 
-- An asynchronous HTTP/1.1 server (pipelining, chunked transfer encoding,
-  multipart) with a fast segment-trie router.
-- An asynchronous HTTP/1.1 client with HTTPS support through OpenSSL.
-- An asynchronous DNS resolver in the spirit of [c-ares](https://c-ares.org/)
-
-
-- Content codings (`gzip` / `deflate`) backed by zlib.
-
-
+- A direct-style HTTP/1.1 server (fiber per connection, pipelining, keep-alive,
+  chunked bodies, streaming file/pull-based bodies, multipart, compression
+  negotiation, strict anti-smuggling parsing, timeouts and size limits) with a
+  fast segment-trie router.
+- A direct-style HTTP/1.1 client (keep-alive pool, explicit pipelined
+  connections, Content-Length/chunked/read-until-close bodies, transparent
+  gzip/deflate decoding, HTTPS with certificate verification, size limits and
+  timeouts).
+- A direct-style DNS transport client (UDP with retries, TCP fallback on
+  truncation, transaction/question validation) and a caching resolver with
+  resolv.conf search semantics.
+- Content codings (`gzip` / `deflate`), TLS sessions over memory BIOs, URL
+  parsing, MIME types and escaping helpers.
 
 ## Requirements
 
 - Linux with `io_uring` (dojio's runtime).
 - A C++20 compiler (gcc or clang).
 - CMake 3.22 or newer, Ninja, pkg-config.
-- zlib and OpenSSL for the content codings and the HTTPS client.
+- The `dojio` `dojio-effects` branch (the flake pins it automatically).
+- zlib and OpenSSL for content codings and HTTPS.
+
+## API
+
+All functions below must be called from inside a `dojio::effio` fiber (for
+example under `dojio::effio::run(...)` or a `dojio::effio::FiberScheduler`).
+
+### HTTP server
+
+```cpp
+#include <dojio/dojio.hpp>
+#include <kiwaii/kiwaii.hpp>
+
+auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [] {
+  auto server = kiwaii::http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(8080));
+  if (!server.has_value()) {
+    return 1;
+  }
+  kiwaii::http::Router router;
+  router.get("/ping", [](const kiwaii::http::Request&) {
+    return kiwaii::http::ServerResponse::make(kiwaii::http::Status::Ok, "pong");
+  });
+  router.get("/users/{{id}}", [](const kiwaii::http::Request&,
+                                 const kiwaii::http::RouteParams& params) {
+    return kiwaii::http::ServerResponse::make(
+        kiwaii::http::Status::Ok, std::string{"user "} + std::string{params.get("id")});
+  });
+  auto served = server->serve(router); // returns on stop() or scope cancellation
+  return served.has_value() ? 0 : 1;
+});
+```
+
+A handler is any callable `Response(const Request&)` or
+`Result<Response>(const Request&)`. Because it runs in a direct-style fiber, it
+may perform file, socket or timer I/O with `dojio::effio` before returning:
+
+```cpp
+server->serve([](const kiwaii::http::Request&) -> dojio::Result<kiwaii::http::ServerResponse> {
+  auto opened = dojio::effio::open("/etc/hostname", O_RDONLY);
+  if (!opened.has_value()) {
+    return kiwaii::http::ServerResponse::make(kiwaii::http::Status::NotFound, "not found\n");
+  }
+  auto info = dojio::effio::fstat(opened->fd);
+  if (!info.has_value()) {
+    return kiwaii::http::ServerResponse::make(kiwaii::http::Status::InternalServerError, "stat error\n");
+  }
+  // The server streams the descriptor and closes it after sending.
+  return kiwaii::http::ServerResponse::from_file(opened->fd, static_cast<std::uint64_t>(info->st_size),
+                                                 "text/plain");
+});
+```
+
+`server.stop()` stops the accept loop and cancels active connection fibers on
+the same scheduler thread. `ServerResponse` bodies are in-memory strings, file
+descriptor ranges (`from_file`), or pull-based `BodySource` objects
+(`stream_response`), with fixed-length or chunked framing.
+
+### HTTP client
+
+```cpp
+auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [] {
+  auto client = kiwaii::http::Client::create();
+  if (!client.has_value()) {
+    return 1;
+  }
+  auto response = client->get("http://127.0.0.1:8080/ping");
+  if (!response.has_value()) {
+    return 1;
+  }
+  return response->body == "pong" ? 0 : 1;
+});
+```
+
+Direct pipelining is available on an explicit connection:
+
+```cpp
+auto client = kiwaii::http::Client::create();
+auto connection = client->open(url);
+std::vector<kiwaii::http::ClientRequest> requests; // filled with GET requests
+auto responses = connection->pipeline(requests);   // one coalesced write, ordered responses
+```
+
+The idle keep-alive pool, DNS resolution, TLS handshake and transparent
+gzip/deflate decoding are handled internally, all in direct style.
+
+### DNS client and resolver
+
+```cpp
+auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [] {
+  auto resolver = kiwaii::dns::Resolver::create(); // reads /etc/resolv.conf with effio when needed
+  if (!resolver.has_value()) {
+    return 1;
+  }
+  auto records = resolver->resolve("example.com", kiwaii::dns::RecordType::A);
+  auto endpoints = resolver->lookup_host("example.com", 443);
+  static_cast<void>(records);
+  static_cast<void>(endpoints);
+  return 0;
+});
+```
+
+`kiwaii::dns::Client` exposes a transport-level query against explicit
+nameservers (UDP with retries and TCP fallback on truncation).
+
+## Security
+
+Defaults are conservative:
+
+- Request/response header and body size limits, including a finite
+  decompressed-response/request cap; connection and output-buffer caps.
+- Header/read/body/write timeouts and a slow-body minimum rate (set to 0
+  explicitly to disable on controlled benchmark peers).
+- Strict HTTP/1.1 parsing: conflicting framing (CL+TE), duplicate conflicting
+  Content-Length, obs-fold, missing/duplicate Host and invalid chunks are
+  rejected; response/request header serialization filters invalid names/values
+  (no CRLF injection/response splitting).
+- DNS responses validate transaction id and echoed question; resolver TTLs are
+  respected (TTL 0 is not cached) with bounded cache size.
+- TLS certificate verification and hostname checking are enabled by default.
+- Filesystem helpers reject path traversal and symlink escapes in the demos.
 
 ## Building
 
@@ -43,11 +176,11 @@ ninja -v
 ```
 
 dojio, fmt, zlib and OpenSSL are resolved through pkg-config, so an installed
-dojio is required. The Nix workflow (`nix develop` or `nix build`) provides it
-automatically; otherwise install dojio from its own repository (for example
-with `nix build .#dojio` there). The test-only dependencies (doctest, nanobench
-and cxxopts) are still fetched with CMake `FetchContent`, and a sibling
-`../dojio` checkout's already fetched sources are reused when present.
+dojio `dojio-effects` build is required. The Nix workflow (`nix develop` or
+`nix build`) provides it automatically; otherwise install dojio from its
+`dojio-effects` branch. The test-only dependencies (doctest, nanobench and
+cxxopts) are fetched with CMake `FetchContent`, and a sibling `../dojio`
+checkout's already fetched sources are reused when present.
 
 ### Tests and benchmarks
 
@@ -56,8 +189,26 @@ ctest --test-dir build-agent -V
 ./build-agent/src/kiwaii_benchmarks
 ```
 
-Tests are written with [doctest](https://github.com/doctest/doctest) and
+Tests are written with [doctest](https://github.com/onqtam/doctest) and
 benchmarks with [nanobench](https://github.com/martinus/nanobench).
+
+### Demos
+
+- `demo_http_ping_pong`: single-core direct-style HTTP/1.1 server with pipelined
+  keep-alive clients. It validates every response and reports wall-clock
+  throughput and throughput per server CPU second. The default configuration
+  exceeds 2 million HTTP ping/pong requests per second on one server core:
+
+```sh
+./build-agent/demo/demo_http_ping_pong
+```
+
+- `demo_http_file_server`: direct-style static file server with streaming file
+  responses and effect-generator directory listings:
+
+```sh
+./build-agent/demo/demo_http_file_server -d . -p 8080
+```
 
 ### Sanitizers
 
@@ -76,11 +227,9 @@ task nix-sanitizer-undefined
 The repository ships a Nix flake (`flake.nix`, `package.nix`, `default.nix`)
 based on the **nixos-25.11** package collection. `dependencies.nix` owns the
 pinned nixpkgs point and `package.nix` only receives dependencies as lambda
-arguments. dojio 0.7.2 (the latest tagged release) is consumed as a pre-built
-dependency from its own upstream flake recipe (`dojio.packages.<system>.dojio`),
-not rebuilt from a source checkout here. The clang-based packages use the
-upstream `dojio-clang` variant, whose non-LTO objects are linkable by clang.
-Neither the flake nor the CI hard-codes a list of `nix shell` packages.
+arguments. The `dojio` flake input follows the `dojio-effects` branch; its
+upstream recipe provides `dojio` and `dojio-clang` packages, consumed as
+pre-built dependencies rather than rebuilt here.
 
 ```sh
 # build the library with the default (gcc) toolchain
@@ -92,11 +241,11 @@ nix build .#kiwaii-asan
 nix build .#kiwaii-ubsan
 
 # development shell: gcc, clang, clang-format, cmake, ninja, zlib, OpenSSL and
-# every FetchContent dependency (exported through FETCHCONTENT_SOURCE_DIR_*)
+# every FetchContent dependency
 nix develop
 ```
 
-From inside the development shell the usual tasks are available:
+From inside the development shell:
 
 ```sh
 task check-format

@@ -60,15 +60,14 @@ void append_allow(const detail::RouteNode& node, std::string& out) {
   }
 }
 
-/// Sends a minimal status response on slot, optionally with an Allow header.
-void send_status(dojio::RingEngine& engine, ResponseWriter slot, Status status, std::string_view body,
-                 std::pmr::memory_resource* resource, std::string_view allow = {}) {
+/// Builds a minimal status response, optionally with an Allow header.
+ServerResponse make_status(Status status, std::string_view body, std::pmr::memory_resource* resource,
+                           std::string_view allow = {}) {
   ServerResponse response = ServerResponse::make(status, body, "text/plain; charset=utf-8", resource);
   if (!allow.empty()) {
-    response.headers.set("allow", allow);
+    response.headers.set(header_names::allow, allow);
   }
-  submit(engine, std::move(slot), prepare_response(std::move(response), resource),
-         [](dojio::RingEngine&, dojio::Result<void>) {});
+  return response;
 }
 
 /// Recursive trie match with backtracking: static children are tried before the
@@ -240,7 +239,7 @@ bool Router::add(Method method, std::string_view pattern, dojio::BoxPtr<detail::
   return true;
 }
 
-void Router::dispatch(dojio::RingEngine& engine, ResponseWriter slot, const Request& request) const {
+dojio::Result<ServerResponse> Router::dispatch(const Request& request) const {
   const std::string_view target = request.target;
   const std::size_t query = target.find('?');
   const std::string_view path = query == std::string_view::npos ? target : target.substr(0, query);
@@ -255,14 +254,12 @@ void Router::dispatch(dojio::RingEngine& engine, ResponseWriter slot, const Requ
   if (node != nullptr) {
     for (const auto& entry : node->handlers) {
       if (entry.first == request.method) {
-        entry.second->call(engine, std::move(slot), request, params);
-        return;
+        return entry.second->call(request, params);
       }
     }
     for (const auto& entry : node->catch_all_handlers) {
       if (entry.first == request.method) {
-        entry.second->call(engine, std::move(slot), request, params);
-        return;
+        return entry.second->call(request, params);
       }
     }
   }
@@ -270,10 +267,9 @@ void Router::dispatch(dojio::RingEngine& engine, ResponseWriter slot, const Requ
   if (const detail::RouteNode* other = any_node(nodes_, &nodes_[0], path, pos)) {
     std::string allow;
     append_allow(*other, allow);
-    send_status(engine, std::move(slot), Status::MethodNotAllowed, "405 method not allowed\n", resource_, allow);
-    return;
+    return make_status(Status::MethodNotAllowed, "405 method not allowed\n", resource_, allow);
   }
-  send_status(engine, std::move(slot), Status::NotFound, "404 not found\n", resource_);
+  return make_status(Status::NotFound, "404 not found\n", resource_);
 }
 
 } // namespace kiwaii::http

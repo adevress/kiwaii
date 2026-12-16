@@ -7,16 +7,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1796743988,
-        "narHash": "sha256-f58DWsNP0ELK52qr60NtE8SG6u3i885KvYxsYNamKlc=",
+        "lastModified": 1797358758,
+        "narHash": "sha256-+mWqpd97qqVurqvOPo7tzSxSA9WAh4oAnlNT0Z3RciM=",
         "owner": "radiostreams",
         "repo": "dojio",
-        "rev": "cf5ba61a2c195e016fb6d1fd002783a3a1f53cd8",
+        "rev": "23e3e79ce8d1165fafe92d609bf297ea2fc018fb",
         "type": "github"
       },
       "original": {
         "owner": "radiostreams",
-        "ref": "v0.7.2",
+        "ref": "dojio-effects",
         "repo": "dojio",
         "type": "github"
       }

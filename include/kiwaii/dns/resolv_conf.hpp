@@ -32,8 +32,9 @@ struct ResolvConf {
 /// Parses the content of a resolv.conf file.
 [[nodiscard]] dojio::Result<ResolvConf> parse_resolv_conf(std::string_view text);
 
-/// Reads and parses a resolv.conf file (default "/etc/resolv.conf"). Fails with
-/// IoError{-ENOENT} when the file cannot be opened.
+/// Reads and parses a resolv.conf file (default "/etc/resolv.conf") through
+/// direct-style dojio::effio file I/O. Must be called from inside a fiber.
+/// Fails with IoError{-ENOENT} when the file cannot be opened.
 [[nodiscard]] dojio::Result<ResolvConf> load_resolv_conf(std::string_view path = "/etc/resolv.conf");
 
 } // namespace kiwaii::dns

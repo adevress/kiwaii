@@ -67,10 +67,10 @@ int main() {
   http::HeadersWriter headers;
   bench.run("headers write set + get + finalize", [&] {
     headers.clear();
-    headers.set("content-type", "text/html; charset=utf-8");
-    headers.set("content-length", "13");
-    headers.set("server", "kiwaii/0.1");
-    const auto value = headers.get("Content-Type");
+    headers.set(http::header_names::content_type, "text/html; charset=utf-8");
+    headers.set(http::header_names::content_length, "13");
+    headers.set(http::header_names::server, "kiwaii/0.1");
+    const auto value = headers.get(http::header_names::content_type);
     ankerl::nanobench::doNotOptimizeAway(value);
     const auto blob = headers.finalize();
     ankerl::nanobench::doNotOptimizeAway(blob->size());
@@ -79,7 +79,7 @@ int main() {
   bench.run("headers read parse + get", [&] {
     auto reader = http::HeadersReader::create("content-type: text/html; charset=utf-8\r\ncontent-length: 13\r\n"
                                               "server: kiwaii/0.1\r\n");
-    const auto value = reader->get("Content-Type");
+    const auto value = reader->get(http::header_names::content_type);
     ankerl::nanobench::doNotOptimizeAway(value);
   });
 

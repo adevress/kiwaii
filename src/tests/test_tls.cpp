@@ -30,7 +30,6 @@
 #include "test_util.hpp"
 
 namespace http = kiwaii::http;
-namespace client = kiwaii::client;
 
 namespace {
 
@@ -174,11 +173,6 @@ struct TestCert {
   }
 };
 
-std::unique_ptr<dojio::RingEngine> make_engine() {
-  return dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 128}),
-                               "test: ring engine");
-}
-
 } // namespace
 
 TEST_CASE("https client: TLS GET against a local server") {
@@ -187,26 +181,21 @@ TEST_CASE("https client: TLS GET against a local server") {
   TlsServer server;
   REQUIRE(server.start(cert.cert_path, cert.key_path));
 
-  auto engine = make_engine();
-  client::SessionCacheOptions options;
-  options.ca_file = cert.cert_path;
-  auto cache = client::HttpSessionCache::make(options);
-
   http::Url url;
   url.scheme = "https";
   url.host = "127.0.0.1";
   url.port = server.port;
   url.target = "/";
 
-  std::optional<dojio::Result<http::Response>> result;
-  submit(*engine, client::prepare_http_request(http::Method::Get, url), cache,
-         [result_ptr = &result, engine_ptr = engine.get()](dojio::RingEngine&, dojio::Result<http::Response> r,
-                                                           client::HttpSessionCache) {
-           *result_ptr = std::move(r);
-           engine_ptr->request_stop();
-         });
-  engine->process(dojio::RingEngine::ProcessMode::Forever);
-
+  const auto result = kiwaii::test::run_fiber([&]() -> dojio::Result<http::Response> {
+    http::ClientOptions options;
+    options.ca_file = cert.cert_path;
+    auto client = http::Client::create(options);
+    if (!client.has_value()) {
+      return tl::unexpected(client.error());
+    }
+    return client->get(url);
+  });
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   CHECK(http::value(result->value().status) == 200);
@@ -220,26 +209,21 @@ TEST_CASE("https client: verify_peer=false accepts a self-signed certificate") {
   TlsServer server;
   REQUIRE(server.start(cert.cert_path, cert.key_path));
 
-  auto engine = make_engine();
-  client::SessionCacheOptions options;
-  options.verify_peer = false; // no CA configured: accept the self-signed cert (curl -k)
-  auto cache = client::HttpSessionCache::make(options);
-
   http::Url url;
   url.scheme = "https";
   url.host = "127.0.0.1";
   url.port = server.port;
   url.target = "/";
 
-  std::optional<dojio::Result<http::Response>> result;
-  submit(*engine, client::prepare_http_request(http::Method::Get, url), cache,
-         [result_ptr = &result, engine_ptr = engine.get()](dojio::RingEngine&, dojio::Result<http::Response> r,
-                                                           client::HttpSessionCache) {
-           *result_ptr = std::move(r);
-           engine_ptr->request_stop();
-         });
-  engine->process(dojio::RingEngine::ProcessMode::Forever);
-
+  const auto result = kiwaii::test::run_fiber([&]() -> dojio::Result<http::Response> {
+    http::ClientOptions options;
+    options.verify_peer = false; // no CA configured: accept the self-signed cert (curl -k)
+    auto client = http::Client::create(options);
+    if (!client.has_value()) {
+      return tl::unexpected(client.error());
+    }
+    return client->get(url);
+  });
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   CHECK(http::value(result->value().status) == 200);
@@ -254,26 +238,21 @@ TEST_CASE("https client: a host name mismatch fails the handshake") {
   TlsServer server;
   REQUIRE(server.start(cert.cert_path, cert.key_path));
 
-  auto engine = make_engine();
-  client::SessionCacheOptions options;
-  options.ca_file = cert.cert_path;
-  auto cache = client::HttpSessionCache::make(options);
-
   http::Url url;
   url.scheme = "https";
   url.host = "127.0.0.1"; // not in the certificate SANs
   url.port = server.port;
   url.target = "/";
 
-  std::optional<dojio::Result<http::Response>> result;
-  submit(*engine, client::prepare_http_request(http::Method::Get, url), cache,
-         [result_ptr = &result, engine_ptr = engine.get()](dojio::RingEngine&, dojio::Result<http::Response> r,
-                                                           client::HttpSessionCache) {
-           *result_ptr = std::move(r);
-           engine_ptr->request_stop();
-         });
-  engine->process(dojio::RingEngine::ProcessMode::Forever);
-
+  const auto result = kiwaii::test::run_fiber([&]() -> dojio::Result<http::Response> {
+    http::ClientOptions options;
+    options.ca_file = cert.cert_path;
+    auto client = http::Client::create(options);
+    if (!client.has_value()) {
+      return tl::unexpected(client.error());
+    }
+    return client->get(url);
+  });
   REQUIRE(result.has_value());
   CHECK_FALSE(result->has_value());
   server.stop();

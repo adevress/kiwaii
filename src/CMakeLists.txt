@@ -72,6 +72,7 @@ kiwaii_add_library(kiwaii
         "kiwaii/dns/name.cpp"
         "kiwaii/dns/message.cpp"
         "kiwaii/dns/resolv_conf.cpp"
+        "kiwaii/dns/client.cpp"
         "kiwaii/dns/resolver.cpp"
 )
 

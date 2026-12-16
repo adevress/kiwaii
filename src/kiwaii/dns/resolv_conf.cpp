@@ -1,15 +1,15 @@
 #include <kiwaii/dns/resolv_conf.hpp>
 
 #include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include <dojio/contracts.hpp>
+#include <dojio/dojio.hpp>
 
 namespace kiwaii::dns {
 
@@ -106,29 +106,35 @@ dojio::Result<ResolvConf> parse_resolv_conf(std::string_view text) {
 }
 
 dojio::Result<ResolvConf> load_resolv_conf(std::string_view path) {
-  // read the whole file with the POSIX C API (no iostreams)
-  const std::int32_t fd = static_cast<std::int32_t>(::open(std::string{path}.c_str(), O_RDONLY | O_CLOEXEC));
-  if (fd < 0) {
+  constexpr std::uint64_t max_config_size = 256 * 1024;
+  auto opened = dojio::effio::open(std::string{path}, O_RDONLY | O_CLOEXEC);
+  if (!opened.has_value()) {
     return tl::unexpected(dojio::IoError{-ENOENT});
   }
-  struct stat info {};
-  if (::fstat(fd, &info) != 0 || info.st_size < 0) {
-    ::close(fd);
-    return tl::unexpected(dojio::IoError{-EIO});
-  }
-  std::string content(static_cast<std::size_t>(info.st_size), '\0');
-  std::uint64_t offset = 0;
-  while (offset < static_cast<std::uint64_t>(content.size())) {
-    const ssize_t n = ::read(fd, content.data() + static_cast<std::ptrdiff_t>(offset),
-                             content.size() - static_cast<std::size_t>(offset));
-    if (n <= 0) {
-      ::close(fd);
-      return tl::unexpected(dojio::IoError{-EIO});
+  const dojio::FileDescriptor fd = opened->fd;
+  std::string content;
+  std::vector<std::byte> chunk(4096);
+  dojio::Result<ResolvConf> result = tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+  for (;;) {
+    chunk.resize(4096);
+    auto read = dojio::effio::read(fd, std::move(chunk));
+    if (!read.has_value()) {
+      result = tl::unexpected(read.error());
+      break;
     }
-    offset += static_cast<std::uint64_t>(n);
+    chunk = std::move(read->buffer);
+    if (read->size == 0) {
+      result = parse_resolv_conf(content);
+      break;
+    }
+    content.append(reinterpret_cast<const char*>(chunk.data()), static_cast<std::size_t>(read->size));
+    if (static_cast<std::uint64_t>(content.size()) > max_config_size) {
+      result = tl::unexpected(dojio::ErrorCode{dojio::IoError{-EFBIG}});
+      break;
+    }
   }
-  ::close(fd);
-  return parse_resolv_conf(content);
+  static_cast<void>(dojio::effio::close(fd));
+  return result;
 }
 
 } // namespace kiwaii::dns

@@ -8,7 +8,6 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,33 +37,34 @@ std::string big_text() {
 }
 
 auto test_handler() {
-  return [](const http::Request& req, http::ServerResponse& res) {
+  return [](const http::Request& req) -> http::ServerResponse {
     const std::string_view path = req.path();
     if (path == "/hello") {
-      res = http::ServerResponse::make(http::Status::Ok, "hello world");
-    } else if (path == "/echo") {
+      return http::ServerResponse::make(http::Status::Ok, "hello world");
+    }
+    if (path == "/echo") {
       const std::string echo =
           std::string{http::to_string(req.method)} + " " + std::string{req.target} + "\n" + std::string{req.body};
-      res = http::ServerResponse::make(http::Status::Ok, echo,
-                                       req.header("content-type").value_or("text/plain; charset=utf-8"));
-    } else if (path == "/big") {
+      return http::ServerResponse::make(http::Status::Ok, echo,
+                                        req.header("content-type").value_or("text/plain; charset=utf-8"));
+    }
+    if (path == "/big") {
       static const std::string body = big_text();
-      res = http::ServerResponse::make(http::Status::Ok, body, "text/plain; charset=utf-8");
-    } else if (path == "/upload" && req.method == http::Method::Post) {
+      return http::ServerResponse::make(http::Status::Ok, body, "text/plain; charset=utf-8");
+    }
+    if (path == "/upload" && req.method == http::Method::Post) {
       auto form = http::parse_multipart_body(req.header("content-type").value_or(""), req.body);
       if (!form.has_value()) {
-        res = http::ServerResponse::make(http::Status::BadRequest, "multipart parse error\n");
-        return;
+        return http::ServerResponse::make(http::Status::BadRequest, "multipart parse error\n");
       }
       std::string report = "parts=" + std::to_string(form->parts.size()) + "\n";
       for (const auto& part : form->parts) {
         report += "name=" + part.name().value_or("?") + " filename=" + part.filename().value_or("-") +
                   " size=" + std::to_string(part.data.size()) + "\n";
       }
-      res = http::ServerResponse::make(http::Status::Ok, std::move(report));
-    } else {
-      res = http::ServerResponse::make(http::Status::NotFound, "nope\n");
+      return http::ServerResponse::make(http::Status::Ok, std::move(report));
     }
+    return http::ServerResponse::make(http::Status::NotFound, "nope\n");
   };
 }
 
@@ -87,6 +87,51 @@ std::string lower(std::string_view s) {
   return out;
 }
 
+std::string stream_payload() {
+  std::string out;
+  out.reserve(300000);
+  for (std::uint64_t i = 0; i < 300000; i += 1) {
+    out.push_back(static_cast<char>('a' + (i % 26)));
+  }
+  return out;
+}
+
+std::int32_t make_payload_file(std::string& path) {
+  path = (std::filesystem::temp_directory_path() / ("kiwaii_stream_" + std::to_string(::getpid()) + ".bin")).string();
+  const std::int32_t fd =
+      static_cast<std::int32_t>(::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, static_cast<mode_t>(0644)));
+  if (fd < 0) {
+    return -1;
+  }
+  const std::string payload = stream_payload();
+  std::uint64_t written = 0;
+  while (written < payload.size()) {
+    const ssize_t n = ::write(fd, payload.data() + written, payload.size() - written); // C API boundary
+    if (n <= 0) {
+      ::close(fd);
+      return -1;
+    }
+    written += static_cast<std::uint64_t>(n);
+  }
+  return fd;
+}
+
+/// Pull-based body source used by the chunked response test.
+class ChunkSource final : public http::BodySource {
+public:
+  [[nodiscard]] dojio::Result<std::optional<std::string_view>> next() override {
+    if (index_ >= 2U) {
+      return std::optional<std::string_view>{std::nullopt};
+    }
+    const std::string_view chunk = index_ == 0U ? std::string_view{"chunk-one\n"} : std::string_view{"chunk-two\n"};
+    index_ += 1;
+    return std::optional<std::string_view>{chunk};
+  }
+
+private:
+  std::uint32_t index_ = 0;
+};
+
 } // namespace
 
 TEST_CASE("server: simple GET over a raw socket") {
@@ -104,6 +149,11 @@ TEST_CASE("server: simple GET over a raw socket") {
   CHECK(l.find("server: kiwaii/0.1\r\n") != std::string::npos);
   CHECK(l.find("date: ") != std::string::npos);
   CHECK(l.find("content-type: text/plain; charset=utf-8\r\n") != std::string::npos);
+  // the fields the server writes itself use the canonical CamelCase spelling
+  CHECK(raw.find("Content-Length: 11\r\n") != std::string::npos);
+  CHECK(raw.find("Content-Type: text/plain; charset=utf-8\r\n") != std::string::npos);
+  CHECK(raw.find("Connection: close\r\n") != std::string::npos);
+  CHECK(raw.find("Server: kiwaii/0.1\r\n") != std::string::npos);
   CHECK(body_of(raw) == "hello world");
 }
 
@@ -115,7 +165,7 @@ TEST_CASE("server: keep-alive serves two requests on one connection") {
   REQUIRE(c.send_all("GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"));
   const std::string first = c.read_http_response();
   CHECK(first.find("HTTP/1.1 200 OK\r\n") == 0);
-  CHECK(lower(first).find("connection:") == std::string::npos); // 1.1 default: no Connection header
+  CHECK(lower(first).find("connection:") == std::string::npos);
   CHECK(body_of(first) == "hello world");
   REQUIRE(c.send_all("GET /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
   const std::string second = c.read_until_eof();
@@ -254,7 +304,7 @@ TEST_CASE("server: gzip/deflate response compression is negotiated") {
 TEST_CASE("server: compressed request body is decoded before the handler") {
   RunningServer srv;
   http::ServerOptions options;
-  options.set_decompress_requests(true); // request decoding is opt-in
+  options.set_decompress_requests(true);
   srv.start(test_handler(), std::move(options));
   RawConn c{srv.port};
   REQUIRE(c.ok());
@@ -272,7 +322,7 @@ TEST_CASE("server: compressed request body is decoded before the handler") {
 
 TEST_CASE("server: compressed request body is not decoded unless opted in") {
   RunningServer srv;
-  srv.start(test_handler()); // default options: decompress_requests == false
+  srv.start(test_handler());
   RawConn c{srv.port};
   REQUIRE(c.ok());
   const std::string payload = "compressed request payload, compressed request payload";
@@ -334,7 +384,7 @@ TEST_CASE("server: protocol errors get the right status and close the connection
 
 TEST_CASE("server: default 64 KiB header limit answers 431 over the limit") {
   RunningServer srv;
-  srv.start(test_handler()); // default options: max_header_size = 64 KiB
+  srv.start(test_handler());
   RawConn c{srv.port};
   REQUIRE(c.ok());
   const std::string req = "GET /hello HTTP/1.1\r\nHost: x\r\nX-Pad: " + std::string(70 * 1024, 'a') + "\r\n\r\n";
@@ -369,20 +419,6 @@ TEST_CASE("server: max_header_size is tunable") {
 TEST_CASE("server: max_body_size answers 413") {
   kiwaii::http::ServerOptions options;
   options.max_body_size = 8;
-  RunningServer srv;
-  srv.start(test_handler(), std::move(options));
-  RawConn c{srv.port};
-  REQUIRE(c.ok());
-  REQUIRE(c.send_all("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"));
-  CHECK(c.read_until_eof().find("HTTP/1.1 413 Content Too Large\r\n") == 0);
-}
-
-TEST_CASE("server: the body_limit policy refuses an oversized route") {
-  kiwaii::http::ServerOptions options;
-  options.body_limit =
-      kiwaii::http::make_body_limit(options.resource, [](std::string_view, std::string_view target) -> std::uint64_t {
-        return target == "/echo" ? 4 : 0;
-      });
   RunningServer srv;
   srv.start(test_handler(), std::move(options));
   RawConn c{srv.port};
@@ -430,9 +466,8 @@ TEST_CASE("server: idle keep-alive connections are closed after the keep-alive t
   const std::string first = c.read_http_response();
   CHECK(first.find("HTTP/1.1 200 OK\r\n") == 0);
   CHECK(body_of(first) == "hello world");
-  // now the connection is idle: the server must close it after ~200 ms
   const std::string rest = c.read_until_eof();
-  CHECK(rest.empty()); // clean EOF, no trailing bytes
+  CHECK(rest.empty());
 }
 
 TEST_CASE("server: HTTP/1.0 closes by default, keep-alive when asked") {
@@ -460,188 +495,53 @@ TEST_CASE("server: HTTP/1.0 closes by default, keep-alive when asked") {
   }
 }
 
-namespace {
-
-/// Deterministic payload for the streamed-response tests.
-std::string stream_payload() {
-  std::string out;
-  out.reserve(300000);
-  for (std::uint64_t i = 0; i < 300000; i += 1) {
-    out.push_back(static_cast<char>('a' + (i % 26)));
-  }
-  return out;
-}
-
-/// Writes stream_payload() to a temporary file and returns its descriptor (or -1).
-std::int32_t make_payload_file(std::string& path) {
-  path = (std::filesystem::temp_directory_path() / ("kiwaii_stream_" + std::to_string(::getpid()) + ".bin")).string();
-  const std::int32_t fd =
-      static_cast<std::int32_t>(::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, static_cast<mode_t>(0644)));
-  if (fd < 0) {
-    return -1;
-  }
-  const std::string payload = stream_payload();
-  std::uint64_t written = 0;
-  while (written < payload.size()) {
-    const ssize_t n = ::write(fd, payload.data() + written, payload.size() - written); // C API boundary
-    if (n <= 0) {
-      ::close(fd);
-      return -1;
-    }
-    written += static_cast<std::uint64_t>(n);
-  }
-  return fd;
-}
-
-/// Minimal operation-API server whose handler streams a file through
-/// prepare_stream_to_body: the server itself reads the descriptor.
-struct StreamServer {
-  struct Holder {
-    using Ptr = dojio::SharedValue<Holder>;
-    std::optional<http::HttpServer> server;
-  };
-
-  std::thread thread;
-  std::uint16_t port = 0;
-  std::string path;
-  std::int32_t source_fd = -1;
-
-  StreamServer() = default;
-  ~StreamServer() { stop(); }
-  StreamServer(const StreamServer&) = delete;
-  StreamServer& operator=(const StreamServer&) = delete;
-
-  void start() {
-    source_fd = make_payload_file(path);
-    REQUIRE(source_fd >= 0);
-    const std::uint64_t size = static_cast<std::uint64_t>(stream_payload().size());
-    auto promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
-    auto future = promise->get_future();
-    thread = std::thread([promise = std::move(promise), fd = source_fd, size]() mutable {
-      // engine is declared before holder so the server (destroyed with holder)
-      // outlives its use of the engine
-      auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
-      if (!engine.has_value()) {
-        promise->set_value(0);
-        return;
-      }
-      auto holder = Holder::Ptr::make_with_allocator(std::pmr::new_delete_resource());
-      holder->server.emplace(**engine, dojio::Ipv4Endpoint::loopback(0));
-      if (!holder->server->start()) {
-        promise->set_value(0);
-        return;
-      }
-      submit(**engine, *holder->server,
-             http::prepare_accept([fd, size](dojio::RingEngine& ring, http::ResponseWriter slot,
-                                             const http::Request& req) {
-               if (req.path() == "/__stop") {
-                 submit(ring, slot, http::prepare_response(http::ServerResponse::make(http::Status::Ok, "bye")),
-                        [](dojio::RingEngine&, dojio::Result<void>) {});
-                 ring.request_stop();
-                 return;
-               }
-               if (req.path() == "/echo") {
-                 submit(ring, slot, http::prepare_response(http::ServerResponse::make(http::Status::Ok, "echo\n")),
-                        [](dojio::RingEngine&, dojio::Result<void>) {});
-                 return;
-               }
-               if (req.path() == "/chunked") {
-                 // no Content-Length -> chunked; two buffers written in sequence
-                 http::ServerResponse head{};
-                 head.status = http::Status::Ok;
-                 head.headers.set("content-type", "text/plain; charset=utf-8");
-                 submit(ring, slot,
-                        http::prepare_response(std::move(head),
-                                               [](dojio::RingEngine& engine, http::BodyStream body) {
-                                                 submit(
-                                                     engine, body, http::prepare_body_write("chunk-one\n"),
-                                                     [body](dojio::RingEngine& engine2, dojio::Result<void>) mutable {
-                                                       submit(engine2, body, http::prepare_body_write("chunk-two\n"),
-                                                              [](dojio::RingEngine&, dojio::Result<void>) {});
-                                                     });
-                                               }),
-                        [](dojio::RingEngine&, dojio::Result<void>) {});
-                 return;
-               }
-               // /short announces more bytes than the file holds (truncated stream)
-               const std::uint64_t announced = req.path() == "/short" ? size + 1000 : size;
-               http::ServerResponse head{};
-               head.status = http::Status::Ok;
-               head.headers.set("content-type", "text/plain; charset=utf-8");
-               head.headers.set("content-length", std::to_string(announced));
-               submit(ring, slot,
-                      http::prepare_response(std::move(head),
-                                             [fd, announced](dojio::RingEngine& engine, http::BodyStream body) {
-                                               submit(engine, body,
-                                                      http::prepare_body_file(dojio::FileDescriptor{fd}, announced, 0),
-                                                      [](dojio::RingEngine&, dojio::Result<void>) {});
-                                             }),
-                      [](dojio::RingEngine&, dojio::Result<void>) {});
-             }),
-             [](dojio::RingEngine&, dojio::Result<void>) {});
-      promise->set_value(holder->server->port());
-      (**engine).process(dojio::RingEngine::ProcessMode::Forever);
-    });
-    port = future.get();
-  }
-
-  void stop() {
-    if (thread.joinable()) {
-      RawConn c{port};
-      if (c.ok()) {
-        c.send_all("GET /__stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-      }
-      thread.join();
-      port = 0;
-    }
-    if (source_fd >= 0) {
-      ::close(source_fd); // C API boundary
-      source_fd = -1;
-    }
-    if (!path.empty()) {
-      std::error_code error;
-      std::filesystem::remove(path, error);
-      path.clear();
-    }
-  }
-};
-
-} // namespace
-
 TEST_CASE("server: streamed response is delivered in full with the announced length") {
-  StreamServer srv;
-  srv.start();
+  std::string path;
+  const std::int32_t source_fd = make_payload_file(path);
+  REQUIRE(source_fd >= 0);
+  const std::uint64_t size = static_cast<std::uint64_t>(stream_payload().size());
+  RunningServer srv;
+  srv.start([source_fd, size](const http::Request& req) -> http::ServerResponse {
+    if (req.path() == "/echo") {
+      return http::ServerResponse::make(http::Status::Ok, "echo\n");
+    }
+    const std::uint64_t announced = req.path() == "/short" ? size + 1000 : size;
+    const std::int32_t copy = static_cast<std::int32_t>(::dup(source_fd));
+    return http::ServerResponse::from_file(dojio::FileDescriptor{copy}, announced, "text/plain; charset=utf-8");
+  });
   REQUIRE(srv.port != 0);
-  const std::string payload = stream_payload();
-  RawConn c{srv.port};
-  REQUIRE(c.ok());
-  REQUIRE(c.send_all("GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
-  const std::string raw = c.read_until_eof();
-  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
-  CHECK(lower(raw).find("content-length: " + std::to_string(payload.size()) + "\r\n") != std::string::npos);
-  CHECK(body_of(raw) == payload);
-}
 
-TEST_CASE("server: a truncated streamed body closes the connection without a later pipelined response") {
-  StreamServer srv;
-  srv.start();
-  REQUIRE(srv.port != 0);
-  RawConn c{srv.port};
-  REQUIRE(c.ok());
-  // the first request announces more bytes than the file holds; the second is
-  // pipelined behind it and must never be written (framing desync otherwise)
-  REQUIRE(c.send_all("GET /short HTTP/1.1\r\nHost: x\r\n\r\n"
-                     "GET /echo HTTP/1.1\r\nHost: x\r\n\r\n"));
-  const std::string raw = c.read_until_eof();
-  CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
-  CHECK(lower(raw).find("content-length: ") != std::string::npos);
-  CHECK(raw.find("echo\n") == std::string::npos);
+  SUBCASE("full file") {
+    const std::string payload = stream_payload();
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+    const std::string raw = c.read_until_eof();
+    CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(lower(raw).find("content-length: " + std::to_string(payload.size()) + "\r\n") != std::string::npos);
+    CHECK(body_of(raw) == payload);
+  }
+  SUBCASE("truncated stream closes before a pipelined response") {
+    RawConn c{srv.port};
+    REQUIRE(c.ok());
+    REQUIRE(c.send_all("GET /short HTTP/1.1\r\nHost: x\r\n\r\n"
+                       "GET /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+    const std::string raw = c.read_until_eof();
+    CHECK(raw.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(lower(raw).find("content-length: ") != std::string::npos);
+    CHECK(raw.find("echo\n") == std::string::npos);
+  }
+  ::close(source_fd);
+  std::error_code error;
+  std::filesystem::remove(path, error);
 }
 
 TEST_CASE("server: a produced body is chunked when no Content-Length is set") {
-  StreamServer srv;
-  srv.start();
-  REQUIRE(srv.port != 0);
+  RunningServer srv;
+  srv.start([](const http::Request&) -> http::ServerResponse {
+    auto source = dojio::BoxPtr<ChunkSource>::make();
+    return http::ServerResponse::stream_response(std::move(source), "text/plain; charset=utf-8");
+  });
   RawConn c{srv.port};
   REQUIRE(c.ok());
   REQUIRE(c.send_all("GET /chunked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
@@ -651,5 +551,88 @@ TEST_CASE("server: a produced body is chunked when no Content-Length is set") {
   CHECK(lower(raw).find("content-length:") == std::string::npos);
   CHECK(raw.find("chunk-one\n") != std::string::npos);
   CHECK(raw.find("chunk-two\n") != std::string::npos);
-  CHECK(raw.find("0\r\n\r\n") != std::string::npos); // chunked terminator
+  CHECK(raw.find("0\r\n\r\n") != std::string::npos);
+}
+
+TEST_CASE("server: header injection in a handler response is dropped") {
+  RunningServer srv;
+  srv.start([](const http::Request&) -> http::ServerResponse {
+    auto response = http::ServerResponse::make(http::Status::Ok, "ok");
+    response.headers.set("x-bad", "value\r\ninjected: 1");
+    response.headers.set("x-good", "yes");
+    return response;
+  });
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+  const std::string raw = c.read_until_eof();
+  CHECK(raw.find("injected:") == std::string::npos);
+  CHECK(lower(raw).find("x-good: yes\r\n") != std::string::npos);
+}
+
+TEST_CASE("server: stop cancels an in-flight suspended handler") {
+  RunningServer srv;
+  srv.start([](const http::Request&) -> dojio::Result<http::ServerResponse> {
+    auto slept = dojio::effio::sleep(std::chrono::seconds{5});
+    if (!slept.has_value()) {
+      return tl::unexpected(slept.error());
+    }
+    return http::ServerResponse::make(http::Status::Ok, "done");
+  });
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"));
+  const auto start = std::chrono::steady_clock::now();
+  srv.stop();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(elapsed < std::chrono::seconds{2});
+}
+
+TEST_CASE("server: error responses have a properly framed head with Content-Length and Connection: close") {
+  RunningServer srv;
+  srv.start(test_handler());
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  REQUIRE(c.send_all("GARBAGE\r\n\r\n"));
+  const std::string raw = c.read_until_eof();
+  const auto head_end = raw.find("\r\n\r\n");
+  REQUIRE(head_end != std::string::npos);
+  const std::string head = raw.substr(0, head_end);
+  CHECK(head.find("HTTP/1.1 400 Bad Request\r\n") == 0);
+  CHECK(lower(head).find("content-type: text/plain; charset=utf-8\r\n") != std::string::npos);
+  CHECK(lower(head).find("content-length: ") != std::string::npos);
+  CHECK(lower(head).find("connection: close") != std::string::npos);
+  const std::string body = raw.substr(head_end + 4);
+  const auto cl_pos = lower(head).find("content-length: ");
+  const std::uint64_t declared =
+      std::strtoull(head.c_str() + cl_pos + std::string{"content-length: "}.size(), nullptr, 10);
+  CHECK(body.size() == declared);
+  CHECK(body.find("malformed request-line") != std::string::npos);
+}
+
+TEST_CASE("server: pipelined requests keep intact headers across arena reuse") {
+  RunningServer srv;
+  srv.start([](const http::Request& req) {
+    const std::string value{req.header("x-test").value_or("missing")};
+    return http::ServerResponse::make(http::Status::Ok, value);
+  });
+  RawConn c{srv.port};
+  REQUIRE(c.ok());
+  std::string requests;
+  for (int i = 0; i < 32; i += 1) {
+    requests += "GET /echo HTTP/1.1\r\nHost: host-" + std::to_string(i) + "\r\nX-Test: long-header-value-" +
+                std::to_string(i) + "\r\n\r\n";
+  }
+  requests += "GET /echo HTTP/1.1\r\nHost: last-host\r\nX-Test: long-header-value-last\r\nConnection: close\r\n\r\n";
+  REQUIRE(c.send_all(requests));
+  const std::string raw = c.read_until_eof();
+  std::uint64_t pos = 0;
+  for (int i = 0; i < 32; i += 1) {
+    const auto found = raw.find("long-header-value-" + std::to_string(i), pos);
+    REQUIRE(found != std::string::npos);
+    pos = found + 1;
+  }
+  const auto last = raw.find("long-header-value-last", pos);
+  REQUIRE(last != std::string::npos);
+  CHECK(raw.find("missing") == std::string::npos);
 }

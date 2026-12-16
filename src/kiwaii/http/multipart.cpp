@@ -88,7 +88,7 @@ namespace {
 /// Extracts a parameter from a Content-Disposition value (returned by value:
 /// the parsed parameters are local to this call).
 [[nodiscard]] std::optional<std::string> disposition_param(const HeadersReader& headers, std::string_view param) {
-  const auto cd = headers.get("content-disposition");
+  const auto cd = headers.get(header_names::content_disposition);
   if (!cd.has_value()) {
     return std::nullopt;
   }
@@ -126,7 +126,7 @@ std::optional<std::string> MultipartPart::name() const { return disposition_para
 
 std::optional<std::string> MultipartPart::filename() const { return disposition_param(headers, "filename"); }
 
-std::optional<std::string_view> MultipartPart::content_type() const { return headers.get("content-type"); }
+std::optional<std::string_view> MultipartPart::content_type() const { return headers.get(header_names::content_type); }
 
 const MultipartPart* MultipartForm::find(std::string_view name) const {
   for (const auto& part : parts) {
@@ -264,9 +264,9 @@ MultipartPart make_multipart_part(std::string_view name, std::string_view filena
     disposition += filename;
     disposition += '"';
   }
-  writer.set("content-disposition", disposition);
+  writer.set(header_names::content_disposition, disposition);
   if (!content_type.empty()) {
-    writer.set("content-type", content_type);
+    writer.set(header_names::content_type, content_type);
   }
   MultipartPart part;
   auto blob = writer.finalize();
@@ -287,7 +287,9 @@ std::string build_multipart_body(std::string_view boundary, const std::vector<Mu
   const std::string delimiter = "--" + std::string{boundary};
   for (const auto& part : parts) {
     out += delimiter;
-    out += "\r\ncontent-disposition: form-data";
+    out += "\r\n";
+    out += header_names::content_disposition;
+    out += ": form-data";
     const auto name = part.name();
     if (name.has_value()) {
       out += "; name=\"";
@@ -303,13 +305,15 @@ std::string build_multipart_body(std::string_view boundary, const std::vector<Mu
     out += "\r\n";
     const auto ct = part.content_type();
     if (ct.has_value() && is_valid_header_value(*ct)) {
-      out += "content-type: ";
+      out += header_names::content_type;
+      out += ": ";
       out += *ct;
       out += "\r\n";
     }
     // keep any other explicitly set headers, never emitting an invalid field
     for (const auto& [hname, hvalue] : part.headers) {
-      if (header_name_equals(hname, "content-disposition") || header_name_equals(hname, "content-type")) {
+      if (header_name_equals(hname, header_names::content_disposition) ||
+          header_name_equals(hname, header_names::content_type)) {
         continue;
       }
       if (!is_valid_header_name(hname) || !is_valid_header_value(hvalue)) {

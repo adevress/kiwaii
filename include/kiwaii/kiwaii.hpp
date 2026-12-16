@@ -1,8 +1,8 @@
 #pragma once
 
-/// Umbrella header of the kiwaii library: an asynchronous HTTP/1.1 server and
-/// client and an asynchronous DNS resolver, built entirely on dojio (io_uring,
-/// non-blocking I/O only).
+/// Umbrella header of the kiwaii library: a direct-style asynchronous HTTP/1.1
+/// server and client and a direct-style DNS client/resolver, built entirely on
+/// dojio::effio (effect handlers over io_uring, no callbacks, no blocking I/O).
 
 #include <kiwaii/dns/dns.hpp>
 #include <kiwaii/http/client.hpp>

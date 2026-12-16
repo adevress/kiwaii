@@ -2,6 +2,7 @@
 
 #include <kiwaii/http/headers.hpp>
 
+#include <array>
 #include <cstdint>
 #include <memory_resource>
 #include <string>
@@ -12,6 +13,37 @@
 using kiwaii::http::header_name_equals;
 using kiwaii::http::HeadersReader;
 using kiwaii::http::HeadersWriter;
+using kiwaii::http::is_valid_header_name;
+using kiwaii::http::header_names::accept;
+using kiwaii::http::header_names::access_control_allow_origin;
+using kiwaii::http::header_names::age;
+using kiwaii::http::header_names::allow;
+using kiwaii::http::header_names::authorization;
+using kiwaii::http::header_names::cache_control;
+using kiwaii::http::header_names::connection;
+using kiwaii::http::header_names::content_disposition;
+using kiwaii::http::header_names::content_encoding;
+using kiwaii::http::header_names::content_length;
+using kiwaii::http::header_names::content_type;
+using kiwaii::http::header_names::cookie;
+using kiwaii::http::header_names::date;
+using kiwaii::http::header_names::etag;
+using kiwaii::http::header_names::expect;
+using kiwaii::http::header_names::host;
+using kiwaii::http::header_names::location;
+using kiwaii::http::header_names::origin;
+using kiwaii::http::header_names::range;
+using kiwaii::http::header_names::referer;
+using kiwaii::http::header_names::sec_websocket_accept;
+using kiwaii::http::header_names::server;
+using kiwaii::http::header_names::set_cookie;
+using kiwaii::http::header_names::te;
+using kiwaii::http::header_names::transfer_encoding;
+using kiwaii::http::header_names::user_agent;
+using kiwaii::http::header_names::vary;
+using kiwaii::http::header_names::www_authenticate;
+using kiwaii::http::header_names::x_content_type_options;
+using kiwaii::http::header_names::x_forwarded_for;
 
 // HeadersWriter owns its fields: it is movable but deliberately not copyable.
 static_assert(std::is_move_constructible_v<HeadersWriter>);
@@ -19,6 +51,101 @@ static_assert(std::is_move_assignable_v<HeadersWriter>);
 static_assert(std::is_nothrow_move_constructible_v<HeadersWriter>);
 static_assert(!std::is_copy_constructible_v<HeadersWriter>);
 static_assert(!std::is_copy_assignable_v<HeadersWriter>);
+
+// The well-known field names are constexpr views: usable in a constant
+// expression, with the registered capitalisation (acronyms included).
+static_assert(content_type == "Content-Type");
+static_assert(transfer_encoding == "Transfer-Encoding");
+static_assert(user_agent == "User-Agent");
+static_assert(set_cookie == "Set-Cookie");
+static_assert(etag == "ETag");
+static_assert(te == "TE");
+static_assert(www_authenticate == "WWW-Authenticate");
+static_assert(access_control_allow_origin == "Access-Control-Allow-Origin");
+static_assert(sec_websocket_accept == "Sec-WebSocket-Accept");
+static_assert(x_forwarded_for == "X-Forwarded-For");
+
+namespace {
+
+/// True when name is a hyphen-separated list of words that each start with an
+/// upper-case letter: the canonical CamelCase spelling of a field name.
+[[nodiscard]] bool is_camel_case(std::string_view name) {
+  bool start_of_word = true;
+  for (const char c : name) {
+    if (c == '-') {
+      if (start_of_word) {
+        return false;
+      }
+      start_of_word = true;
+      continue;
+    }
+    const bool is_upper = c >= 'A' && c <= 'Z';
+    const bool is_lower = c >= 'a' && c <= 'z';
+    const bool is_digit = c >= '0' && c <= '9';
+    if ((!is_upper && !is_lower && !is_digit) || (start_of_word && !is_upper)) {
+      return false;
+    }
+    start_of_word = false;
+  }
+  return !name.empty() && !start_of_word;
+}
+
+} // namespace
+
+TEST_CASE("header names: every well-known field is a valid CamelCase name") {
+  const std::array<std::string_view, 30> names = {
+      accept,
+      access_control_allow_origin,
+      age,
+      allow,
+      authorization,
+      cache_control,
+      connection,
+      content_disposition,
+      content_encoding,
+      content_length,
+      content_type,
+      cookie,
+      date,
+      etag,
+      expect,
+      host,
+      location,
+      origin,
+      range,
+      referer,
+      sec_websocket_accept,
+      server,
+      set_cookie,
+      te,
+      transfer_encoding,
+      user_agent,
+      vary,
+      www_authenticate,
+      x_content_type_options,
+      x_forwarded_for,
+  };
+  for (const std::string_view name : names) {
+    const std::string shown{name};
+    CAPTURE(shown);
+    CHECK(is_valid_header_name(name));
+    CHECK(is_camel_case(name));
+  }
+}
+
+TEST_CASE("header names: constants drive the writer and the reader") {
+  HeadersWriter h;
+  h.set(content_type, "text/html");
+  h.append(set_cookie, "a=1");
+  auto blob = h.finalize();
+  REQUIRE(blob.has_value());
+  CHECK(*blob == "Content-Type: text/html\r\nSet-Cookie: a=1\r\n");
+  auto reader = HeadersReader::create(*blob, std::pmr::get_default_resource());
+  REQUIRE(reader.has_value());
+  CHECK(*reader->get(content_type) == "text/html");
+  CHECK(*reader->get("content-type") == "text/html"); // the lookup stays case-insensitive
+  CHECK(reader->contains(set_cookie));
+}
 
 // ---------------------------------------------------------------- HeadersWriter
 

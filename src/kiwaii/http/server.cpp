@@ -2,40 +2,47 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
-#include <exception>
+#include <ctime>
 #include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include <fmt/format.h>
+#include <dojio/dojio.hpp>
 
 #include <kiwaii/http/compression.hpp>
 #include <kiwaii/http/parser.hpp>
 #include <kiwaii/http/url.hpp>
 
-#include "socket_internal.hpp"
+#include "../net_io.hpp"
 
 namespace kiwaii::http {
 
 namespace {
 
-/// Appends "accept-encoding" to a Vary header (creating it when absent), without duplicating it.
+/// Appends Accept-Encoding to a Vary header (creating it when absent), without duplicating it.
 void add_vary_accept_encoding(HeadersWriter& headers) {
-  const auto vary = headers.get("vary");
+  const auto vary = headers.get(header_names::vary);
   if (!vary.has_value()) {
-    headers.set("vary", "accept-encoding");
+    headers.set(header_names::vary, header_names::accept_encoding);
     return;
   }
   std::string merged{*vary};
@@ -53,7 +60,7 @@ void add_vary_accept_encoding(HeadersWriter& headers) {
     while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) {
       token.remove_suffix(1);
     }
-    if (header_name_equals(token, "accept-encoding")) {
+    if (header_name_equals(token, header_names::accept_encoding)) {
       found = true;
       break;
     }
@@ -63,18 +70,13 @@ void add_vary_accept_encoding(HeadersWriter& headers) {
     start = static_cast<std::uint64_t>(comma) + 1;
   }
   if (!found) {
-    merged += ", accept-encoding";
-    headers.set("vary", std::move(merged));
+    merged += ", ";
+    merged += header_names::accept_encoding;
+    headers.set(header_names::vary, std::move(merged));
   }
 }
 
-/// Byte view of a registered read buffer (const char so it can feed the parser).
-std::string_view buffer_view(const dojio::RegisteredBuffer& buffer) {
-  return std::string_view{reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(buffer.size())};
-}
-
-/// Appends the decimal representation of value to out (hot path: no fmt, no
-/// format-string parsing, no allocation).
+/// Appends the decimal representation of value to out (hot path: no fmt).
 void append_uint(std::string& out, std::uint64_t value) {
   char buf[20];
   const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
@@ -89,1394 +91,856 @@ std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
   return std::string_view{buf, static_cast<std::size_t>(end - buf)};
 }
 
+/// Appends one chunk in chunked transfer encoding to out.
+void frame_chunk(std::string& out, std::string_view data) {
+  char header[20];
+  const auto [end, ec] = std::to_chars(header, header + sizeof(header), data.size(), 16);
+  (void)ec;
+  out.append(header, static_cast<std::size_t>(end - header));
+  out += "\r\n";
+  out.append(data.data(), data.size());
+  out += "\r\n";
+}
+
+void set_tcp_nodelay(std::int32_t fd) {
+  const std::int32_t one = 1;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
+}
+
+[[nodiscard]] bool is_io_timeout(const dojio::ErrorCode& error) {
+  return std::holds_alternative<dojio::IoError>(error) && std::get<dojio::IoError>(error).value == -ETIMEDOUT;
+}
+
 } // namespace
 
-namespace detail {
+/// Server implementation state shared by the accept loop and connection fibers.
+struct HttpServer::Impl {
+  dojio::FileDescriptor fd{-1};
+  dojio::IpEndpoint endpoint{};
+  ServerOptions options;
+  std::uint16_t bound_port = 0;
+  std::string date_cache;
+  std::time_t date_time = 0;
+  bool stop_requested = false;
+  std::unique_ptr<dojio::effio::Promise<void>> stop_signal;
+  std::uint32_t active_connections = 0;
 
-/// Constructs a ResponseWriter / BodyStream from the server internals (friends).
-struct ServerAccess {
-  static ResponseWriter make(dojio::SharedValue<ServerConnState> state, std::uint64_t generation) {
-    return ResponseWriter{std::move(state), generation};
+  [[nodiscard]] std::string_view current_date() {
+    const std::time_t now = std::time(nullptr);
+    if (now != date_time || date_cache.empty()) {
+      date_time = now;
+      date_cache = http_date_now();
+    }
+    return date_cache;
   }
-  static BodyStream make_body(dojio::SharedValue<ServerConnState> state, std::uint64_t generation) {
-    return BodyStream{std::move(state), generation};
+
+  [[nodiscard]] std::string_view safe_server_name() const noexcept {
+    if (options.server_name.empty()) {
+      return {};
+    }
+    if (is_valid_header_value(options.server_name)) {
+      return options.server_name;
+    }
+    return "kiwaii/0.1";
   }
 };
 
-} // namespace detail
+/// Direct-style connection handler running on its own fiber.
+struct ServerConnection {
+  ServerConnection(HttpServer::Impl& server, dojio::FileDescriptor fd, detail::RequestHandlerBase& handler)
+      : server_(server), fd_(fd), handler_(handler),
+        arena_(arena_storage_.data(), arena_storage_.size(), server.options.resource),
+        parser_(server.options.max_header_size, server.options.max_body_size, &arena_, &arena_),
+        rx_(server.options.read_buffer_size),
+        stream_chunk_size_(server.options.stream_chunk_size != 0 ? server.options.stream_chunk_size : 256 * 1024) {}
 
-/// Server internals: the accept loop, the registered memory pool and the live
-/// connections. Held through a dojio::SharedValue so that every reactor callback
-/// captures the server by value (dojio rules #1 and #2) instead of a bare
-/// `this` / std::shared_ptr.
-struct HttpServer::Core {
-  /// Shared owner of a Core, captured by the accept callback.
-  using Ptr = dojio::SharedValue<Core>;
+  void run();
 
-  Core(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, dojio::BoxPtr<detail::RequestHandlerBase> handler,
-       ServerOptions options)
-      : reactor_(reactor), endpoint_(endpoint), handler_(std::move(handler)), options_(std::move(options)) {}
-
-  /// Tears the server down: cancels the accept, shuts every connection down and
-  /// drains the engine so no borrowed pool buffer is still held. Defined after
-  /// ServerConnState (it needs the complete type).
-  ~Core();
-
-  /// Creates the listening socket and asynchronously binds + listens + creates
-  /// the registered memory pool. callback fires once with the outcome.
-  dojio::OperationId start_async(const Ptr& self, dojio::BoxPtr<detail::ServerCallback> callback) {
-    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
-                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
-    if (!sock.has_value()) {
-      if (callback) {
-        (*callback)(reactor_, tl::unexpected(sock.error()));
-      }
-      return dojio::k_invalid_operation_id;
-    }
-    listen_fd_ = *sock;
-    const std::int32_t lfd = listen_fd_.value();
-    const std::int32_t one = 1;
-    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
-    if (options_.reuse_port()) {
-      ::setsockopt(lfd, SOL_SOCKET, SO_REUSEPORT, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
-    }
-    detail::set_tcp_nodelay(lfd, options_.tcp_nodelay()); // inherited by accepted sockets
-    start_completion_ = std::move(callback);
-    return reactor_.submit(
-        dojio::bind(listen_fd_, endpoint_),
-        [self](dojio::RingEngine&, dojio::Result<dojio::BindResult> r) { self->on_bind(self, std::move(r)); });
-  }
-
-  void on_bind(const Ptr& self, dojio::Result<dojio::BindResult> r) {
-    if (!r.has_value()) {
-      fmt::print(stderr, "kiwaii server: bind {}:{} failed\n", ipv4_to_string(endpoint_.address), endpoint_.port);
-      fail_start(r.error());
-      return;
-    }
-    sockaddr_in bound_addr{};
-    socklen_t bound_len = static_cast<socklen_t>(sizeof(bound_addr));
-    if (::getsockname(listen_fd_.value(), reinterpret_cast<sockaddr*>(&bound_addr), &bound_len) == 0) {
-      port_ = static_cast<std::uint16_t>(ntohs(bound_addr.sin_port)); // C API boundary
-    }
-    reactor_.submit(
-        dojio::listen(listen_fd_, options_.backlog),
-        [self](dojio::RingEngine&, dojio::Result<dojio::ListenResult> lr) { self->on_listen(self, std::move(lr)); });
-  }
-
-  void on_listen(const Ptr& self, dojio::Result<dojio::ListenResult> r) {
-    (void)self;
-    if (!r.has_value()) {
-      fmt::print(stderr, "kiwaii server: listen on port {}: failed\n", port_);
-      fail_start(r.error());
-      return;
-    }
-    // one registered chunk per concurrent connection, borrowed for the lifetime of
-    // the connection and used as the request parsing buffer
-    auto pool =
-        dojio::RegisteredMemoryPool::create(reactor_.ring(), options_.read_buffer_size, options_.max_connections);
-    if (!pool.has_value()) {
-      fmt::print(stderr, "kiwaii server: memory pool: {}\n", pool.error().message);
-      fail_start(dojio::ErrorCode{dojio::IoError{-ENOMEM}});
-      return;
-    }
-    pool_.emplace(std::move(*pool));
-    auto cb = std::move(start_completion_);
-    if (cb) {
-      (*cb)(reactor_, dojio::Result<void>{});
+  void close_if_open() {
+    if (fd_) {
+      kiwaii::detail::close_fd(fd_);
+      fd_ = dojio::FileDescriptor{-1};
     }
   }
 
-  void fail_start(dojio::ErrorCode error) {
-    if (listen_fd_) {
-      ::close(listen_fd_.value()); // C API boundary
-      listen_fd_ = dojio::FileDescriptor{-1};
+private:
+  [[nodiscard]] bool write(std::string_view data) {
+    if (dojio::effio::check_cancelled()) {
+      return false;
     }
-    auto cb = std::move(start_completion_);
-    if (cb) {
-      (*cb)(reactor_, tl::unexpected(error));
-    }
+    return kiwaii::detail::send_all(fd_, data, server_.options.write_timeout).has_value();
   }
 
-  /// Installs handler and arms the accept loop. completion fires when the loop
-  /// stops (on shutdown) or fails.
-  dojio::OperationId accept(const Ptr& self, dojio::BoxPtr<detail::RequestHandlerBase> handler,
-                            dojio::BoxPtr<detail::ServerCallback> completion) {
-    handler_ = std::move(handler);
-    accept_completion_ = std::move(completion);
-    if (!pool_.has_value() || !listen_fd_) {
-      if (accept_completion_) {
-        auto cb = std::move(accept_completion_);
-        (*cb)(reactor_, tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}}));
-      }
-      return dojio::k_invalid_operation_id;
-    }
-    return arm_accept(self);
+  [[nodiscard]] bool flush_out();
+
+  void send_error(ParseError error, bool& close_after);
+  bool handle_request(Request& request, bool& close_after);
+  bool send_response(const Request& request, ServerResponse& response, bool& close_after);
+  bool stream_file_response(const Request& request, ServerResponse& response, bool& close_after);
+  bool stream_source_response(const Request& request, ServerResponse& response, bool& close_after);
+
+  void serialize_memory_response(const Request& request, ServerResponse& response, std::string& out, bool& close_after);
+  void serialize_head_only(const Request& request, ServerResponse& response, std::string& out, bool chunked,
+                           std::optional<std::uint64_t> content_length);
+  [[nodiscard]] bool decompress_request(Request& request, bool& close_after);
+
+  /// Receives more bytes into rx_. Returns 1 on data, 0 on EOF, -1 on timeout/error.
+  int recv_more(std::string& input, std::chrono::milliseconds timeout);
+
+  HttpServer::Impl& server_;
+  dojio::FileDescriptor fd_;
+  detail::RequestHandlerBase& handler_;
+  std::array<std::byte, 16 * 1024> arena_storage_{};
+  std::pmr::monotonic_buffer_resource arena_;
+  RequestParser parser_;
+  kiwaii::detail::IoBuffer rx_;
+  std::string out_;
+  std::vector<std::byte> stream_buffer_;
+  std::uint64_t stream_chunk_size_ = 0;
+};
+
+bool ServerConnection::flush_out() {
+  if (out_.empty()) {
+    return true;
   }
-
-  void stop() {
-    stopping_ = true;
-    reactor_.request_stop();
+  if (!write(out_)) {
+    out_.clear();
+    return false;
   }
+  out_.clear();
+  return true;
+}
 
-  dojio::OperationId arm_accept(const Ptr& self) {
-    if (stopping_) {
-      return dojio::k_invalid_operation_id;
-    }
-    accept_op_id_ = reactor_.submit(
-        dojio::accept(listen_fd_, static_cast<std::int32_t>(SOCK_NONBLOCK | SOCK_CLOEXEC)),
-        [self](dojio::RingEngine&, dojio::Result<dojio::AcceptResult> r) { self->on_accept(self, std::move(r)); });
-    return accept_op_id_;
+void ServerConnection::send_error(ParseError error, bool& close_after) {
+  close_after = true;
+  const Status status = status_for_error(error);
+  const std::string reason{reason_phrase(status)};
+  const std::string text{text_for_error(error)};
+  out_ += "HTTP/1.1 ";
+  append_uint(out_, value(status));
+  out_ += ' ';
+  out_ += reason;
+  out_ += "\r\n";
+  if (!server_.safe_server_name().empty()) {
+    out_ += header_names::server;
+    out_ += ": ";
+    out_ += server_.safe_server_name();
+    out_ += "\r\n";
   }
+  if (server_.options.auto_date()) {
+    out_ += header_names::date;
+    out_ += ": ";
+    out_ += server_.current_date();
+    out_ += "\r\n";
+  }
+  out_ += header_names::content_type;
+  out_ += ": text/plain; charset=utf-8\r\n";
+  out_ += header_names::content_length;
+  out_ += ": ";
+  append_uint(out_, text.size() + 1U);
+  out_ += "\r\nconnection: close\r\n\r\n";
+  out_ += text;
+  out_ += '\n';
+}
 
-  void on_accept(const Ptr& self, dojio::Result<dojio::AcceptResult> r);
-  void remove_conn(const dojio::SharedValue<detail::ServerConnState>& conn);
-  void shutdown();
-
-  /// Serializes res as a wire-format response to req (compression, automatic
-  /// Date/Server/Content-Length/Connection headers, HEAD handling).
-  void serialize_response(const Request& req, ServerResponse& res, std::string& out) {
-    const bool head_only = req.method == Method::Head;
-    const bool send_body = !head_only && !body_forbidden(res.status);
-    // response compression, negotiated through Accept-Encoding (RFC 9110 section 12.5.3)
-    if (options_.compression() && send_body && res.body.size() >= options_.compression_min_size &&
-        !res.headers.contains("content-encoding")) {
-      const auto accept = req.header("accept-encoding").value_or("");
-      if (const auto enc = select_encoding(accept); enc.has_value() && *enc != Encoding::Identity) {
-        auto compressed = compress(*enc, res.body, options_.compression_level, 0);
-        if (compressed.has_value()) {
-          res.body = std::move(*compressed);
-          res.headers.set("content-encoding", std::string{to_string(*enc)});
-          add_vary_accept_encoding(res.headers);
-        }
-      }
-    }
-    if (!res.headers.contains("date")) {
-      res.headers.set("date", http_date_now());
-    }
-    if (!res.headers.contains("server")) {
-      res.headers.set("server", options_.server_name);
-    }
-    if (!content_length_forbidden(res.status)) {
-      // for HEAD the Content-Length is the one a GET would have returned (RFC 9110 section 9.3.2)
-      char len_buf[20];
-      res.headers.set("content-length", format_uint(len_buf, sizeof(len_buf), res.body.size()));
-    }
-    if (!req.keep_alive()) {
-      res.headers.set("connection", "close");
-    } else if (req.version == Version::Http10) {
-      res.headers.set("connection", "keep-alive");
-    }
-    append_head(req, res, out);
-    if (send_body) {
-      out += res.body;
+bool ServerConnection::decompress_request(Request& request, bool& close_after) {
+  if (!server_.options.decompress_requests()) {
+    return true;
+  }
+  const auto content_encoding = request.header(header_names::content_encoding);
+  if (!content_encoding.has_value() || content_encoding->empty()) {
+    return true;
+  }
+  const auto encoding = parse_encoding(*content_encoding);
+  if (!encoding.has_value()) {
+    send_error(ParseError::UnsupportedContentEncoding, close_after);
+    return false;
+  }
+  if (*encoding == Encoding::Identity) {
+    return true;
+  }
+  auto decoded = decompress(*encoding, request.body, server_.options.max_decompressed_request_body_size);
+  if (!decoded.has_value()) {
+    send_error(ParseError::BadRequestLine, close_after);
+    return false;
+  }
+  request.body = std::pmr::string{*decoded, &arena_};
+  HeadersWriter rewritten{&arena_};
+  for (const auto& [name, header_value] : request.headers) {
+    if (!header_name_equals(name, header_names::content_encoding)) {
+      rewritten.append(name, header_value);
     }
   }
-
-  /// Serializes the head of a produced-body response (the body is written after
-  /// it): chunked when there is no Content-Length, fixed-length otherwise. The
-  /// framing headers are never emitted together (no CL+TE, RFC 9112 section 6.1).
-  void serialize_response_head(const Request& req, ServerResponse& res, std::string& out, bool chunked) {
-    if (!res.headers.contains("date")) {
-      res.headers.set("date", http_date_now());
+  char length_buf[20];
+  rewritten.set(header_names::content_length,
+                format_uint(length_buf, sizeof(length_buf), static_cast<std::uint64_t>(request.body.size())));
+  auto blob = rewritten.finalize();
+  if (blob.has_value()) {
+    auto reader = HeadersReader::create(std::move(*blob));
+    if (reader.has_value()) {
+      request.headers = std::move(*reader);
     }
-    if (!res.headers.contains("server")) {
-      res.headers.set("server", options_.server_name);
-    }
-    if (chunked) {
-      res.headers.set("transfer-encoding", "chunked");
-    }
-    if (!req.keep_alive()) {
-      res.headers.set("connection", "close");
-    } else if (req.version == Version::Http10) {
-      res.headers.set("connection", "keep-alive");
-    }
-    append_head(req, res, out, chunked);
   }
+  return true;
+}
 
-  /// Appends the status line and header fields of res to out (headers already
-  /// set). emit_transfer_encoding selects chunked framing: when true the
-  /// server's Transfer-Encoding is emitted and any Content-Length is dropped;
-  /// when false any handler-supplied Transfer-Encoding is dropped instead.
-  static void append_head(const Request& req, const ServerResponse& res, std::string& out,
-                          bool emit_transfer_encoding = false) {
-    out.clear();
-    out += to_string(req.version);
-    out += ' ';
-    append_uint(out, value(res.status));
-    out += ' ';
-    out += reason_phrase(res.status);
-    out += "\r\n";
-    for (const auto& [name, header_value] : res.headers) {
-      // never serialize an invalid field: a handler reflecting attacker data
-      // into a header value could otherwise split the response
-      if (!is_valid_header_name(name) || !is_valid_header_value(header_value)) {
-        continue;
-      }
-      // never emit both framing headers: CL+TE is smuggling-prone
-      if (header_name_equals(name, "transfer-encoding") && !emit_transfer_encoding) {
-        continue;
-      }
-      if (header_name_equals(name, "content-length") && emit_transfer_encoding) {
-        continue;
-      }
-      out += name;
-      out += ": ";
-      out += header_value;
-      out += "\r\n";
+void ServerConnection::serialize_head_only(const Request& request, ServerResponse& response, std::string& out,
+                                           bool chunked, std::optional<std::uint64_t> content_length) {
+  out += to_string(request.version);
+  out += ' ';
+  append_uint(out, value(response.status));
+  out += ' ';
+  out += reason_phrase(response.status);
+  out += "\r\n";
+  bool has_date = false;
+  bool has_server = false;
+  bool has_connection = false;
+  std::string_view handler_connection;
+  for (const auto& [name, header_value] : response.headers) {
+    if (!is_valid_header_name(name) || !is_valid_header_value(header_value)) {
+      continue;
     }
+    if (header_name_equals(name, header_names::transfer_encoding) ||
+        header_name_equals(name, header_names::content_length)) {
+      continue;
+    }
+    if (header_name_equals(name, header_names::connection)) {
+      has_connection = true;
+      handler_connection = header_value;
+      continue;
+    }
+    if (header_name_equals(name, header_names::date)) {
+      has_date = true;
+    } else if (header_name_equals(name, header_names::server)) {
+      has_server = true;
+    }
+    out += name;
+    out += ": ";
+    out += header_value;
     out += "\r\n";
   }
-
-  dojio::RingEngine& reactor_;
-  dojio::FileDescriptor listen_fd_{-1};
-  dojio::Ipv4Endpoint endpoint_;
-  dojio::BoxPtr<detail::RequestHandlerBase> handler_;
-  ServerOptions options_;
-  std::uint16_t port_ = 0;
-  bool stopping_ = false;
-  std::optional<dojio::RegisteredMemoryPool> pool_;
-  dojio::OperationId accept_op_id_{dojio::k_invalid_operation_id};
-  dojio::BoxPtr<detail::ServerCallback> start_completion_;
-  dojio::BoxPtr<detail::ServerCallback> accept_completion_;
-  std::vector<dojio::SharedValue<detail::ServerConnState>> conns_;
-};
-
-namespace detail {
-
-/// The single in-flight request of a connection: the parsed request, the
-/// response being produced and, for a streamed body, its source descriptor.
-/// One request is handled at a time, so responses are written in order by
-/// construction (no response queue, no sequence matching).
-struct PendingResponse {
-  PendingResponse(Request req, std::pmr::memory_resource* resource) : request(std::move(req)), response(resource) {}
-
-  /// How the response is (being) produced.
-  enum class Kind : std::uint8_t { Awaiting, Reply, Produce };
-
-  Request request;
-  ServerResponse response;
-  Kind kind = Kind::Awaiting;
-
-  // produced-body state (Kind::Produce)
-  dojio::BoxPtr<detail::BodyProducerBase> producer;
-  /// True when a Content-Length header fixes the body size (else chunked).
-  bool has_content_length = false;
-  std::uint64_t body_remaining = 0;
-
-  /// Handler completion, fired once the response is fully sent (or on failure).
-  dojio::BoxPtr<detail::ReplyCallback> callback;
-};
-
-/// One body operation submitted against a BodyStream. Only one is in flight at a
-/// time; a completion may submit the next one.
-struct BodyOp {
-  enum class Kind : std::uint8_t { None, Write, File };
-  Kind kind = Kind::None;
-  /// Kind::Write: borrowed buffer, valid until the completion callback fires.
-  std::string_view data;
-  /// Kind::File: the descriptor range being streamed.
-  dojio::FileDescriptor source{-1};
-  std::uint64_t offset = 0;
-  std::uint64_t remaining = 0;
-  dojio::OperationId read_id{dojio::k_invalid_operation_id};
-  dojio::BoxPtr<detail::ReplyCallback> callback;
-};
-
-/// What the connection is currently writing to the socket. At most one send is
-/// in flight, so a single send buffer and a single purpose replace the previous
-/// outbound queue.
-enum class SendKind : std::uint8_t { None, Control, Response, BodyHead, BodyWrite, BodyChunk, BodyEnd };
-
-/// Per-connection state machine. At most one recv, one send and one request are
-/// in flight: a pipelined request is only parsed once the previous response has
-/// been provided, so responses are written in request order. Every reactor
-/// callback captures a dojio::SharedValue to the connection by value.
-struct ServerConnState {
-  /// Shared owner of a connection, captured by every connection callback.
-  using Ptr = dojio::SharedValue<ServerConnState>;
-
-  ServerConnState(HttpServer::Core& server, dojio::FileDescriptor fd, dojio::RegisteredBuffer read_buf)
-      : server_(server), fd_(fd),
-        parser_(server.options_.max_header_size, server.options_.max_body_size, server.options_.resource),
-        read_buf_(std::move(read_buf)), stream_chunk_(server.options_.resource) {}
-
-  void start(const Ptr& self) { do_read(self); }
-
-  // ---- timers -------------------------------------------------------------
-
-  /// What the single per-connection timer currently enforces. Only one applies
-  /// at a time: the connection is either idle (keep-alive), receiving a request
-  /// head (header_read_timeout), receiving a body (body_read_timeout) or
-  /// producing a response (keep-alive).
-  enum class TimeoutReason : std::uint8_t { None, KeepAlive, Head, Body };
-
-  [[nodiscard]] std::chrono::milliseconds timeout_for(TimeoutReason reason) const {
-    switch (reason) {
-    case TimeoutReason::KeepAlive:
-      return server_.options_.keep_alive_timeout;
-    case TimeoutReason::Head:
-      return server_.options_.header_read_timeout;
-    case TimeoutReason::Body:
-      return server_.options_.body_read_timeout;
-    case TimeoutReason::None:
-    default:
-      return std::chrono::milliseconds{0};
-    }
+  if (!has_date && server_.options.auto_date()) {
+    out += header_names::date;
+    out += ": ";
+    out += server_.current_date();
+    out += "\r\n";
   }
-
-  /// Deadline the current phase needs, or None when it needs none.
-  [[nodiscard]] TimeoutReason phase_timeout() const {
-    if (current_) {
-      // a request is in flight: the handler/response phase runs on the idle deadline
-      return TimeoutReason::KeepAlive;
-    }
-    if (parser_.head_pending()) {
-      // a head that already started is on the header deadline, which partial
-      // reads never extend; the idle timer only covers a connection that has
-      // not received anything of the next request yet
-      return parser_.head_bytes() > 0 ? TimeoutReason::Head : TimeoutReason::KeepAlive;
-    }
-    if (parser_.framing() != RequestParser::Framing::None) {
-      return TimeoutReason::Body;
-    }
-    return TimeoutReason::KeepAlive;
+  if (!has_server && !server_.safe_server_name().empty()) {
+    out += header_names::server;
+    out += ": ";
+    out += server_.safe_server_name();
+    out += "\r\n";
   }
-
-  void arm_timer(const Ptr& self, TimeoutReason reason) {
-    const std::chrono::milliseconds delay = timeout_for(reason);
-    if (delay.count() <= 0) {
-      return;
-    }
-    timer_reason_ = reason;
-    timer_generation_ += 1;
-    const std::uint64_t generation = timer_generation_;
-    timer_id_ = server_.reactor_.submit(
-        dojio::Timer{delay}, [self, generation, reason](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> r) {
-          // a stale cancellation must not clear the id of a freshly armed timer
-          if (self->timer_generation_ != generation) {
-            return;
-          }
-          self->timer_id_ = dojio::k_invalid_operation_id;
-          self->timer_reason_ = TimeoutReason::None;
-          if (!r.has_value() || self->closed()) {
-            return; // cancelled, or already closing
-          }
-          self->on_timeout(self, reason);
-        });
+  if (chunked) {
+    out += header_names::transfer_encoding;
+    out += ": chunked\r\n";
+  } else if (content_length.has_value() && !content_length_forbidden(response.status)) {
+    char len_buf[20];
+    out += header_names::content_length;
+    out += ": ";
+    out += format_uint(len_buf, sizeof(len_buf), *content_length);
+    out += "\r\n";
   }
-
-  /// Arms the deadline of the current phase. A timer already armed for that
-  /// phase is kept as is: partial reads must not push the deadline back.
-  void refresh_timer(const Ptr& self) {
-    if (closed()) {
-      cancel_timer();
-      return;
-    }
-    const TimeoutReason wanted = phase_timeout();
-    if (wanted == timer_reason_ && timer_id_.value != 0) {
-      return;
-    }
-    cancel_timer();
-    if (wanted == TimeoutReason::Body) {
-      body_check_bytes_ = parser_.body_bytes(); // the rate window starts with the body
-    }
-    arm_timer(self, wanted);
+  if (!request.keep_alive()) {
+    out += header_names::connection;
+    out += ": close\r\n";
+  } else if (has_connection) {
+    out += header_names::connection;
+    out += ": ";
+    out += handler_connection;
+    out += "\r\n";
+  } else if (request.version == Version::Http10) {
+    out += header_names::connection;
+    out += ": keep-alive\r\n";
   }
+  out += "\r\n";
+}
 
-  void on_timeout(const Ptr& self, TimeoutReason reason) {
-    switch (reason) {
-    case TimeoutReason::KeepAlive:
-      // idle (or the handler/response phase stalled) for the whole timeout
-      set_close_after_write(true);
-      maybe_shutdown(self);
-      return;
-    case TimeoutReason::Head:
-      // the request head did not complete inside header_read_timeout: drop the
-      // slow client instead of holding one of the max_connections slots
-      shutdown(self);
-      return;
-    case TimeoutReason::Body: {
-      // the body must keep up with the minimum read rate over each window, so a
-      // body trickling one byte at a time cannot hold the connection forever
-      const std::uint64_t received = parser_.body_bytes();
-      const bool progressed = received > body_check_bytes_;
-      const std::uint64_t delta = progressed ? received - body_check_bytes_ : 0;
-      const std::uint64_t window_ms = static_cast<std::uint64_t>(server_.options_.body_read_timeout.count());
-      if (!progressed || delta * 1000 < server_.options_.min_body_read_rate * window_ms) {
-        shutdown(self);
-        return;
+void ServerConnection::serialize_memory_response(const Request& request, ServerResponse& response, std::string& out,
+                                                 bool& close_after) {
+  const bool head_only = request.method == Method::Head;
+  const bool send_body = !head_only && !body_forbidden(response.status);
+  if (server_.options.compression() && send_body && response.body.size() >= server_.options.compression_min_size &&
+      !response.headers.contains(header_names::content_encoding)) {
+    const auto accept = request.header(header_names::accept_encoding).value_or("");
+    if (const auto encoding = select_encoding(accept); encoding.has_value() && *encoding != Encoding::Identity) {
+      auto compressed = compress(*encoding, response.body, server_.options.compression_level, 0);
+      if (compressed.has_value()) {
+        response.body = std::pmr::string{*compressed, &arena_};
+        response.headers.set(header_names::content_encoding, std::string{to_string(*encoding)});
+        add_vary_accept_encoding(response.headers);
       }
-      body_check_bytes_ = received;
-      arm_timer(self, TimeoutReason::Body);
-      return;
-    }
-    case TimeoutReason::None:
-    default:
-      return;
     }
   }
-
-  void cancel_timer() {
-    if (timer_id_.value != 0) {
-      server_.reactor_.cancel(timer_id_);
-      timer_id_ = dojio::k_invalid_operation_id;
+  out += to_string(request.version);
+  out += ' ';
+  append_uint(out, value(response.status));
+  out += ' ';
+  out += reason_phrase(response.status);
+  out += "\r\n";
+  bool has_date = false;
+  bool has_server = false;
+  bool has_connection = false;
+  std::string_view handler_connection;
+  for (const auto& [name, header_value] : response.headers) {
+    if (!is_valid_header_name(name) || !is_valid_header_value(header_value)) {
+      continue;
     }
-    timer_reason_ = TimeoutReason::None;
+    if (header_name_equals(name, header_names::transfer_encoding) ||
+        header_name_equals(name, header_names::content_length)) {
+      continue;
+    }
+    if (header_name_equals(name, header_names::connection)) {
+      has_connection = true;
+      handler_connection = header_value;
+      continue;
+    }
+    if (header_name_equals(name, header_names::date)) {
+      has_date = true;
+    } else if (header_name_equals(name, header_names::server)) {
+      has_server = true;
+    }
+    out += name;
+    out += ": ";
+    out += header_value;
+    out += "\r\n";
   }
-
-  // ---- reading ------------------------------------------------------------
-
-  /// True while the connection cannot parse the next request: a request is in
-  /// flight (handler running or response being written) or a control write is
-  /// still going out. Reading is paused then, so a slow client cannot make the
-  /// server buffer pipelined bytes without bound.
-  [[nodiscard]] bool busy() const noexcept { return current_.has_value() || send_kind_ != SendKind::None; }
-
-  void do_read(const Ptr& self) {
-    if (closed() || peer_eof() || recv_in_flight() || busy()) {
-      return;
-    }
-    set_recv_in_flight(true);
-    refresh_timer(self);
-    recv_op_id_ = server_.reactor_.submit(
-        dojio::recv(fd_, std::move(read_buf_)),
-        [self](dojio::RingEngine&, dojio::Result<dojio::RecvResult<dojio::RegisteredBuffer>> r) {
-          self->on_recv(self, std::move(r));
-        });
+  if (!has_date && server_.options.auto_date()) {
+    out += header_names::date;
+    out += ": ";
+    out += server_.current_date();
+    out += "\r\n";
   }
-
-  void on_recv(const Ptr& self, dojio::Result<dojio::RecvResult<dojio::RegisteredBuffer>> r) {
-    set_recv_in_flight(false);
-    recv_op_id_ = dojio::k_invalid_operation_id;
-    if (closed()) {
-      maybe_do_close(self); // the recv was cancelled for shutdown: close now that it completed
-      return;
-    }
-    if (!r.has_value()) {
-      shutdown(self);
-      return;
-    }
-    if (r->size == 0) {
-      set_peer_eof(true);
-      set_close_after_write(true);
-      maybe_shutdown(self);
-      return;
-    }
-    read_buf_ = std::move(r->buffer);
-    feed(self, buffer_view(read_buf_)); // the parser copies what it keeps
-    read_buf_.clear();                  // reset the chunk for the next recv
-    pump(self);
+  if (!has_server && !server_.safe_server_name().empty()) {
+    out += header_names::server;
+    out += ": ";
+    out += server_.safe_server_name();
+    out += "\r\n";
   }
-
-  /// Parses deferred input or arms the next recv, unless the connection is busy
-  /// (one request/send at a time) or closing.
-  void pump(const Ptr& self) {
-    if (pumping() || closed()) {
-      return;
-    }
-    if (peer_eof() || close_after_write()) {
-      maybe_shutdown(self); // the connection is closing: no more parsing, just close
-      return;
-    }
-    if (busy()) {
-      return;
-    }
-    set_pumping(true);
-    if (!deferred_input_.empty()) {
-      std::string data;
-      data.swap(deferred_input_);
-      feed(self, data);
-    }
-    set_pumping(false);
-    if (closed()) {
-      return;
-    }
-    if (peer_eof() || close_after_write()) {
-      maybe_shutdown(self);
-      return;
-    }
-    if (!deferred_input_.empty() || busy()) {
-      return; // feed() paused again
-    }
-    do_read(self);
+  if (!content_length_forbidden(response.status)) {
+    char len_buf[20];
+    out += header_names::content_length;
+    out += ": ";
+    out += format_uint(len_buf, sizeof(len_buf), response.body.size());
+    out += "\r\n";
   }
+  if (!request.keep_alive()) {
+    out += header_names::connection;
+    out += ": close\r\n";
+    close_after = true;
+  } else if (has_connection) {
+    out += header_names::connection;
+    out += ": ";
+    out += handler_connection;
+    out += "\r\n";
+    if (connection_has_close(handler_connection)) {
+      close_after = true;
+    }
+  } else if (request.version == Version::Http10) {
+    out += header_names::connection;
+    out += ": keep-alive\r\n";
+  }
+  out += "\r\n";
+  if (send_body) {
+    out.append(response.body.data(), response.body.size());
+  }
+}
 
-  void feed(const Ptr& self, std::string_view data) {
-    bool drive_body = false; // after a Head step, complete the body even with no more bytes (Content-Length: 0)
-    while ((!data.empty() || drive_body) && !closed() && !close_after_write()) {
-      drive_body = false;
+bool ServerConnection::stream_file_response(const Request& request, ServerResponse& response, bool& close_after) {
+  const dojio::FileDescriptor source = response.file;
+  const bool head_only = request.method == Method::Head;
+  const bool send_body = !head_only && !body_forbidden(response.status);
+  const std::uint64_t total_size = response.file_size;
+  const std::uint64_t start_offset = response.file_offset;
 
-      if (busy()) {
-        // a request is in flight: keep the pipelined bytes for pump()
-        deferred_input_.assign(data);
-        return;
+  if (!request.keep_alive()) {
+    close_after = true;
+  }
+  serialize_head_only(request, response, out_, false, total_size);
+  if (!send_body) {
+    kiwaii::detail::close_fd(source);
+    response.file = dojio::FileDescriptor{-1};
+    return true;
+  }
+  if (!flush_out()) {
+    kiwaii::detail::close_fd(source);
+    response.file = dojio::FileDescriptor{-1};
+    return false;
+  }
+  std::uint64_t offset = start_offset;
+  std::uint64_t remaining = total_size;
+  if (stream_buffer_.size() < static_cast<std::size_t>(stream_chunk_size_)) {
+    stream_buffer_.resize(static_cast<std::size_t>(stream_chunk_size_));
+  }
+  bool ok = true;
+  while (remaining > 0) {
+    const std::uint64_t wanted = std::min<std::uint64_t>(remaining, stream_chunk_size_);
+    try {
+      auto read = dojio::effio::pread(source, offset,
+                                      std::span<std::byte>{stream_buffer_.data(), static_cast<std::size_t>(wanted)});
+      if (!read.has_value() || read->size == 0) {
+        ok = false;
+        break;
       }
-      auto fr = parser_.feed(data);
-      data = fr.rest;
-      switch (fr.step) {
+      const std::string_view chunk{reinterpret_cast<const char*>(stream_buffer_.data()),
+                                   static_cast<std::size_t>(read->size)};
+      if (!write(chunk)) {
+        ok = false;
+        break;
+      }
+      offset += read->size;
+      remaining -= read->size;
+    } catch (...) {
+      ok = false;
+      break;
+    }
+  }
+  kiwaii::detail::close_fd(source);
+  response.file = dojio::FileDescriptor{-1};
+  return ok;
+}
+
+bool ServerConnection::stream_source_response(const Request& request, ServerResponse& response, bool& close_after) {
+  if (!response.stream) {
+    return true;
+  }
+  const bool head_only = request.method == Method::Head;
+  const bool send_body = !head_only && !body_forbidden(response.status);
+  const std::optional<std::uint64_t> announced = response.stream->size();
+  if (!request.keep_alive()) {
+    close_after = true;
+  }
+  serialize_head_only(request, response, out_, !announced.has_value(), announced);
+  if (!send_body) {
+    response.stream.reset();
+    return true;
+  }
+  if (!flush_out()) {
+    response.stream.reset();
+    return false;
+  }
+  std::uint64_t written = 0;
+  bool ok = true;
+  for (;;) {
+    auto chunk = response.stream->next();
+    if (!chunk.has_value()) {
+      ok = false;
+      break;
+    }
+    if (!chunk->has_value()) {
+      break;
+    }
+    const std::string_view data = chunk->value();
+    if (announced.has_value() && written + data.size() > *announced) {
+      ok = false;
+      break;
+    }
+    if (!announced.has_value()) {
+      out_.clear();
+      frame_chunk(out_, data);
+      if (!flush_out()) {
+        ok = false;
+        break;
+      }
+    } else if (!write(data)) {
+      ok = false;
+      break;
+    }
+    written += data.size();
+  }
+  if (ok && announced.has_value() && written != *announced) {
+    ok = false;
+  }
+  if (ok && !announced.has_value()) {
+    out_ = "0\r\n\r\n";
+    ok = flush_out();
+  }
+  response.stream.reset();
+  return ok;
+}
+
+bool ServerConnection::send_response(const Request& request, ServerResponse& response, bool& close_after) {
+  switch (response.body_kind) {
+  case ServerResponse::BodyKind::File:
+    return stream_file_response(request, response, close_after);
+  case ServerResponse::BodyKind::Stream:
+    return stream_source_response(request, response, close_after);
+  case ServerResponse::BodyKind::Memory:
+  default:
+    serialize_memory_response(request, response, out_, close_after);
+    if (out_.size() > server_.options.max_output_buffer_size) {
+      return flush_out();
+    }
+    return true;
+  }
+}
+
+bool ServerConnection::handle_request(Request& request, bool& close_after) {
+  if (!decompress_request(request, close_after)) {
+    return true; // send_error already populated out_ and close_after
+  }
+  dojio::Result<ServerResponse> result = tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+  try {
+    result = handler_.call(request);
+  } catch (...) {
+    result = tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+  }
+  if (!result.has_value()) {
+    ServerResponse error_response{&arena_};
+    error_response.status = Status::InternalServerError;
+    error_response.headers.set(header_names::content_type, "text/plain; charset=utf-8");
+    error_response.body = "internal server error\n";
+    return send_response(request, error_response, close_after);
+  }
+  ServerResponse response = std::move(*result);
+  if (!request.keep_alive()) {
+    close_after = true;
+  }
+  return send_response(request, response, close_after);
+}
+
+int ServerConnection::recv_more(std::string& input, std::chrono::milliseconds timeout) {
+  if (dojio::effio::check_cancelled()) {
+    return -1;
+  }
+  rx_.reset();
+  auto received = kiwaii::detail::io_with_timeout(dojio::recv(fd_, std::move(rx_)), timeout);
+  if (!received.has_value()) {
+    if (is_io_timeout(received.error())) {
+      return -2; // timeout of the current phase deadline
+    }
+    return -1;
+  }
+  rx_ = std::move(received->buffer);
+  if (received->size == 0) {
+    return 0;
+  }
+  input.append(rx_.data(), static_cast<std::size_t>(received->size));
+  return 1;
+}
+
+void ServerConnection::run() {
+  const auto& opt = server_.options;
+  std::string input;
+  std::size_t input_pos = 0;
+  bool close_after = false;
+  bool eof = false;
+  bool need_drive_body = false;
+  std::chrono::steady_clock::time_point head_deadline{};
+  bool head_deadline_set = false;
+  std::chrono::steady_clock::time_point body_window_start{};
+  std::uint64_t body_window_bytes = 0;
+
+  while (!close_after && !eof && !dojio::effio::check_cancelled()) {
+    // Parse as many complete requests as the currently buffered bytes allow.
+    for (;;) {
+      if (parser_.head_pending() && parser_.head_bytes() > 0 && !head_deadline_set &&
+          opt.header_read_timeout.count() > 0) {
+        head_deadline = std::chrono::steady_clock::now() + opt.header_read_timeout;
+        head_deadline_set = true;
+      }
+      if (dojio::effio::check_cancelled()) {
+        close_after = true;
+        break;
+      }
+      const std::string_view available = std::string_view{input}.substr(input_pos);
+      if (available.empty() && !need_drive_body &&
+          !(parser_.framing() != RequestParser::Framing::None && parser_.content_length() == 0)) {
+        break;
+      }
+      const std::string_view feed_view = available.empty() && need_drive_body ? std::string_view{} : available;
+      auto fed = parser_.feed(feed_view);
+      input_pos = input.size() - fed.rest.size();
+      need_drive_body = false;
+      switch (fed.step) {
       case RequestParser::Step::NeedMore:
-        return;
+        break;
       case RequestParser::Step::Error:
-        parser_.reset();
-        send_error(self, fr.error);
-        return;
+        send_error(fed.error, close_after);
+        break;
       case RequestParser::Step::Head: {
-        // the per-route body limit applies before any body byte is buffered, so
-        // an oversized message is refused instead of being read into memory
-        if (server_.options_.body_limit) {
-          const std::uint64_t route_limit =
-              server_.options_.body_limit->call(to_string(parser_.request().method), parser_.request().target);
-          const std::uint64_t global_limit = server_.options_.max_body_size;
-          const std::uint64_t limit =
-              route_limit == 0 || (global_limit != 0 && route_limit > global_limit) ? global_limit : route_limit;
-          parser_.set_max_body_size(limit);
-          if (limit != 0 && parser_.framing() == RequestParser::Framing::ContentLength &&
-              parser_.content_length() > limit) {
-            send_error(self, ParseError::BodyTooLarge);
-            return;
-          }
-        }
-        // the body is still pending: honor Expect: 100-continue (RFC 9112 section 10.1.1)
         if (parser_.framing() != RequestParser::Framing::None && parser_.request().expect_continue()) {
-          std::string cont;
-          cont.reserve(32);
-          cont += to_string(parser_.request().version);
-          cont += " 100 Continue\r\n\r\n";
-          send_control(self, std::move(cont));
-          if (!data.empty()) {
-            deferred_input_.assign(data); // a control write is in flight: keep the body bytes
+          out_ += to_string(parser_.request().version);
+          out_ += " 100 Continue\r\n\r\n";
+          if (!flush_out()) {
+            close_after = true;
+            break;
           }
-          return;
         }
-        if (data.empty()) {
-          drive_body = true; // re-drive the parser so a zero-length body completes
+        if (fed.rest.empty()) {
+          need_drive_body = true;
         }
         break;
       }
       case RequestParser::Step::Message: {
-        Request req = parser_.take_request();
-        parser_.reset();
-        handle_request(self, std::move(req));
+        {
+          Request request = parser_.take_request();
+          parser_.reset();
+          head_deadline_set = false;
+          body_window_start = {};
+          body_window_bytes = 0;
+          if (dojio::effio::check_cancelled()) {
+            close_after = true;
+          } else {
+            const bool ok = handle_request(request, close_after);
+            if (!ok || dojio::effio::check_cancelled()) {
+              close_after = true;
+            }
+          }
+        }
+        arena_.release();
         break;
       }
       }
-    }
-    if (!data.empty() && busy()) {
-      deferred_input_.assign(data);
-    }
-  }
-
-  // ---- response production (called by ResponseWriter) ---------------------
-
-  /// Answers the current request with a full response. Rejects a stale or
-  /// duplicate answer (the callback then fires with Cancelled).
-  bool provide_reply(const Ptr& self, std::uint64_t generation, ServerResponse response,
-                     dojio::BoxPtr<detail::ReplyCallback> callback) {
-    if (generation != generation_ || !current_ || current_->kind != PendingResponse::Kind::Awaiting) {
-      if (callback) {
-        (*callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(dojio::Cancelled{})});
+      if (close_after || fed.step == RequestParser::Step::NeedMore) {
+        break;
       }
-      return false;
-    }
-    current_->response = std::move(response);
-    current_->kind = PendingResponse::Kind::Reply;
-    current_->callback = std::move(callback);
-    if (!in_handler()) {
-      emit_current(self);
-    }
-    return true;
-  }
-
-  /// Answers the current request with a response whose body is streamed from
-  /// source. Only valid for a GET response.
-  /// Answers the current request with a response whose body is produced by
-  /// producer after the head is sent. Rejects a stale or duplicate answer.
-  bool provide_produce(const Ptr& self, std::uint64_t generation, ServerResponse response,
-                       dojio::BoxPtr<detail::BodyProducerBase> producer,
-                       dojio::BoxPtr<detail::ReplyCallback> callback) {
-    if (generation != generation_ || !current_ || current_->kind != PendingResponse::Kind::Awaiting) {
-      if (callback) {
-        (*callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(dojio::Cancelled{})});
+      if (fed.step == RequestParser::Step::Head && fed.rest.empty() && !need_drive_body) {
+        break;
       }
-      return false;
-    }
-    current_->response = std::move(response);
-    // the body is produced, never taken from the response: a handler that reused
-    // a response object must not have its stale body appended after the head
-    current_->response.body.clear();
-    current_->kind = PendingResponse::Kind::Produce;
-    current_->producer = std::move(producer);
-    current_->callback = std::move(callback);
-    // a Content-Length header fixes the body length; otherwise it is chunked
-    if (const auto cl = current_->response.headers.get("content-length"); cl.has_value()) {
-      std::uint64_t value = 0;
-      const auto [end, ec] = std::from_chars(cl->data(), cl->data() + cl->size(), value);
-      if (ec == std::errc{} && end == cl->data() + cl->size()) {
-        current_->has_content_length = true;
-        current_->body_remaining = value;
+      if (parser_.head_pending() && parser_.head_bytes() > 0 && !head_deadline_set &&
+          opt.header_read_timeout.count() > 0) {
+        head_deadline = std::chrono::steady_clock::now() + opt.header_read_timeout;
+        head_deadline_set = true;
       }
     }
-    if (!in_handler()) {
-      emit_current(self);
-    }
-    return true;
-  }
 
-  /// Serializes the provided response (or produced head) and starts writing it.
-  void emit_current(const Ptr& self) {
-    if (!current_ || current_->kind == PendingResponse::Kind::Awaiting || send_kind_ != SendKind::None) {
-      return;
+    if (input_pos >= input.size()) {
+      input.clear();
+      input_pos = 0;
+    } else if (input_pos > 0) {
+      input.erase(0, input_pos);
+      input_pos = 0;
     }
-    send_buf_.clear();
-    if (current_->kind == PendingResponse::Kind::Reply) {
-      server_.serialize_response(current_->request, current_->response, send_buf_);
-      start_send(self, send_buf_, SendKind::Response);
-      return;
+    if (close_after) {
+      break;
     }
-    // Produce: a HEAD / bodyless response sends the head only (the producer is
-    // ignored); otherwise the head is chunked (no Content-Length) or fixed.
-    if (current_->request.method == Method::Head || body_forbidden(current_->response.status)) {
-      server_.serialize_response_head(current_->request, current_->response, send_buf_, false);
-      start_send(self, send_buf_, SendKind::Response);
-      return;
+    if (!flush_out()) {
+      break;
     }
-    server_.serialize_response_head(current_->request, current_->response, send_buf_, !current_->has_content_length);
-    start_send(self, send_buf_, SendKind::BodyHead);
-  }
+    if (eof) {
+      break;
+    }
 
-  // ---- writing ------------------------------------------------------------
-
-  void start_send(const Ptr& self, std::string_view view, SendKind kind) {
-    send_kind_ = kind;
-    send_view_ = view;
-    send_offset_ = 0;
-    set_send_in_flight(true);
-    submit_send(self);
-  }
-
-  void submit_send(const Ptr& self) {
-    // a write in flight suspends the connection deadline: a large response to a
-    // slow-but-steady reader must not be cut off mid-body. One request is in
-    // flight at a time, so the outbound buffer is bounded by the response.
-    cancel_timer();
-    // zero-copy view of the remaining bytes; send_view_ points into send_buf_,
-    // stream_chunk_ or a borrowed body buffer, all of which outlive the op
-    const std::string_view view{send_view_.data() + static_cast<std::uint64_t>(send_offset_),
-                                send_view_.size() - static_cast<std::uint64_t>(send_offset_)};
-    send_op_id_ = server_.reactor_.submit(
-        dojio::send(fd_, view), [self](dojio::RingEngine&, dojio::Result<dojio::SendResult<std::string_view>> r) {
-          self->on_send(self, std::move(r));
-        });
-  }
-
-  void on_send(const Ptr& self, dojio::Result<dojio::SendResult<std::string_view>> r) {
-    set_send_in_flight(false);
-    send_op_id_ = dojio::k_invalid_operation_id;
-    if (closed()) {
-      maybe_do_close(self); // the send was cancelled for shutdown: close now that it completed
-      return;
-    }
-    if (!r.has_value() || r->size == 0) {
-      shutdown(self);
-      return;
-    }
-    send_offset_ += r->size;
-    if (send_offset_ < static_cast<std::uint64_t>(send_view_.size())) {
-      set_send_in_flight(true);
-      submit_send(self); // partial write: send the rest
-      return;
-    }
-    const SendKind kind = send_kind_;
-    send_kind_ = SendKind::None;
-    send_view_ = {};
-    send_offset_ = 0;
-    switch (kind) {
-    case SendKind::Control:
-      pump(self);
-      return;
-    case SendKind::Response:
-      finish_current(self);
-      return;
-    case SendKind::BodyHead:
-      invoke_producer(self);
-      return;
-    case SendKind::BodyWrite:
-      complete_body_op(self);
-      return;
-    case SendKind::BodyChunk:
-      on_body_chunk_sent(self);
-      return;
-    case SendKind::BodyEnd:
-      finish_current(self);
-      return;
-    case SendKind::None:
-    default:
-      pump(self);
-      return;
-    }
-  }
-
-  /// Completes the current response: fires its completion, then resumes.
-  void finish_current(const Ptr& self) {
-    bool keep_alive = true;
-    dojio::BoxPtr<detail::ReplyCallback> callback;
-    if (current_) {
-      keep_alive = current_->request.keep_alive();
-      callback = std::move(current_->callback);
-      current_.reset();
-    }
-    if (!keep_alive) {
-      set_close_after_write(true);
-    }
-    if (callback) {
-      (*callback)(server_.reactor_, dojio::Result<void>{});
-    }
-    if (close_after_write() || peer_eof()) {
-      maybe_shutdown(self);
-      return;
-    }
-    pump(self);
-  }
-
-  // ---- produced body ------------------------------------------------------
-
-  /// Invokes the response body producer once, after the head has been sent.
-  void invoke_producer(const Ptr& self) {
-    if (!current_ || current_->kind != PendingResponse::Kind::Produce) {
-      return;
-    }
-    set_in_producer(true);
-    if (current_->producer) {
-      current_->producer->call(server_.reactor_, ServerAccess::make_body(self, generation_));
-    }
-    set_in_producer(false);
-    run_body_op(self);
-  }
-
-  /// Registers a body operation. Only one may be outstanding: the next one is
-  /// submitted from the previous completion callback.
-  void submit_body_op(const Ptr& self, std::uint64_t generation, BodyOp op,
-                      dojio::BoxPtr<detail::ReplyCallback> callback) {
-    if (generation != generation_ || !current_ || current_->kind != PendingResponse::Kind::Produce) {
-      if (callback) {
-        (*callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(dojio::Cancelled{})});
-      }
-      return;
-    }
-    if (active_body_op_.kind != BodyOp::Kind::None || pending_body_op_.kind != BodyOp::Kind::None) {
-      if (callback) {
-        (*callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(dojio::Cancelled{})});
-      }
-      return;
-    }
-    pending_body_op_ = std::move(op);
-    pending_body_op_.callback = std::move(callback);
-    if (!in_producer() && !in_completion()) {
-      run_body_op(self);
-    }
-  }
-
-  /// Runs the pending body operation, or finalizes the body when none is left.
-  void run_body_op(const Ptr& self) {
-    if (active_body_op_.kind != BodyOp::Kind::None) {
-      return;
-    }
-    if (pending_body_op_.kind == BodyOp::Kind::None) {
-      finalize_body(self);
-      return;
-    }
-    active_body_op_ = std::move(pending_body_op_);
-    pending_body_op_ = {};
-    switch (active_body_op_.kind) {
-    case BodyOp::Kind::Write:
-      send_body_write(self);
-      return;
-    case BodyOp::Kind::File:
-      read_body_file(self);
-      return;
-    case BodyOp::Kind::None:
-    default:
-      finalize_body(self);
-      return;
-    }
-  }
-
-  /// Writes one borrowed buffer (raw when fixed-length, framed when chunked).
-  void send_body_write(const Ptr& self) {
-    const std::string_view data = active_body_op_.data;
-    if (data.empty()) {
-      complete_body_op(self);
-      return;
-    }
-    if (current_->has_content_length) {
-      if (static_cast<std::uint64_t>(data.size()) > current_->body_remaining) {
-        body_fail(self, dojio::ErrorCode{dojio::IoError{-EIO}}); // overrun
-        return;
-      }
-      current_->body_remaining -= static_cast<std::uint64_t>(data.size());
-      start_send(self, data, SendKind::BodyWrite); // zero-copy: the caller keeps it alive
-    } else {
-      frame_chunk(data);
-      start_send(self, send_buf_, SendKind::BodyWrite);
-    }
-  }
-
-  /// Reads the next chunk of a file body operation.
-  void read_body_file(const Ptr& self) {
-    if (active_body_op_.remaining == 0) {
-      complete_body_op(self);
-      return;
-    }
-    const std::uint64_t configured = server_.options_.stream_chunk_size;
-    const std::uint64_t effective = configured != 0 ? configured : 256 * 1024;
-    std::uint64_t chunk_size = active_body_op_.remaining;
-    if (chunk_size > effective) {
-      chunk_size = effective;
-    }
-    // one persistent buffer per connection, reused for every chunk
-    if (static_cast<std::uint64_t>(stream_chunk_.size()) < effective) {
-      stream_chunk_.resize(static_cast<std::uint64_t>(effective));
-    }
-    const dojio::FileDescriptor source = active_body_op_.source;
-    const std::uint64_t offset = active_body_op_.offset;
-    refresh_timer(self);
-    try {
-      const std::span<std::byte> view{stream_chunk_.data(), static_cast<std::uint64_t>(chunk_size)};
-      active_body_op_.read_id = server_.reactor_.submit(
-          dojio::pread(source, offset, view),
-          [self](dojio::RingEngine&, dojio::Result<dojio::PreadResult<std::span<std::byte>>> r) {
-            self->on_body_file_read(self, std::move(r));
-          });
-    } catch (...) {
-      // an allocation failure must not escape into the engine's process loop
-      body_fail(self, dojio::ErrorCode{dojio::IoError{-ENOMEM}});
-    }
-  }
-
-  void on_body_file_read(const Ptr& self, dojio::Result<dojio::PreadResult<std::span<std::byte>>> r) {
-    if (closed() || active_body_op_.kind != BodyOp::Kind::File) {
-      return; // the connection was shut down while the read was in flight
-    }
-    active_body_op_.read_id = dojio::k_invalid_operation_id;
-    if (!r.has_value() || r->size == 0) {
-      body_fail(self, r.has_value() ? dojio::ErrorCode{dojio::IoError{-EIO}} : r.error());
-      return;
-    }
-    if (current_->has_content_length) {
-      if (r->size > current_->body_remaining) {
-        body_fail(self, dojio::ErrorCode{dojio::IoError{-EIO}}); // overrun
-        return;
-      }
-      current_->body_remaining -= r->size;
-    }
-    active_body_op_.offset += r->size;
-    active_body_op_.remaining -= r->size;
-    const std::string_view chunk{reinterpret_cast<const char*>(stream_chunk_.data()), r->size};
-    if (current_->has_content_length) {
-      start_send(self, chunk, SendKind::BodyChunk); // zero-copy
-    } else {
-      frame_chunk(chunk);
-      start_send(self, send_buf_, SendKind::BodyChunk);
-    }
-  }
-
-  void on_body_chunk_sent(const Ptr& self) {
-    if (active_body_op_.kind == BodyOp::Kind::File && active_body_op_.remaining > 0) {
-      read_body_file(self);
-      return;
-    }
-    complete_body_op(self);
-  }
-
-  /// Completes one body operation and runs the next (or finalizes the body).
-  void complete_body_op(const Ptr& self) {
-    auto callback = std::move(active_body_op_.callback);
-    active_body_op_ = {};
-    set_in_completion(true);
-    if (callback) {
-      (*callback)(server_.reactor_, dojio::Result<void>{});
-    }
-    set_in_completion(false);
-    run_body_op(self);
-  }
-
-  /// Finalizes the body: verifies a fixed length, or writes the chunked
-  /// terminator; then completes the response.
-  void finalize_body(const Ptr& self) {
-    if (!current_ || current_->kind != PendingResponse::Kind::Produce) {
-      return;
-    }
-    if (current_->has_content_length) {
-      if (current_->body_remaining != 0) {
-        body_fail(self, dojio::ErrorCode{dojio::IoError{-EIO}}); // underrun
-        return;
-      }
-      finish_current(self);
-      return;
-    }
-    send_buf_ = "0\r\n\r\n";
-    start_send(self, send_buf_, SendKind::BodyEnd);
-  }
-
-  /// Abandons a body that cannot be completed: closes the connection and fires
-  /// the outstanding completions with the error.
-  void body_fail(const Ptr& self, dojio::ErrorCode error) {
-    set_close_after_write(true);
-    auto active_callback = std::move(active_body_op_.callback);
-    active_body_op_ = {};
-    auto pending_callback = std::move(pending_body_op_.callback);
-    pending_body_op_ = {};
-    dojio::BoxPtr<detail::ReplyCallback> callback;
-    if (current_) {
-      callback = std::move(current_->callback);
-      current_.reset();
-    }
-    if (active_callback) {
-      (*active_callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(error)});
-    }
-    if (pending_callback) {
-      (*pending_callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(error)});
-    }
-    if (callback) {
-      (*callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(error)});
-    }
-    maybe_shutdown(self);
-  }
-
-  /// Frames data as one HTTP chunk into send_buf_.
-  void frame_chunk(std::string_view data) {
-    char header[20];
-    const auto [end, ec] = std::to_chars(header, header + sizeof(header), data.size(), 16);
-    (void)ec;
-    send_buf_.clear();
-    send_buf_.append(header, static_cast<std::uint64_t>(end - header));
-    send_buf_ += "\r\n";
-    send_buf_.append(data.data(), data.size());
-    send_buf_ += "\r\n";
-  }
-
-  // ---- request handling ---------------------------------------------------
-
-  void handle_request(const Ptr& self, Request req) {
-    // Request decompression is opt-in (Content-Encoding, RFC 9110 section 8.4):
-    // inflating on the engine thread is a denial of service vector, and a server
-    // that does not need encoded requests must not decode them at all.
-    if (server_.options_.decompress_requests()) {
-      if (const auto ce = req.header("content-encoding"); ce.has_value() && !ce->empty()) {
-        const auto enc = parse_encoding(*ce);
-        if (!enc.has_value()) {
-          send_error(self, ParseError::UnsupportedContentEncoding); // 415
-          return;
+    // Choose the deadline of the next receive.
+    std::chrono::milliseconds timeout{0};
+    enum class Phase : std::uint8_t { Idle, Head, Body };
+    Phase phase = Phase::Idle;
+    if (parser_.head_pending() && parser_.head_bytes() > 0) {
+      phase = Phase::Head;
+      if (opt.header_read_timeout.count() > 0) {
+        if (!head_deadline_set) {
+          head_deadline = std::chrono::steady_clock::now() + opt.header_read_timeout;
+          head_deadline_set = true;
         }
-        if (*enc != Encoding::Identity) {
-          const std::uint64_t cap = server_.options_.max_decompressed_request_body_size;
-          auto dec = decompress(*enc, req.body, cap);
-          if (!dec.has_value()) {
-            send_error(self, ParseError::BadRequestLine); // 400: corrupt or oversized decoded body
-            return;
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(head_deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) {
+          break;
+        }
+        timeout = remaining;
+      }
+    } else if (parser_.framing() != RequestParser::Framing::None) {
+      phase = Phase::Body;
+      if (opt.body_read_timeout.count() > 0) {
+        if (body_window_start == std::chrono::steady_clock::time_point{}) {
+          body_window_start = std::chrono::steady_clock::now();
+          body_window_bytes = parser_.body_bytes();
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            body_window_start + opt.body_read_timeout - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) {
+          const std::uint64_t received = parser_.body_bytes();
+          const std::uint64_t delta = received > body_window_bytes ? received - body_window_bytes : 0;
+          const std::uint64_t window_ms = static_cast<std::uint64_t>(opt.body_read_timeout.count());
+          if (delta == 0 || (opt.min_body_read_rate != 0 && delta * 1000ULL < opt.min_body_read_rate * window_ms)) {
+            break;
           }
-          req.body = std::move(*dec);
-          // the request header section is an immutable reader: rebuild it so the
-          // handler sees the decoded entity (no Content-Encoding, new length)
-          HeadersWriter rewritten{server_.options_.resource};
-          for (const auto& [name, header_value] : req.headers) {
-            if (!header_name_equals(name, "content-encoding")) {
-              rewritten.append(name, header_value);
-            }
-          }
-          char len_buf[20];
-          rewritten.set("content-length", format_uint(len_buf, sizeof(len_buf), req.body.size()));
-          auto rewritten_blob = rewritten.finalize();
-          if (rewritten_blob.has_value()) {
-            auto rewritten_reader = HeadersReader::create(std::move(*rewritten_blob));
-            if (rewritten_reader.has_value()) {
-              req.headers = std::move(*rewritten_reader);
-            }
-          }
+          body_window_start = std::chrono::steady_clock::now();
+          body_window_bytes = received;
+        } else {
+          timeout = remaining;
         }
       }
+    } else if (opt.keep_alive_timeout.count() > 0) {
+      timeout = opt.keep_alive_timeout;
     }
-    generation_ += 1;
-    const std::uint64_t generation = generation_;
-    current_.emplace(std::move(req), server_.options_.resource);
-    // the handler answers now or later through its writer; until it does, the
-    // next pipelined request is not parsed (one request in flight)
-    set_in_handler(true);
-    try {
-      if (server_.handler_) {
-        server_.handler_->call(server_.reactor_, ServerAccess::make(self, generation), current_->request);
-      } else {
-        static_cast<void>(
-            provide_reply(self, generation,
-                          ServerResponse::make(Status::ServiceUnavailable, "no handler", {}, server_.options_.resource),
-                          dojio::BoxPtr<detail::ReplyCallback>{}));
+
+    if (dojio::effio::check_cancelled()) {
+      break;
+    }
+    const int received = recv_more(input, timeout);
+    if (received == 0) {
+      eof = true;
+    } else if (received == -2) {
+      if (phase == Phase::Body && opt.body_read_timeout.count() > 0) {
+        const std::uint64_t bytes = parser_.body_bytes();
+        const std::uint64_t delta = bytes > body_window_bytes ? bytes - body_window_bytes : 0;
+        const std::uint64_t window_ms = static_cast<std::uint64_t>(opt.body_read_timeout.count());
+        if (delta == 0 || (opt.min_body_read_rate != 0 && delta * 1000ULL < opt.min_body_read_rate * window_ms)) {
+          break;
+        }
+        body_window_start = std::chrono::steady_clock::now();
+        body_window_bytes = bytes;
+        continue;
       }
-    } catch (const std::exception& e) {
-      static_cast<void>(provide_reply(self, generation,
-                                      ServerResponse::make(Status::InternalServerError,
-                                                           fmt::format("internal server error: {}", e.what()), {},
-                                                           server_.options_.resource),
-                                      dojio::BoxPtr<detail::ReplyCallback>{}));
-    } catch (...) {
-      static_cast<void>(provide_reply(
-          self, generation,
-          ServerResponse::make(Status::InternalServerError, "internal server error", {}, server_.options_.resource),
-          dojio::BoxPtr<detail::ReplyCallback>{}));
-    }
-    set_in_handler(false);
-    refresh_timer(self); // the request phase is over: move to the response deadline
-    emit_current(self);
-  }
-
-  // ---- control writes -----------------------------------------------------
-
-  void send_error(const Ptr& self, ParseError error) {
-    set_close_after_write(true);
-    const Status status = status_for_error(error);
-    const std::string reason{reason_phrase(status)};
-    const std::string text{text_for_error(error)};
-    const std::string body = fmt::format(
-        "<html><head><title>{0} {1}</title></head><body><h1>{1}</h1><p>{2}</p><hr><address>{3}</address></body></html>",
-        value(status), reason, text, server_.options_.server_name);
-    send_buf_ = fmt::format(
-        "HTTP/1.1 {} {}\r\nserver: {}\r\ndate: {}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: "
-        "{}\r\nconnection: close\r\n\r\n{}",
-        value(status), reason, server_.options_.server_name, http_date_now(), body.size(), body);
-    start_send(self, send_buf_, SendKind::Control);
-  }
-
-  void send_control(const Ptr& self, std::string bytes) {
-    send_buf_ = std::move(bytes);
-    start_send(self, send_buf_, SendKind::Control);
-  }
-
-  // ---- shutdown -----------------------------------------------------------
-
-  /// Abandons the in-flight request: cancels a streamed read and fires the
-  /// handler completion with Cancelled so a producer can release its source fd.
-  void discard_current() {
-    const dojio::OperationId read_id = active_body_op_.read_id;
-    active_body_op_.read_id = dojio::k_invalid_operation_id;
-    auto active_callback = std::move(active_body_op_.callback);
-    active_body_op_ = {};
-    auto pending_callback = std::move(pending_body_op_.callback);
-    pending_body_op_ = {};
-    dojio::BoxPtr<detail::ReplyCallback> callback;
-    if (current_) {
-      callback = std::move(current_->callback);
-      current_.reset();
-    }
-    if (read_id.value != 0) {
-      server_.reactor_.cancel(read_id); // a synchronous completion finds no active op and returns
-    }
-    if (active_callback) {
-      (*active_callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(dojio::Cancelled{})});
-    }
-    if (pending_callback) {
-      (*pending_callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(dojio::Cancelled{})});
-    }
-    if (callback) {
-      (*callback)(server_.reactor_, dojio::Result<void>{tl::unexpected(dojio::Cancelled{})});
+      break;
+    } else if (received < 0) {
+      break;
     }
   }
-
-  void maybe_shutdown(const Ptr& self) {
-    if (!send_in_flight() && !recv_in_flight()) {
-      shutdown(self);
-    }
+  if (!out_.empty()) {
+    static_cast<void>(flush_out());
   }
-
-  /// Marks the connection closed and closes the fd once no I/O is in flight.
-  ///
-  /// A pending io_uring operation holds a reference on the file, so closing
-  /// the fd does not cancel it: in-flight ops are cancelled explicitly first
-  /// (their cancellation completions then trigger do_close()).
-  void shutdown(const Ptr& self) {
-    if (closed()) {
-      return;
-    }
-    set_closed(true);
-    cancel_timer();
-    discard_current();
-    deferred_input_.clear();
-    if (recv_op_id_.value != 0) {
-      server_.reactor_.cancel(recv_op_id_);
-      recv_op_id_ = dojio::k_invalid_operation_id;
-    }
-    if (send_op_id_.value != 0) {
-      server_.reactor_.cancel(send_op_id_);
-      send_op_id_ = dojio::k_invalid_operation_id;
-    }
-    maybe_do_close(self);
-  }
-
-  void maybe_do_close(const Ptr& self) {
-    if (!recv_in_flight() && !send_in_flight()) {
-      do_close(self);
-    }
-  }
-
-  void do_close(const Ptr& self) {
-    if (fd_) {
-      server_.reactor_.submit(dojio::close(fd_), [self](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {
-        self->server_.remove_conn(self);
-      });
-      fd_ = dojio::FileDescriptor{-1}; // closed by the operation
-    }
-  }
-
-  HttpServer::Core& server_;
-  dojio::FileDescriptor fd_;
-  RequestParser parser_;
-  dojio::RegisteredBuffer read_buf_;
-  /// The one in-flight request (parsed request + response being produced).
-  std::optional<PendingResponse> current_;
-  /// Identity of current_ (a stale ResponseWriter must not answer a later request).
-  std::uint64_t generation_ = 0;
-  /// Pipelined bytes already received while the connection was busy.
-  std::string deferred_input_;
-  std::uint64_t body_check_bytes_ = 0;
-  /// The serialized response/control bytes currently being written.
-  std::string send_buf_;
-  std::string_view send_view_{};
-  std::uint64_t send_offset_ = 0;
-  SendKind send_kind_ = SendKind::None;
-  /// One persistent buffer, reused for every streamed chunk (no per-chunk alloc).
-  std::pmr::vector<std::byte> stream_chunk_;
-  /// The body operation being run and the next one submitted by a completion.
-  BodyOp active_body_op_;
-  BodyOp pending_body_op_;
-
-  /// Flag bit positions packed in a std::bitset (no multiple bool members).
-  static constexpr std::size_t k_send_in_flight = 0;
-  static constexpr std::size_t k_recv_in_flight = 1;
-  static constexpr std::size_t k_peer_eof = 2;
-  static constexpr std::size_t k_close_after_write = 3;
-  static constexpr std::size_t k_closed = 4;
-  static constexpr std::size_t k_pumping = 5;
-  static constexpr std::size_t k_in_handler = 6;
-  static constexpr std::size_t k_in_producer = 7;
-  static constexpr std::size_t k_in_completion = 8;
-  using Flags = std::bitset<9>;
-  Flags flags_{};
-
-  [[nodiscard]] bool send_in_flight() const noexcept { return flags_.test(k_send_in_flight); }
-  void set_send_in_flight(bool value) noexcept { flags_.set(k_send_in_flight, value); }
-  [[nodiscard]] bool recv_in_flight() const noexcept { return flags_.test(k_recv_in_flight); }
-  void set_recv_in_flight(bool value) noexcept { flags_.set(k_recv_in_flight, value); }
-  [[nodiscard]] bool peer_eof() const noexcept { return flags_.test(k_peer_eof); }
-  void set_peer_eof(bool value) noexcept { flags_.set(k_peer_eof, value); }
-  [[nodiscard]] bool close_after_write() const noexcept { return flags_.test(k_close_after_write); }
-  void set_close_after_write(bool value) noexcept { flags_.set(k_close_after_write, value); }
-  [[nodiscard]] bool closed() const noexcept { return flags_.test(k_closed); }
-  void set_closed(bool value) noexcept { flags_.set(k_closed, value); }
-  [[nodiscard]] bool pumping() const noexcept { return flags_.test(k_pumping); }
-  void set_pumping(bool value) noexcept { flags_.set(k_pumping, value); }
-  [[nodiscard]] bool in_handler() const noexcept { return flags_.test(k_in_handler); }
-  void set_in_handler(bool value) noexcept { flags_.set(k_in_handler, value); }
-  [[nodiscard]] bool in_producer() const noexcept { return flags_.test(k_in_producer); }
-  void set_in_producer(bool value) noexcept { flags_.set(k_in_producer, value); }
-  [[nodiscard]] bool in_completion() const noexcept { return flags_.test(k_in_completion); }
-  void set_in_completion(bool value) noexcept { flags_.set(k_in_completion, value); }
-
-  TimeoutReason timer_reason_ = TimeoutReason::None;
-  dojio::OperationId timer_id_{dojio::k_invalid_operation_id};
-  std::uint64_t timer_generation_ = 0;
-  dojio::OperationId recv_op_id_{dojio::k_invalid_operation_id};
-  dojio::OperationId send_op_id_{dojio::k_invalid_operation_id};
-};
-
-} // namespace detail
-
-void HttpServer::Core::on_accept(const Ptr& self, dojio::Result<dojio::AcceptResult> r) {
-  accept_op_id_ = dojio::k_invalid_operation_id;
-  if (!r.has_value()) {
-    if (!stopping_) {
-      arm_accept(self); // transient accept error: keep accepting
-    }
-    return;
-  }
-  detail::set_tcp_nodelay(r->fd.value(), options_.tcp_nodelay()); // explicit, not only inherited
-  if (stopping_ || !pool_.has_value()) {
-    // shutting down: close the freshly accepted descriptor
-    reactor_.submit(dojio::close(r->fd), [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
-    return;
-  }
-  auto buf = pool_->borrow();
-  if (!buf.has_value()) {
-    // pool exhausted (too many concurrent connections): close immediately
-    reactor_.submit(dojio::close(r->fd), [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
-  } else {
-    auto conn = dojio::SharedValue<detail::ServerConnState>::make_with_allocator(std::pmr::new_delete_resource(), *this,
-                                                                                 r->fd, std::move(*buf));
-    conns_.push_back(conn);
-    conn->start(conn);
-  }
-  arm_accept(self); // one accept in flight at a time, connections handled concurrently
+  close_if_open();
 }
 
-void HttpServer::Core::remove_conn(const dojio::SharedValue<detail::ServerConnState>& conn) {
-  auto& v = conns_;
-  const detail::ServerConnState* target = conn.get();
-  const auto it =
-      std::remove_if(v.begin(), v.end(), [target](const dojio::SharedValue<detail::ServerConnState>& candidate) {
-        return candidate.get() == target;
-      });
-  v.erase(it, v.end());
+HttpServer::HttpServer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+std::pmr::memory_resource* HttpServer::resource() const noexcept {
+  return impl_ ? impl_->options.resource : std::pmr::get_default_resource();
 }
-
-void HttpServer::Core::shutdown() {
-  stopping_ = true;
-  // cancel the in-flight accept, then every connection's in-flight operations,
-  // and drain the engine so no buffer borrowed from the pool is still held by a
-  // pending operation when the pool is destroyed.
-  if (accept_op_id_.value != 0) {
-    reactor_.cancel(accept_op_id_);
-    accept_op_id_ = dojio::k_invalid_operation_id;
-  }
-  for (auto& conn : conns_) {
-    conn->shutdown(conn);
-  }
-  reactor_.process(dojio::RingEngine::ProcessMode::Batch);
-  conns_.clear();
-  if (listen_fd_) {
-    ::close(listen_fd_.value()); // C API boundary
-    listen_fd_ = dojio::FileDescriptor{-1};
-  }
-  if (accept_completion_) {
-    auto cb = std::move(accept_completion_);
-    (*cb)(reactor_, dojio::Result<void>{});
-  }
-}
-
-HttpServer::Core::~Core() { shutdown(); }
-
-// ---------------------------------------------------------------- ResponseWriter
-
-ResponseWriter::~ResponseWriter() = default;
-ResponseWriter::ResponseWriter(ResponseWriter&& other) noexcept = default;
-ResponseWriter& ResponseWriter::operator=(ResponseWriter&& other) noexcept = default;
-ResponseWriter::ResponseWriter(const ResponseWriter& other) noexcept = default;
-ResponseWriter& ResponseWriter::operator=(const ResponseWriter& other) noexcept = default;
-ResponseWriter::ResponseWriter(dojio::SharedValue<detail::ServerConnState> state, std::uint64_t generation)
-    : state_(std::move(state)), generation_(generation) {}
-
-bool ResponseWriter::valid() const noexcept { return static_cast<bool>(state_); }
-
-void ResponseWriter::send(ServerResponse response, dojio::BoxPtr<detail::ReplyCallback> callback) {
-  if (!state_) {
-    return; // detached writer: nothing to answer (the callback cannot be fired without a ring)
-  }
-  auto self = state_;
-  static_cast<void>(self->provide_reply(self, generation_, std::move(response), std::move(callback)));
-}
-
-void ResponseWriter::send(ServerResponse response, dojio::BoxPtr<detail::BodyProducerBase> producer,
-                          dojio::BoxPtr<detail::ReplyCallback> callback) {
-  if (!state_) {
-    return;
-  }
-  auto self = state_;
-  static_cast<void>(
-      self->provide_produce(self, generation_, std::move(response), std::move(producer), std::move(callback)));
-}
-
-// ---------------------------------------------------------------- BodyStream
-
-BodyStream::~BodyStream() = default;
-BodyStream::BodyStream(BodyStream&& other) noexcept = default;
-BodyStream& BodyStream::operator=(BodyStream&& other) noexcept = default;
-BodyStream::BodyStream(const BodyStream& other) noexcept = default;
-BodyStream& BodyStream::operator=(const BodyStream& other) noexcept = default;
-BodyStream::BodyStream(dojio::SharedValue<detail::ServerConnState> state, std::uint64_t generation)
-    : state_(std::move(state)), generation_(generation) {}
-
-bool BodyStream::valid() const noexcept { return static_cast<bool>(state_); }
-
-void BodyStream::write(std::string_view data, dojio::BoxPtr<detail::ReplyCallback> callback) {
-  if (!state_) {
-    return;
-  }
-  auto self = state_;
-  detail::BodyOp op;
-  op.kind = detail::BodyOp::Kind::Write;
-  op.data = data;
-  self->submit_body_op(self, generation_, std::move(op), std::move(callback));
-}
-
-void BodyStream::file(dojio::FileDescriptor source, std::uint64_t size, std::uint64_t source_offset,
-                      dojio::BoxPtr<detail::ReplyCallback> callback) {
-  if (!state_) {
-    return;
-  }
-  auto self = state_;
-  detail::BodyOp op;
-  op.kind = detail::BodyOp::Kind::File;
-  op.source = source;
-  op.offset = source_offset;
-  op.remaining = size;
-  self->submit_body_op(self, generation_, std::move(op), std::move(callback));
-}
-
-// ---------------------------------------------------------------- HttpServer
-
-HttpServer::HttpServer(dojio::RingEngine& reactor, dojio::Ipv4Endpoint endpoint, ServerOptions options)
-    : core_(dojio::SharedValue<Core>::make_with_allocator(std::pmr::new_delete_resource(), reactor, endpoint,
-                                                          dojio::BoxPtr<detail::RequestHandlerBase>{},
-                                                          std::move(options))) {
-  owner_ = true;
-}
-
-HttpServer::HttpServer(dojio::SharedValue<Core> core) : core_(std::move(core)) {}
-
-HttpServer::~HttpServer() {
-  if (owner_ && core_) {
-    core_->shutdown();
-  }
-}
-
 HttpServer::HttpServer(HttpServer&& other) noexcept = default;
 HttpServer& HttpServer::operator=(HttpServer&& other) noexcept = default;
 
-HttpServer HttpServer::share() const { return HttpServer{core_}; }
-
-dojio::OperationId HttpServer::start_async(dojio::BoxPtr<detail::ServerCallback> callback) const {
-  return core_->start_async(core_, std::move(callback));
+HttpServer::~HttpServer() {
+  if (impl_ && impl_->fd) {
+    kiwaii::detail::close_fd_safe(impl_->fd);
+    impl_->fd = dojio::FileDescriptor{-1};
+  }
 }
 
-dojio::OperationId HttpServer::accept(dojio::BoxPtr<detail::RequestHandlerBase> handler,
-                                      dojio::BoxPtr<detail::ServerCallback> completion) const {
-  return core_->accept(core_, std::move(handler), std::move(completion));
+dojio::Result<HttpServer> HttpServer::listen(dojio::IpEndpoint endpoint, ServerOptions options) {
+  if (options.read_buffer_size < 512 || options.read_buffer_size > 16 * 1024 * 1024 || options.max_connections == 0 ||
+      options.backlog <= 0 || options.max_output_buffer_size == 0 || options.stream_chunk_size > 64 * 1024 * 1024 ||
+      options.compression_level < 1 || options.compression_level > 9) {
+    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+  }
+  const bool ipv6 = std::holds_alternative<dojio::Ipv6Endpoint>(endpoint);
+  auto sock =
+      dojio::create_socket(ipv6 ? dojio::AddressFamily::Inet6 : dojio::AddressFamily::Inet, dojio::SocketType::Stream,
+                           dojio::SocketProtocol::Tcp, dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+  if (!sock.has_value()) {
+    return tl::unexpected(sock.error());
+  }
+  const dojio::FileDescriptor fd = *sock;
+  const std::int32_t one = 1;
+  ::setsockopt(fd.value(), SOL_SOCKET, SO_REUSEADDR, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
+  if (options.reuse_port()) {
+    ::setsockopt(fd.value(), SOL_SOCKET, SO_REUSEPORT, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
+  }
+  if (options.tcp_nodelay()) {
+    set_tcp_nodelay(fd.value());
+  }
+  auto bound = std::visit([fd](const auto& ep) { return dojio::effio::bind(fd, ep); }, endpoint);
+  if (!bound.has_value()) {
+    kiwaii::detail::close_fd(fd);
+    return tl::unexpected(bound.error());
+  }
+  auto listening = dojio::effio::listen(fd, options.backlog);
+  if (!listening.has_value()) {
+    kiwaii::detail::close_fd(fd);
+    return tl::unexpected(listening.error());
+  }
+  sockaddr_storage address{};
+  socklen_t address_len = static_cast<socklen_t>(sizeof(address));
+  std::uint16_t port = 0;
+  if (::getsockname(fd.value(), reinterpret_cast<sockaddr*>(&address), &address_len) == 0) { // C API boundary
+    if (address.ss_family == AF_INET) {
+      port = static_cast<std::uint16_t>(ntohs(reinterpret_cast<sockaddr_in*>(&address)->sin_port)); // C API boundary
+    } else if (address.ss_family == AF_INET6) {
+      port = static_cast<std::uint16_t>(ntohs(reinterpret_cast<sockaddr_in6*>(&address)->sin6_port)); // C API boundary
+    }
+  }
+  auto impl = std::make_unique<Impl>();
+  impl->fd = fd;
+  impl->endpoint = endpoint;
+  impl->options = std::move(options);
+  impl->bound_port = port;
+  impl->stop_signal = std::make_unique<dojio::effio::Promise<void>>();
+  return HttpServer{std::move(impl)};
 }
 
-bool HttpServer::start() {
-  auto ok = dojio::SharedValue<bool>::make_with_allocator(std::pmr::new_delete_resource(), false);
-  core_->start_async(core_, kiwaii::detail::make_callback<dojio::Result<void>>(
-                                std::pmr::new_delete_resource(),
-                                [ok](dojio::RingEngine&, dojio::Result<void> r) { *ok = r.has_value(); }));
-  core_->reactor_.process(dojio::RingEngine::ProcessMode::Batch);
-  return *ok;
+dojio::Result<void> HttpServer::serve_impl(dojio::BoxPtr<detail::RequestHandlerBase> handler) {
+  if (!impl_ || !impl_->fd || !handler) {
+    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}});
+  }
+  Impl* impl = impl_.get();
+  detail::RequestHandlerBase* handler_ptr = handler.get();
+  auto result = dojio::effio::Switch::run([&](dojio::effio::Switch& sw) -> dojio::Result<void> {
+    std::uint32_t consecutive_errors = 0;
+    while (!impl->stop_requested && !sw.is_cancelled()) {
+      auto accepted = dojio::effio::first(
+          [&]() -> dojio::Result<dojio::AcceptResult> {
+            return dojio::effio::accept(impl->fd, SOCK_NONBLOCK | SOCK_CLOEXEC);
+          },
+          [&]() -> dojio::Result<dojio::AcceptResult> {
+            auto stopped = impl->stop_signal->await();
+            static_cast<void>(stopped);
+            return tl::unexpected(dojio::ErrorCode{dojio::Cancelled{}});
+          });
+      if (impl->stop_requested || sw.is_cancelled()) {
+        break;
+      }
+      if (!accepted.has_value()) {
+        if (kiwaii::detail::is_cancelled(accepted.error()) && dojio::effio::check_cancelled()) {
+          break;
+        }
+        consecutive_errors += 1;
+        if (consecutive_errors >= 16U) {
+          sw.cancel();
+          return tl::unexpected(accepted.error());
+        }
+        static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{1}));
+        continue;
+      }
+      consecutive_errors = 0;
+      const dojio::FileDescriptor client_fd = accepted->fd;
+      if (impl->active_connections >= impl->options.max_connections) {
+        kiwaii::detail::close_fd(client_fd);
+        continue;
+      }
+      if (impl->options.tcp_nodelay()) {
+        set_tcp_nodelay(client_fd.value());
+      }
+      impl->active_connections += 1;
+      sw.fork([impl, handler_ptr, client_fd]() mutable {
+        ServerConnection connection{*impl, client_fd, *handler_ptr};
+        try {
+          connection.run();
+        } catch (...) {
+          connection.close_if_open();
+        }
+        impl->active_connections -= 1;
+      });
+    }
+    sw.cancel();
+    return {};
+  });
+  if (impl->fd) {
+    kiwaii::detail::close_fd(impl->fd);
+    impl->fd = dojio::FileDescriptor{-1};
+  }
+  return result;
 }
 
-std::uint16_t HttpServer::port() const { return core_->port_; }
-
-void HttpServer::stop() const { core_->stop(); }
-
-ListenOp prepare_listen(dojio::Ipv4Endpoint endpoint, ServerOptions options, std::pmr::memory_resource* resource) {
-  return ListenOp{endpoint, std::move(options), resource};
+void HttpServer::stop() noexcept {
+  if (!impl_) {
+    return;
+  }
+  impl_->stop_requested = true;
+  if (impl_->stop_signal) {
+    impl_->stop_signal->resolve();
+  }
 }
 
-ResponseOp prepare_response(ServerResponse response, std::pmr::memory_resource* resource) {
-  return ResponseOp{std::move(response), dojio::BoxPtr<detail::BodyProducerBase>{}, resource};
-}
+std::uint16_t HttpServer::port() const noexcept { return impl_ ? impl_->bound_port : 0; }
 
-BodyWriteOp prepare_body_write(std::string_view data, std::pmr::memory_resource* resource) {
-  return BodyWriteOp{data, resource};
-}
-
-BodyFileOp prepare_body_file(dojio::FileDescriptor source, std::uint64_t size, std::uint64_t source_offset,
-                             std::pmr::memory_resource* resource) {
-  return BodyFileOp{source, size, source_offset, resource};
+dojio::IpEndpoint HttpServer::endpoint() const noexcept {
+  if (!impl_) {
+    return dojio::IpEndpoint{dojio::Ipv4Endpoint{}};
+  }
+  return impl_->endpoint;
 }
 
 } // namespace kiwaii::http

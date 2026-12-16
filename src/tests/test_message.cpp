@@ -80,7 +80,7 @@ TEST_CASE("serialize_request adds Content-Length when no framing header is set")
   req.target = "/submit";
   req.body = "hello";
   const std::string wire = http::serialize_request(req);
-  CHECK(wire == "POST /submit HTTP/1.1\r\ncontent-length: 5\r\n\r\nhello");
+  CHECK(wire == "POST /submit HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello");
 }
 
 TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
@@ -92,7 +92,10 @@ TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
   const std::string wire = http::serialize_request(req);
   CHECK(wire.find("Host: example.com\r\n") != std::string::npos);
   CHECK(wire.find("Content-Length: 0\r\n") != std::string::npos);
-  CHECK(wire.find("content-length:") == std::string::npos); // not duplicated
+  // a framing field set by the caller is not duplicated (and keeps its spelling)
+  const auto first = wire.find("Content-Length:");
+  REQUIRE(first != std::string::npos);
+  CHECK(wire.find("Content-Length:", first + 1) == std::string::npos);
   CHECK(wire.substr(wire.size() - 2) == "\r\n");
 }
 

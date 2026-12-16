@@ -72,35 +72,31 @@ std::string_view text_for_error(ParseError error) {
 
 namespace detail {
 
+/// Replaces a pmr string with a fresh empty one, swapping its buffer out so a
+/// monotonic arena can be released safely afterwards (a plain assignment to a
+/// small/empty string would keep the old buffer pointer).
+void reset_pmr_string(std::pmr::string& value, std::pmr::memory_resource* resource) {
+  std::pmr::string fresh{resource};
+  value.swap(fresh);
+}
+
 /// Longest accepted chunk-size / trailer line; longer is a BadChunk error.
 inline constexpr std::uint64_t k_max_chunk_line = 16 * 1024;
 
-bool is_token_char(char c) {
-  const auto u = static_cast<unsigned char>(c);
-  if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')) {
-    return true;
+constexpr std::array<bool, 256> make_token_table() noexcept {
+  std::array<bool, 256> table{};
+  for (std::size_t i = 0; i < table.size(); i += 1) {
+    const char c = static_cast<char>(static_cast<unsigned char>(i));
+    table[i] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' || c == '#' ||
+               c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
+               c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
   }
-  switch (c) {
-  case '!':
-  case '#':
-  case '$':
-  case '%':
-  case '&':
-  case '\'':
-  case '*':
-  case '+':
-  case '-':
-  case '.':
-  case '^':
-  case '_':
-  case '`':
-  case '|':
-  case '~':
-    return true;
-  default:
-    return false;
-  }
+  return table;
 }
+
+constexpr std::array<bool, 256> k_token_table = make_token_table();
+
+bool is_token_char(char c) { return k_token_table[static_cast<unsigned char>(c)]; }
 
 bool is_token(std::string_view s) {
   if (s.empty()) {
@@ -212,34 +208,46 @@ namespace {
   return true;
 }
 
-/// Parses a Content-Length value list: every entry must be digits and all
-/// entries must be equal (RFC 9112 section 6.3).
-[[nodiscard]] ParseError parse_content_length_list(std::span<const std::string_view> cl_values, std::uint64_t& out) {
-  bool first = true;
-  for (const auto& cl : cl_values) {
-    for (const auto& part : split_commas(cl)) {
-      if (part.empty()) {
-        return ParseError::BadContentLength;
-      }
-      for (const char c : part) {
-        if (c < '0' || c > '9') {
-          return ParseError::BadContentLength;
-        }
-      }
-      std::uint64_t value = 0;
-      const auto* begin = part.data();
-      const auto* end = begin + part.size();
-      const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
-      if (ec != std::errc{} || ptr != end) {
-        return ParseError::BadContentLength;
-      }
-      if (first) {
-        out = value;
-        first = false;
-      } else if (out != value) {
+/// Parses one Content-Length field value (which may contain a comma-separated
+/// list of identical lengths) without allocating.
+[[nodiscard]] ParseError parse_content_length_entry(std::string_view cl, bool& first, std::uint64_t& out) {
+  std::uint64_t start = 0;
+  const std::uint64_t n = static_cast<std::uint64_t>(cl.size());
+  while (start <= n) {
+    const auto comma = cl.find(',', static_cast<std::size_t>(start));
+    const std::uint64_t end = comma == std::string_view::npos ? n : static_cast<std::uint64_t>(comma);
+    std::string_view part = cl.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start));
+    while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) {
+      part.remove_prefix(1);
+    }
+    while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) {
+      part.remove_suffix(1);
+    }
+    if (part.empty()) {
+      return ParseError::BadContentLength;
+    }
+    for (const char c : part) {
+      if (c < '0' || c > '9') {
         return ParseError::BadContentLength;
       }
     }
+    std::uint64_t value = 0;
+    const auto* begin = part.data();
+    const auto* last = begin + part.size();
+    const auto [ptr, ec] = std::from_chars(begin, last, value, 10);
+    if (ec != std::errc{} || ptr != last) {
+      return ParseError::BadContentLength;
+    }
+    if (first) {
+      out = value;
+      first = false;
+    } else if (out != value) {
+      return ParseError::BadContentLength;
+    }
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    start = static_cast<std::uint64_t>(comma) + 1;
   }
   return ParseError::None;
 }
@@ -249,7 +257,7 @@ namespace {
 /// were used and line holds a private copy of the line content. When the line
 /// is incomplete, the partial bytes are appended to pending and false is returned.
 [[nodiscard]] bool next_line(std::string_view data, std::uint64_t& pos, std::pmr::string& pending,
-                             std::pmr::string& line, std::uint64_t& consumed) {
+                             std::string_view& line, std::uint64_t& consumed) {
   const auto nl = data.find('\n', static_cast<std::size_t>(pos));
   if (nl == std::string_view::npos) {
     pending.append(data.substr(static_cast<std::size_t>(pos)));
@@ -257,14 +265,22 @@ namespace {
     pos = static_cast<std::uint64_t>(data.size());
     return false;
   }
-  pending.append(data.substr(static_cast<std::size_t>(pos), nl - static_cast<std::size_t>(pos)));
   consumed = static_cast<std::uint64_t>(nl) + 1 - pos;
-  pos = static_cast<std::uint64_t>(nl) + 1;
-  line = pending; // private copy: safe against pending.clear()
-  pending.clear();
-  if (!line.empty() && line.back() == '\r') {
-    line.pop_back();
+  if (pending.empty()) {
+    std::string_view view = data.substr(static_cast<std::size_t>(pos), nl - static_cast<std::size_t>(pos));
+    if (!view.empty() && view.back() == '\r') {
+      view.remove_suffix(1);
+    }
+    line = view;
+    pos = static_cast<std::uint64_t>(nl) + 1;
+    return true;
   }
+  pending.append(data.substr(static_cast<std::size_t>(pos), nl - static_cast<std::size_t>(pos)));
+  if (!pending.empty() && pending.back() == '\r') {
+    pending.pop_back();
+  }
+  line = pending;
+  pos = static_cast<std::uint64_t>(nl) + 1;
   return true;
 }
 
@@ -277,6 +293,9 @@ namespace {
 /// transient scratch the builder used).
 [[nodiscard]] dojio::Result<HeadersReader> finalize_reader(HeadersWriter& writer,
                                                            std::pmr::memory_resource* result_resource) {
+  if (writer.resource() == result_resource) {
+    return HeadersReader::create_from_writer(std::move(writer));
+  }
   auto blob = writer.finalize();
   if (!blob.has_value()) {
     return tl::unexpected(blob.error());
@@ -290,9 +309,9 @@ namespace {
 void BodyReader::start(Framing framing, std::uint64_t content_length) {
   framing_ = framing;
   remaining_ = content_length;
-  body_.clear();
+  reset_pmr_string(body_, resource_);
   cstate_ = CState::Size;
-  line_.clear();
+  reset_pmr_string(line_, resource_);
   chunk_remaining_ = 0;
   trailer_bytes_ = 0;
 }
@@ -341,7 +360,7 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
     // chunked (RFC 9112 section 7.1)
     switch (cstate_) {
     case CState::Size: {
-      std::pmr::string line;
+      std::string_view line;
       std::uint64_t consumed = 0;
       if (!next_line(data, pos, line_, line, consumed)) {
         if (static_cast<std::uint64_t>(line_.size()) > k_max_chunk_line) {
@@ -351,7 +370,7 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
         return Step::NeedMore;
       }
       const auto semi = line.find(';'); // chunk extensions are ignored
-      const std::string_view size_str = std::string_view{line}.substr(0, semi);
+      const std::string_view size_str = line.substr(0, semi);
       if (size_str.empty()) {
         error = ParseError::BadChunk;
         return Step::Error;
@@ -360,6 +379,7 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
       const auto* begin = size_str.data();
       const auto* end = begin + size_str.size();
       const auto [ptr, ec] = std::from_chars(begin, end, size, 16);
+      line_.clear();
       if (ec != std::errc{} || ptr != end) {
         error = ParseError::BadChunk;
         return Step::Error;
@@ -414,7 +434,7 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
       return Step::NeedMore;
     }
     case CState::Trailers: {
-      std::pmr::string line;
+      std::string_view line;
       std::uint64_t consumed = 0;
       if (!next_line(data, pos, line_, line, consumed)) {
         trailer_bytes_ += consumed;
@@ -436,15 +456,15 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
         return Step::Error;
       }
       if (line.empty()) {
+        line_.clear();
         return Step::Complete; // end of the trailer section
       }
       if (trailer_sink != nullptr) {
         // framing / routing fields must not be smuggled through trailers (RFC 9110 section 7.1.2)
         const auto colon = line.find(':');
-        const std::string_view name =
-            colon == std::string::npos ? std::string_view{line} : std::string_view{line}.substr(0, colon);
-        const bool forbidden =
-            iequals(name, "content-length") || iequals(name, "transfer-encoding") || iequals(name, "host");
+        const std::string_view name = colon == std::string::npos ? line : line.substr(0, colon);
+        const bool forbidden = iequals(name, header_names::content_length) ||
+                               iequals(name, header_names::transfer_encoding) || iequals(name, header_names::host);
         if (!forbidden) {
           const ParseError e = parse_header_line(line, *trailer_sink);
           if (e != ParseError::None) {
@@ -453,6 +473,7 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
           }
         }
       }
+      line_.clear();
       break;
     }
     }
@@ -509,26 +530,37 @@ ParseError RequestParser::parse_request_line(std::string_view line) {
     return ParseError::UnsupportedMethod; // the Method enum is closed
   }
   request_.method = *parsed_method;
-  request_.target = std::string{target};
+  request_.target.assign(target.data(), target.size());
   request_.version = *version;
   return ParseError::None;
 }
 
 ParseError RequestParser::validate_head() {
   // RFC 9112 section 3.2: an HTTP/1.1 request must carry exactly one Host field
-  if (request_.version == Version::Http11) {
-    const auto hosts = request_.headers.get_all("host");
-    if (hosts.size() != 1) {
-      return ParseError::MissingHost;
+  std::uint64_t host_count = 0;
+  bool has_te = false;
+  bool has_cl = false;
+  for (const auto& [name, value] : request_.headers) {
+    (void)value;
+    if (header_name_equals(name, header_names::host)) {
+      host_count += 1;
+    } else if (header_name_equals(name, header_names::transfer_encoding)) {
+      has_te = true;
+    } else if (header_name_equals(name, header_names::content_length)) {
+      has_cl = true;
     }
   }
-  // message framing (RFC 9112 section 6); a field name may repeat, so every
-  // value of the framing fields is considered
-  const auto te_values = request_.headers.get_all("transfer-encoding");
-  const auto cl_values = request_.headers.get_all("content-length");
-  if (!te_values.empty()) {
+  if (request_.version == Version::Http11 && host_count != 1) {
+    return ParseError::MissingHost;
+  }
+  if (!has_te && !has_cl) {
+    body_reader_.start(detail::BodyReader::Framing::None, 0);
+    return ParseError::None;
+  }
+  if (has_te) {
+    const auto te_values = request_.headers.get_all(header_names::transfer_encoding);
     // Transfer-Encoding and Content-Length together: reject (request smuggling, RFC 9112 section 6.3)
-    if (!cl_values.empty()) {
+    if (has_cl) {
       return ParseError::ConflictingFraming;
     }
     std::vector<std::string_view> codings;
@@ -557,11 +589,17 @@ ParseError RequestParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::Chunked, 0);
     return ParseError::None;
   }
-  if (!cl_values.empty()) {
+  if (has_cl) {
+    bool first = true;
     std::uint64_t length = 0;
-    const ParseError e = detail::parse_content_length_list(cl_values, length);
-    if (e != ParseError::None) {
-      return e;
+    for (const auto& [name, value] : request_.headers) {
+      if (!header_name_equals(name, header_names::content_length)) {
+        continue;
+      }
+      const ParseError e = detail::parse_content_length_entry(value, first, length);
+      if (e != ParseError::None) {
+        return e;
+      }
     }
     if (max_body_size_ != 0 && length > max_body_size_) {
       return ParseError::BodyTooLarge;
@@ -594,7 +632,7 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
   if (state_ == State::Head) {
     bool head_done = false;
     while (pos < n) {
-      std::pmr::string line;
+      std::string_view line;
       std::uint64_t consumed = 0;
       if (!detail::next_line(data, pos, line_, line, consumed)) {
         head_size_ += consumed;
@@ -616,6 +654,7 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
         return out;
       }
       if (line.empty()) {
+        line_.clear();
         if (!request_line_parsed_) {
           continue; // ignore empty lines before the request-line (RFC 9112 section 2.2)
         }
@@ -631,6 +670,7 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
       } else {
         e = detail::parse_header_line(line, head_writer_);
       }
+      line_.clear();
       if (e != ParseError::None) {
         out.step = Step::Error;
         out.error = e;
@@ -701,10 +741,15 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
 void RequestParser::reset() {
   state_ = State::Head;
   max_body_size_ = initial_max_body_size_; // a per-request limit never leaks to the next request
-  request_ = Request{resource_};
+  request_.method = Method::Get;
+  request_.version = Version::Http11;
+  detail::reset_pmr_string(request_.target, resource_);
+  detail::reset_pmr_string(request_.body, resource_);
+  request_.headers = HeadersReader{};
+  request_.trailers = HeadersReader{};
   body_reader_.start(detail::BodyReader::Framing::None, 0);
   head_size_ = 0;
-  line_.clear();
+  detail::reset_pmr_string(line_, resource_);
   head_writer_ = HeadersWriter{scratch_resource_};
   trailers_writer_ = HeadersWriter{scratch_resource_};
   request_line_parsed_ = false;
@@ -759,9 +804,23 @@ ParseError ResponseParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::None, 0);
     return ParseError::None;
   }
-  const auto te_values = response_.headers.get_all("transfer-encoding");
-  if (!te_values.empty()) {
+  bool has_te = false;
+  bool has_cl = false;
+  for (const auto& [name, value] : response_.headers) {
+    (void)value;
+    if (header_name_equals(name, header_names::transfer_encoding)) {
+      has_te = true;
+    } else if (header_name_equals(name, header_names::content_length)) {
+      has_cl = true;
+    }
+  }
+  if (!has_te && !has_cl) {
+    body_reader_.start(detail::BodyReader::Framing::UntilClose, 0);
+    return ParseError::None;
+  }
+  if (has_te) {
     // Transfer-Encoding overrides Content-Length in a response (RFC 9112 section 6.3)
+    const auto te_values = response_.headers.get_all(header_names::transfer_encoding);
     std::vector<std::string_view> codings;
     for (const auto& te : te_values) {
       for (const auto& c : detail::split_commas(te)) {
@@ -786,29 +845,33 @@ ParseError ResponseParser::validate_head() {
     body_reader_.start(detail::BodyReader::Framing::Chunked, 0);
     return ParseError::None;
   }
-  const auto cl_values = response_.headers.get_all("content-length");
-  if (!cl_values.empty()) {
-    std::uint64_t length = 0;
-    const ParseError e = detail::parse_content_length_list(cl_values, length);
+  bool first = true;
+  std::uint64_t length = 0;
+  for (const auto& [name, value] : response_.headers) {
+    if (!header_name_equals(name, header_names::content_length)) {
+      continue;
+    }
+    const ParseError e = detail::parse_content_length_entry(value, first, length);
     if (e != ParseError::None) {
       return e;
     }
-    if (max_body_size_ != 0 && length > max_body_size_) {
-      return ParseError::BodyTooLarge;
-    }
-    body_reader_.start(detail::BodyReader::Framing::ContentLength, length);
-    return ParseError::None;
   }
-  // no framing information: the body extends until the connection closes
-  body_reader_.start(detail::BodyReader::Framing::UntilClose, 0);
+  if (max_body_size_ != 0 && length > max_body_size_) {
+    return ParseError::BodyTooLarge;
+  }
+  body_reader_.start(detail::BodyReader::Framing::ContentLength, length);
   return ParseError::None;
 }
 
 void ResponseParser::reset_head() {
-  response_ = Response{resource_};
+  response_.status = Status::Ok;
+  response_.version = Version::Http11;
+  detail::reset_pmr_string(response_.body, resource_);
+  response_.headers = HeadersReader{};
+  response_.trailers = HeadersReader{};
   body_reader_.start(detail::BodyReader::Framing::None, 0);
   head_size_ = 0;
-  line_.clear();
+  detail::reset_pmr_string(line_, resource_);
   head_writer_ = HeadersWriter{scratch_resource_};
   trailers_writer_ = HeadersWriter{scratch_resource_};
   flags_.reset(k_status_line_parsed);
@@ -836,7 +899,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
   if (state_ == State::Head) {
     bool head_done = false;
     while (pos < n) {
-      std::pmr::string line;
+      std::string_view line;
       std::uint64_t consumed = 0;
       if (!detail::next_line(data, pos, line_, line, consumed)) {
         head_size_ += consumed;
@@ -858,6 +921,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
         return out;
       }
       if (line.empty()) {
+        line_.clear();
         if (!flags_.test(k_status_line_parsed)) {
           continue; // ignore empty lines before the status-line
         }
@@ -873,6 +937,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
       } else {
         e = detail::parse_header_line(line, head_writer_);
       }
+      line_.clear();
       if (e != ParseError::None) {
         out.step = Step::Error;
         out.error = e;

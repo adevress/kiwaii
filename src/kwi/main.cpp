@@ -1,17 +1,17 @@
-// kwi: the kiwaii command line tool.
+// kwi: the kiwaii command line tool, rewritten on the direct-style effio API.
 //
-//   kwi fetch [curl-style options] URL...   asynchronous HTTP/1.1 client
-//   kwi serve [options]                     asynchronous HTTP/1.1 file server
+//   kwi fetch [curl-style options] URL...   direct-style HTTP/1.1 client
+//   kwi serve [options]                     direct-style HTTP/1.1 file server
 //
-// Both subcommands are single-core and fully asynchronous, driven by a
-// dojio::RingEngine; fetch resolves hostnames with the kiwaii async DNS
-// resolver before connecting.
+// Both subcommands run inside dojio::effio fibers (no callbacks, no blocking
+// network or file I/O on the serving/client fibers).
 
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bitset>
 #include <cerrno>
@@ -38,10 +38,7 @@
 namespace {
 
 namespace http = kiwaii::http;
-namespace dns = kiwaii::dns;
-namespace client = kiwaii::client;
 
-/// Human readable description of an ErrorCode (mirrors dojio::detail::describe).
 std::string describe_error(const dojio::ErrorCode& error) {
   if (std::holds_alternative<dojio::Cancelled>(error)) {
     return "operation cancelled";
@@ -54,7 +51,6 @@ std::string describe_error(const dojio::ErrorCode& error) {
 // ---------------------------------------------------------------------------
 
 struct FetchOptions {
-  /// Flag bit positions packed in a std::bitset (no multiple bool members).
   static constexpr std::size_t k_head = 0;
   static constexpr std::size_t k_include = 1;
   static constexpr std::size_t k_location = 2;
@@ -72,7 +68,6 @@ struct FetchOptions {
   std::string user_agent = "kwi/0.1";
   std::uint32_t max_redirs = 20;
   std::chrono::milliseconds timeout{30000};
-  /// Packed option flags; compression and peer verification are on by default.
   Flags flags{(1ULL << k_compressed) | (1ULL << k_verify_peer)};
 
   [[nodiscard]] bool head() const noexcept { return flags.test(k_head); }
@@ -91,7 +86,6 @@ struct FetchOptions {
   void set_verify_peer(bool value) noexcept { flags.set(k_verify_peer, value); }
 };
 
-/// Splits "Name: value" into a header pair; returns false when malformed.
 bool parse_header_argument(std::string_view argument, std::string& name, std::string& value) {
   const auto colon = argument.find(':');
   if (colon == std::string_view::npos) {
@@ -106,183 +100,57 @@ bool parse_header_argument(std::string_view argument, std::string& name, std::st
   return !name.empty();
 }
 
-/// Writes bytes to stdout or to the file named by output (using libfmt for output).
-bool write_output(const std::string& output, std::string_view data) {
+/// Writes output bytes to stdout or asynchronously to a file through effio.
+dojio::Result<void> write_output(const std::string& output, std::string_view data) {
   if (output.empty() || output == "-") {
     fmt::print("{}", data);
-    return true;
+    return {};
   }
-  std::FILE* file = std::fopen(output.c_str(), "wb"); // C API boundary
-  if (file == nullptr) {
-    fmt::print(stderr, "kwi: cannot open '{}': {}\n", output, std::strerror(errno));
-    return false;
+  auto opened = dojio::effio::open(output, static_cast<std::int32_t>(O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC),
+                                   static_cast<std::uint32_t>(0644));
+  if (!opened.has_value()) {
+    return tl::unexpected(opened.error());
   }
-  fmt::print(file, "{}", data);
-  std::fclose(file); // C API boundary
-  return true;
+  const dojio::FileDescriptor fd = opened->fd;
+  std::uint64_t offset = 0;
+  const std::uint64_t size = static_cast<std::uint64_t>(data.size());
+  dojio::Result<void> result{};
+  while (offset < size) {
+    const std::uint64_t chunk = std::min<std::uint64_t>(size - offset, 64 * 1024);
+    std::string buffer{data.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(chunk))};
+    auto written = dojio::effio::pwrite(fd, offset, std::move(buffer));
+    if (!written.has_value() || written->size == 0) {
+      result = tl::unexpected(written.has_value() ? dojio::ErrorCode{dojio::IoError{-EIO}} : written.error());
+      break;
+    }
+    offset += written->size;
+  }
+  static_cast<void>(dojio::effio::close(fd));
+  return result;
 }
 
-/// Drives the fetch of one or more URLs on a single engine, resolving hosts with
-/// the async DNS resolver and optionally following redirects. The fetcher is
-/// held through a dojio::SharedValue so every reactor callback captures it by
-/// value (never a bare `this`).
-class Fetcher {
-public:
-  /// Shared owner of a Fetcher, captured by every reactor callback.
-  using Ptr = dojio::SharedValue<Fetcher>;
-
-  Fetcher(dojio::RingEngine& engine, const FetchOptions& options, std::vector<http::Url> urls)
-      : engine_(engine), options_(options), urls_(std::move(urls)) {
-    client::SessionCacheOptions cache_options;
-    cache_options.timeout = options_.timeout;
-    cache_options.compression = options_.compressed();
-    cache_options.user_agent = options_.user_agent;
-    cache_options.ca_file = options_.ca_file;
-    cache_options.verify_peer = options_.verify_peer();
-    cache_ = client::HttpSessionCache::make(cache_options);
+std::optional<http::Url> resolve_location(const http::Url& current, std::string_view location,
+                                          std::pmr::memory_resource* resource) {
+  if (location.starts_with("http://") || location.starts_with("https://")) {
+    auto parsed = http::parse_url(location, resource);
+    if (parsed.has_value()) {
+      return *parsed;
+    }
+    return std::nullopt;
   }
-
-  void run(const Ptr& self) {
-    start_next(self);
-    engine_.process(dojio::RingEngine::ProcessMode::Forever);
+  if (!location.empty() && location.front() == '/') {
+    http::Url url{resource};
+    url.scheme = current.scheme;
+    url.host = current.host;
+    url.port = current.port;
+    url.target.assign(location.data(), location.size());
+    return url;
   }
-
-  [[nodiscard]] bool failed() const { return failed_; }
-
-private:
-  void start_next(const Ptr& self) {
-    if (index_ >= urls_.size()) {
-      engine_.request_stop();
-      return;
-    }
-    current_ = urls_[index_];
-    send_request(self);
-  }
-
-  [[nodiscard]] http::Method method() const {
-    if (options_.head()) {
-      return http::Method::Head;
-    }
-    if (options_.method.has_value()) {
-      return *options_.method; // curl -X, validated when parsing the options
-    }
-    return options_.data.empty() ? http::Method::Get : http::Method::Post;
-  }
-
-  void send_request(const Ptr& self) {
-    client::HttpRequestOptions req_options;
-    req_options.body = options_.data;
-    if (!options_.data.empty()) {
-      req_options.content_type = "application/x-www-form-urlencoded";
-    }
-    auto request = client::prepare_http_request(method(), current_, req_options);
-    request.headers.set("user-agent", options_.user_agent);
-    request.headers.set("accept", "*/*");
-    for (const auto& header : options_.headers) {
-      std::string name;
-      std::string value;
-      if (parse_header_argument(header, name, value)) {
-        request.headers.set(name, value);
-      } else if (!options_.silent()) {
-        fmt::print(stderr, "kwi: ignoring malformed header '{}'\n", header);
-      }
-    }
-    if (options_.verbose()) {
-      fmt::print(stderr, "* {} {}\n", http::to_string(request.method), request.url.target);
-    }
-    submit(engine_, std::move(request), cache_,
-           [self](dojio::RingEngine&, dojio::Result<http::Response> result, client::HttpSessionCache) {
-             self->on_response(self, std::move(result));
-           });
-  }
-
-  void on_response(const Ptr& self, dojio::Result<http::Response> result) {
-    if (!result.has_value()) {
-      report_error(fmt::format("request failed: {}", describe_error(result.error())));
-      advance(self);
-      return;
-    }
-    handle_response(self, std::move(*result));
-  }
-
-  void handle_response(const Ptr& self, http::Response response) {
-    const std::uint16_t status = http::value(response.status);
-    if (options_.location() && redirect_count_ < options_.max_redirs && status >= 300 && status < 400) {
-      const auto location = response.header("location");
-      if (location.has_value()) {
-        if (auto target = resolve_location(*location); target.has_value()) {
-          redirect_count_ += 1;
-          if (options_.verbose()) {
-            fmt::print(stderr, "* redirect -> {}\n", target->host + target->target);
-          }
-          current_ = *target;
-          send_request(self); // the session cache opens or reuses the connection
-          return;
-        }
-      }
-    }
-    emit(response, status);
-    advance(self);
-  }
-
-  std::optional<http::Url> resolve_location(std::string_view location) const {
-    if (location.starts_with("http://") || location.starts_with("https://")) {
-      auto parsed = http::parse_url(location);
-      if (parsed.has_value()) {
-        return *parsed;
-      }
-      return std::nullopt;
-    }
-    if (!location.empty() && location.front() == '/') {
-      http::Url url = current_;
-      url.target = std::string{location};
-      return url;
-    }
-    return std::nullopt; // relative redirects are not followed
-  }
-
-  void emit(const http::Response& response, std::uint16_t status) {
-    std::string out;
-    if (options_.include() || options_.head()) {
-      out +=
-          fmt::format("{} {} {}\r\n", http::to_string(response.version), status, http::reason_phrase(response.status));
-      for (const auto& [name, value] : response.headers) {
-        out += fmt::format("{}: {}\r\n", name, value);
-      }
-      out += "\r\n";
-    }
-    if (!options_.head()) {
-      out += response.body;
-    }
-    // -s only silences progress / error messages, not the response body
-    static_cast<void>(write_output(options_.output, out));
-  }
-
-  void report_error(const std::string& message) {
-    failed_ = true;
-    if (!options_.silent()) {
-      fmt::print(stderr, "kwi: {}\n", message);
-    }
-  }
-
-  void advance(const Ptr& self) {
-    redirect_count_ = 0;
-    index_ += 1;
-    start_next(self);
-  }
-
-  dojio::RingEngine& engine_;
-  const FetchOptions& options_;
-  std::vector<http::Url> urls_;
-  std::uint64_t index_ = 0;
-  std::uint32_t redirect_count_ = 0;
-  http::Url current_;
-  client::HttpSessionCache cache_;
-  bool failed_ = false;
-};
+  return std::nullopt;
+}
 
 int run_fetch(int argc, char** argv) {
-  cxxopts::Options options("kwi fetch", "Asynchronous HTTP/1.1 client");
+  cxxopts::Options options("kwi fetch", "Direct-style asynchronous HTTP/1.1 client");
   // clang-format off
   options.add_options()
       ("X,request", "HTTP method to use", cxxopts::value<std::string>())
@@ -342,26 +210,111 @@ int run_fetch(int argc, char** argv) {
   fetch_options.set_verify_peer(result.count("insecure") == 0U);
   fetch_options.timeout = std::chrono::seconds{result["max-time"].as<std::uint32_t>()};
 
-  std::vector<http::Url> urls;
-  for (const auto& text : result["url"].as<std::vector<std::string>>()) {
-    auto url = http::parse_url(text);
-    if (!url.has_value()) {
-      fmt::print(stderr, "kwi fetch: invalid URL '{}': {}\n", text, describe_error(url.error()));
-      return 2;
+  std::vector<std::string> url_texts = result["url"].as<std::vector<std::string>>();
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [&]() -> int {
+    http::ClientOptions client_options;
+    client_options.request_timeout = fetch_options.timeout;
+    client_options.connect_timeout = fetch_options.timeout;
+    client_options.compression = fetch_options.compressed();
+    client_options.user_agent = fetch_options.user_agent;
+    client_options.ca_file = fetch_options.ca_file;
+    client_options.verify_peer = fetch_options.verify_peer();
+    auto client = http::Client::create(client_options);
+    if (!client.has_value()) {
+      fmt::print(stderr, "kwi fetch: {}\n", describe_error(client.error()));
+      return 1;
     }
-    urls.push_back(std::move(*url));
-  }
-
-  auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
-  if (!engine.has_value()) {
-    fmt::print(stderr, "kwi fetch: {}\n", engine.error().message);
+    bool failed = false;
+    for (const auto& text : url_texts) {
+      auto parsed = http::parse_url(text);
+      if (!parsed.has_value()) {
+        fmt::print(stderr, "kwi fetch: invalid URL '{}': {}\n", text, describe_error(parsed.error()));
+        failed = true;
+        continue;
+      }
+      http::Url current = std::move(*parsed);
+      std::uint32_t redirect_count = 0;
+      for (;;) {
+        http::ClientRequest request;
+        if (fetch_options.head()) {
+          request.method = http::Method::Head;
+        } else if (fetch_options.method.has_value()) {
+          request.method = *fetch_options.method;
+        } else {
+          request.method = fetch_options.data.empty() ? http::Method::Get : http::Method::Post;
+        }
+        request.version = http::Version::Http11;
+        request.target.assign(current.target.data(), current.target.size());
+        request.body.assign(fetch_options.data.data(), fetch_options.data.size());
+        request.headers.set(http::header_names::user_agent, fetch_options.user_agent);
+        request.headers.set(http::header_names::accept, "*/*");
+        if (!request.body.empty()) {
+          request.headers.set(http::header_names::content_type, "application/x-www-form-urlencoded");
+        }
+        for (const auto& header : fetch_options.headers) {
+          std::string name;
+          std::string value;
+          if (parse_header_argument(header, name, value)) {
+            request.headers.set(name, value);
+          } else if (!fetch_options.silent()) {
+            fmt::print(stderr, "kwi: ignoring malformed header '{}'\n", header);
+          }
+        }
+        if (fetch_options.verbose()) {
+          fmt::print(stderr, "* {} {}\n", http::to_string(request.method), current.target);
+        }
+        auto response = client->send(current, std::move(request));
+        if (!response.has_value()) {
+          failed = true;
+          if (!fetch_options.silent()) {
+            fmt::print(stderr, "kwi: request failed: {}\n", describe_error(response.error()));
+          }
+          break;
+        }
+        const std::uint16_t status = http::value(response->status);
+        if (fetch_options.location() && redirect_count < fetch_options.max_redirs && status >= 300 && status < 400) {
+          const auto location = response->header(http::header_names::location);
+          if (location.has_value()) {
+            if (auto target = resolve_location(current, *location, std::pmr::get_default_resource());
+                target.has_value()) {
+              redirect_count += 1;
+              if (fetch_options.verbose()) {
+                fmt::print(stderr, "* redirect -> {}{}\n", target->host, target->target);
+              }
+              current = std::move(*target);
+              continue;
+            }
+          }
+        }
+        std::string out;
+        if (fetch_options.include() || fetch_options.head()) {
+          out += fmt::format("{} {} {}\r\n", http::to_string(response->version), status,
+                             http::reason_phrase(response->status));
+          for (const auto& [name, value] : response->headers) {
+            out += fmt::format("{}: {}\r\n", name, value);
+          }
+          out += "\r\n";
+        }
+        if (!fetch_options.head()) {
+          out += response->body;
+        }
+        auto written = write_output(fetch_options.output, out);
+        if (!written.has_value()) {
+          failed = true;
+          if (!fetch_options.silent()) {
+            fmt::print(stderr, "kwi: write failed: {}\n", describe_error(written.error()));
+          }
+        }
+        break;
+      }
+    }
+    return failed ? 1 : 0;
+  });
+  if (!run.has_value()) {
+    fmt::print(stderr, "kwi fetch: {}\n", run.error().message);
     return 1;
   }
-
-  dojio::SharedValue<Fetcher> fetcher = dojio::SharedValue<Fetcher>::make_with_allocator(
-      std::pmr::new_delete_resource(), **engine, fetch_options, std::move(urls));
-  fetcher->run(fetcher);
-  return fetcher->failed() ? 1 : 0;
+  return *run;
 }
 
 // ---------------------------------------------------------------------------
@@ -373,7 +326,6 @@ struct ServeOptions {
   std::string bind = "0.0.0.0";
   std::string directory = ".";
   std::uint32_t threads = 1;
-  /// Flag bit positions packed in a std::bitset (no multiple bool members).
   static constexpr std::size_t k_verbose = 0;
   static constexpr std::size_t k_reuse_port = 1;
   using Flags = std::bitset<2>;
@@ -386,146 +338,191 @@ struct ServeOptions {
 };
 
 std::atomic<bool> g_stop_requested{false};
-
 void handle_sigint(int) { g_stop_requested.store(true); }
 
-/// Reads a whole file with pread(2); false on any error.
-bool read_file(const std::string& path, std::string& out) {
-  const std::int32_t fd = static_cast<std::int32_t>(::open(path.c_str(), O_RDONLY | O_CLOEXEC)); // C API boundary
-  if (fd < 0) {
-    return false;
-  }
-  struct stat info {};
-  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) { // C API boundary
-    ::close(fd);                                           // C API boundary
-    return false;
-  }
-  out.resize(static_cast<std::size_t>(info.st_size));
-  std::uint64_t offset = 0;
-  while (offset < static_cast<std::uint64_t>(out.size())) {
-    const ssize_t n =
-        ::pread(fd, out.data() + static_cast<std::ptrdiff_t>(offset), out.size() - static_cast<std::size_t>(offset),
-                static_cast<off_t>(offset)); // C API boundary
-    if (n <= 0) {
-      ::close(fd); // C API boundary
-      return false;
+std::optional<std::string> percent_decode(std::string_view text) {
+  const auto hex_value = [](char digit) -> std::int32_t {
+    if (digit >= '0' && digit <= '9') {
+      return digit - '0';
     }
-    offset += static_cast<std::uint64_t>(n);
+    if (digit >= 'a' && digit <= 'f') {
+      return digit - 'a' + 10;
+    }
+    if (digit >= 'A' && digit <= 'F') {
+      return digit - 'A' + 10;
+    }
+    return -1;
+  };
+  std::string out;
+  out.reserve(text.size());
+  std::uint64_t i = 0;
+  const std::uint64_t size = static_cast<std::uint64_t>(text.size());
+  while (i < size) {
+    if (text[static_cast<std::uint64_t>(i)] != '%') {
+      out += text[static_cast<std::uint64_t>(i)];
+      i += 1;
+      continue;
+    }
+    if (i + 2 >= size) {
+      return std::nullopt;
+    }
+    const std::int32_t high = hex_value(text[static_cast<std::uint64_t>(i + 1)]);
+    const std::int32_t low = hex_value(text[static_cast<std::uint64_t>(i + 2)]);
+    if (high < 0 || low < 0) {
+      return std::nullopt;
+    }
+    out += static_cast<char>(static_cast<std::uint32_t>(high * 16 + low));
+    i += 3;
   }
-  ::close(fd); // C API boundary
-  return true;
+  return out;
 }
 
-/// Resolves a request target against the document root, rejecting traversal.
-/// Returns nullopt when the path escapes the root.
-std::optional<std::string> safe_path(const std::string& root, std::string_view target) {
+std::optional<std::string> safe_relative_path(std::string_view target) {
   std::string relative;
   std::uint64_t i = 0;
-  while (i < static_cast<std::uint64_t>(target.size())) {
-    while (i < static_cast<std::uint64_t>(target.size()) && target[static_cast<std::size_t>(i)] == '/') {
+  const std::uint64_t size = static_cast<std::uint64_t>(target.size());
+  while (i < size) {
+    while (i < size && target[static_cast<std::uint64_t>(i)] == '/') {
       i += 1;
     }
     const std::uint64_t start = i;
-    while (i < static_cast<std::uint64_t>(target.size()) && target[static_cast<std::size_t>(i)] != '/') {
+    while (i < size && target[static_cast<std::uint64_t>(i)] != '/') {
       i += 1;
     }
-    const std::string_view segment =
-        target.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(i - start));
-    if (segment.empty() || segment == ".") {
+    const std::string_view raw =
+        target.substr(static_cast<std::uint64_t>(start), static_cast<std::uint64_t>(i - start));
+    if (raw.empty()) {
       continue;
     }
-    if (segment == "..") {
+    const std::optional<std::string> segment = percent_decode(raw);
+    if (!segment.has_value() || *segment == ".." || segment->find('/') != std::string::npos ||
+        segment->find('\0') != std::string::npos || segment->find('\\') != std::string::npos ||
+        segment->front() == '.') {
       return std::nullopt;
     }
-    relative += "/";
-    relative += segment;
-  }
-  return root + relative;
-}
-
-bool is_directory(const std::string& path) {
-  struct stat info {};
-  return ::stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode); // C API boundary
-}
-
-void serve_handler(const ServeOptions& options, const http::Request& request, http::ServerResponse& response) {
-  if (request.method != http::Method::Get && request.method != http::Method::Head) {
-    response = http::ServerResponse::make(http::Status::MethodNotAllowed, "method not allowed\n");
-    response.headers.set("allow", "GET, HEAD");
-    return;
-  }
-  auto path = safe_path(options.directory, request.path());
-  if (!path.has_value()) {
-    response = http::ServerResponse::make(http::Status::Forbidden, "forbidden\n");
-    return;
-  }
-  std::string resolved = *path;
-  if (is_directory(resolved)) {
-    if (!resolved.empty() && resolved.back() != '/') {
-      resolved += "/";
+    if (*segment == ".") {
+      continue;
     }
-    resolved += "index.html";
+    if (!relative.empty()) {
+      relative += '/';
+    }
+    relative += *segment;
   }
-  std::string body;
-  if (!read_file(resolved, body)) {
-    response = http::ServerResponse::make(http::Status::NotFound, "not found\n");
-    return;
+  return relative;
+}
+
+http::Status status_for_open_error(const dojio::ErrorCode& error) {
+  if (std::holds_alternative<dojio::IoError>(error)) {
+    switch (std::get<dojio::IoError>(error).value) {
+    case -ENOENT:
+    case -ENOTDIR:
+      return http::Status::NotFound;
+    case -EACCES:
+    case -EPERM:
+    case -ELOOP:
+      return http::Status::Forbidden;
+    case -ENAMETOOLONG:
+      return http::Status::UriTooLong;
+    default:
+      return http::Status::InternalServerError;
+    }
+  }
+  return http::Status::InternalServerError;
+}
+
+http::ServerResponse serve_request(const ServeOptions& options, const http::Request& request,
+                                   dojio::FileDescriptor root) {
+  if (request.method != http::Method::Get && request.method != http::Method::Head) {
+    http::ServerResponse response = http::ServerResponse::make(http::Status::MethodNotAllowed, "method not allowed\n");
+    response.headers.set(http::header_names::allow, "GET, HEAD");
+    return response;
+  }
+  const auto relative = safe_relative_path(request.path());
+  if (!relative.has_value()) {
+    return http::ServerResponse::make(http::Status::Forbidden, "forbidden\n");
+  }
+  std::string path = relative->empty() ? "." : *relative;
+  auto opened =
+      dojio::effio::open_at(root, path, static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  if (!opened.has_value()) {
+    return http::ServerResponse::make(status_for_open_error(opened.error()), "not found\n");
+  }
+  dojio::FileDescriptor fd = opened->fd;
+  auto info = dojio::effio::fstat(fd);
+  if (!info.has_value()) {
+    static_cast<void>(dojio::effio::close(fd));
+    return http::ServerResponse::make(http::Status::InternalServerError, "stat error\n");
+  }
+  if (S_ISDIR(info->st_mode)) {
+    static_cast<void>(dojio::effio::close(fd));
+    const std::string index_path = path == "." ? "index.html" : path + "/index.html";
+    auto index = dojio::effio::open_at(root, index_path,
+                                       static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (!index.has_value()) {
+      return http::ServerResponse::make(http::Status::NotFound, "not found\n");
+    }
+    fd = index->fd;
+    info = dojio::effio::fstat(fd);
+    if (!info.has_value() || !S_ISREG(info->st_mode)) {
+      static_cast<void>(dojio::effio::close(fd));
+      return http::ServerResponse::make(http::Status::NotFound, "not found\n");
+    }
+  } else if (!S_ISREG(info->st_mode)) {
+    static_cast<void>(dojio::effio::close(fd));
+    return http::ServerResponse::make(http::Status::Forbidden, "forbidden\n");
   }
   if (options.verbose()) {
-    fmt::print(stderr, "{} {} -> {}\n", http::to_string(request.method), request.target, resolved);
+    fmt::print(stderr, "{} {} -> {}\n", http::to_string(request.method), request.target, path);
   }
-  response = http::ServerResponse::make(http::Status::Ok, std::move(body), http::mime_type(resolved));
+  const std::uint64_t size = static_cast<std::uint64_t>(info->st_size);
+  http::ServerResponse response = http::ServerResponse::from_file(fd, size, http::mime_type(fd), 0);
+  response.headers.set(http::header_names::x_content_type_options, "nosniff");
+  return response;
 }
 
-/// Re-arms the SIGINT watchdog until g_stop_requested is set, then stops the
-/// server. A free function (not a std::function) so the recursive dojio timer
-/// callback stays a plain lambda and captures only a value (a server handle),
-/// never a pointer or a reference (dojio rule #1).
-void arm_watchdog(dojio::RingEngine& engine, const http::HttpServer& server) {
-  engine.submit(dojio::Timer{std::chrono::milliseconds{200}},
-                [handle = server.share()](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
-                  if (g_stop_requested.load()) {
-                    handle.stop();
-                    return;
-                  }
-                  arm_watchdog(ring, handle);
-                });
-}
-
-/// Runs one engine thread: one HttpServer, one watchdog timer to honor SIGINT.
 void serve_thread(const ServeOptions& options, dojio::Ipv4Endpoint endpoint, std::atomic<bool>& started,
                   std::atomic<std::uint16_t>& bound_port) {
-  auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 1024});
-  if (!engine.has_value()) {
-    fmt::print(stderr, "kwi serve: {}\n", engine.error().message);
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&]() {
+    auto root_opened = dojio::effio::open(options.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (!root_opened.has_value()) {
+      started.store(true);
+      return;
+    }
+    const dojio::FileDescriptor root = root_opened->fd;
+    http::ServerOptions server_options;
+    server_options.set_reuse_port(options.reuse_port());
+    auto server = http::HttpServer::listen(endpoint, std::move(server_options));
+    if (!server.has_value()) {
+      started.store(true);
+      static_cast<void>(dojio::effio::close(root));
+      return;
+    }
+    bound_port.store(server->port());
     started.store(true);
-    return;
-  }
-  http::ServerOptions server_options;
-  server_options.set_reuse_port(options.reuse_port());
-  http::HttpServer server{**engine, endpoint, std::move(server_options)};
-  if (!server.start()) {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        while (!g_stop_requested.load()) {
+          auto slept = dojio::effio::sleep(std::chrono::milliseconds{200});
+          if (!slept.has_value()) {
+            return;
+          }
+        }
+        server->stop();
+      });
+      auto served = server->serve(
+          [&options, root](const http::Request& request) { return serve_request(options, request, root); });
+      sw.cancel();
+      static_cast<void>(served);
+    });
+    static_cast<void>(dojio::effio::close(root));
+  });
+  if (!run.has_value()) {
     started.store(true);
-    return;
   }
-  bound_port.store(server.port());
-  started.store(true);
-
-  submit(**engine, server,
-         http::prepare_accept([options](dojio::RingEngine& ring, http::ResponseWriter slot, const http::Request& req) {
-           http::ServerResponse response;
-           serve_handler(options, req, response);
-           submit(ring, slot, http::prepare_response(std::move(response)),
-                  [](dojio::RingEngine&, dojio::Result<void>) {});
-         }),
-         [](dojio::RingEngine&, dojio::Result<void>) {});
-
-  arm_watchdog(**engine, server);
-  (**engine).process(dojio::RingEngine::ProcessMode::Forever);
 }
 
 int run_serve(int argc, char** argv) {
-  cxxopts::Options options("kwi serve", "Asynchronous HTTP/1.1 file server");
+  cxxopts::Options options("kwi serve", "Direct-style asynchronous HTTP/1.1 file server");
   // clang-format off
   options.add_options()
       ("p,port", "Port to listen on", cxxopts::value<std::uint16_t>()->default_value("8080"))
@@ -568,9 +565,6 @@ int run_serve(int argc, char** argv) {
   ::sigaction(SIGINT, &action, nullptr);  // C API boundary
   ::sigaction(SIGTERM, &action, nullptr); // C API boundary
 
-  // One RingEngine per thread (share-nothing): every engine is only ever touched
-  // from its own thread. The threads communicate through these atomics, never
-  // through RingEngine calls (dojio rule #3).
   const std::uint32_t thread_count = serve_options.threads == 0 ? 1 : serve_options.threads;
   std::vector<std::thread> threads;
   std::atomic<bool> started{false};
@@ -594,7 +588,7 @@ int run_serve(int argc, char** argv) {
 }
 
 void print_usage() {
-  fmt::print("kwi: kiwaii asynchronous HTTP/1.1 tool\n\n"
+  fmt::print("kwi: kiwaii direct-style HTTP/1.1 tool\n\n"
              "usage: kwi <command> [options]\n\n"
              "commands:\n"
              "  fetch   fetch URLs over HTTP/1.1\n"

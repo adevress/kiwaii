@@ -101,7 +101,7 @@ stdenv.mkDerivation (finalAttrs: {
   passthru = { inherit fetchContentSources; };
 
   meta = with lib; {
-    description = "Asynchronous HTTP/1.1 client and server built on dojio";
+    description = "Direct-style asynchronous HTTP/1.1 and DNS toolkit built on dojio effio";
     homepage = "https://github.com/adevress/kiwaii";
     license = licenses.boost;
     platforms = platforms.linux;

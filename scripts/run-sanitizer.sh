@@ -34,6 +34,10 @@ case "${sanitizer}" in
     ;;
 esac
 
+if [[ -n "${KIWAII_DOJIO_CLANG_PKG_CONFIG:-}" ]]; then
+  export PKG_CONFIG_PATH="${KIWAII_DOJIO_CLANG_PKG_CONFIG}:${PKG_CONFIG_PATH:-}"
+fi
+
 cmake -G Ninja -S . -B "$build_dir" \
   -DCMAKE_BUILD_TYPE="$build_type" \
   "$sanitizer_flag" \

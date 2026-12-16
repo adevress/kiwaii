@@ -1,183 +1,174 @@
 #pragma once
 
-/// Asynchronous HTTP/1.1 client built entirely on dojio (io_uring): one
-/// dojio::RingEngine drives the connection with non-blocking operations only.
+/// Direct-style asynchronous HTTP/1.1 client built entirely on dojio::effio.
 ///
-/// The client speaks HTTP/1.1 (RFC 9112 / RFC 9110): keep-alive (one request in
-/// flight per connection, the connection returned to the pool for reuse),
-/// Content-Length and chunked bodies, read-until-close responses, transparent
-/// gzip/deflate decoding of responses, and Expect-free request sending with
-/// Content-Length or chunked framing.
+/// Every operation is a plain function that suspends the calling fiber until
+/// the network exchange completes and returns the response by value: there is
+/// no callback, no operation id and no blocking syscall. The calling thread
+/// must already run inside a dojio::effio fiber.
 ///
-/// The API is value based and follows the dojio operation model:
-///  - HttpSessionCache::make() builds a shared, pimpl session cache (the
-///    connection pool, plus the DNS resolver cache it resolves through);
-///  - prepare_http_request() builds a request value;
-///  - submit(engine, request, cache, callback) drives it; the callback is
-///    invoked as callback(dojio::RingEngine&, dojio::Result<Response>,
-///    HttpSessionCache).
+/// Client exposes a convenience API with an idle keep-alive connection pool
+/// (request/get/post) and an explicit Connection handle for pipelining:
 ///
-/// The cache holds no reference to itself: a submit() creates one independent
-/// per-request state that keeps the cache alive while its operations are in
-/// flight. Each request owns a 16 KiB monotonic scratch arena that backs its
-/// transient header parsing; the response fields are allocated from the cache
-/// resource so they outlive the request.
+///   auto client = http::Client::create();
+///   auto response = client->get("http://127.0.0.1:8080/ping");
 ///
-/// NOT THREAD SAFE (the reactor is not): one cache per reactor thread.
+///   http::Connection connection = ...;
+///   auto responses = connection.pipeline(requests);
+///
+/// The client speaks HTTP/1.1 (RFC 9112 / RFC 9110): keep-alive, Content-Length
+/// and chunked bodies, read-until-close responses, transparent gzip/deflate
+/// decoding, HTTPS with certificate verification, and request/response size
+/// limits and timeouts enabled by default.
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <memory_resource>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
-#include <dojio/dojio_memory.hpp>
-#include <dojio/operation_id.hpp>
 #include <dojio/result.hpp>
-#include <dojio/ring_engine.hpp>
 
-#include <kiwaii/detail/callback.hpp>
 #include <kiwaii/dns/resolver.hpp>
 #include <kiwaii/http/message.hpp>
 #include <kiwaii/http/url.hpp>
 
-namespace kiwaii::client {
+namespace kiwaii::http {
 
-/// Tunables of an HttpSessionCache.
-struct SessionCacheOptions {
-  /// Maximum number of pooled connections kept across origins.
-  std::uint64_t max_connections = 64;
-  /// Connect and inactivity timeout; on expiry pending requests fail with
-  /// IoError{-ETIMEDOUT} and the connection is closed.
-  std::chrono::milliseconds timeout{30000};
+/// Options of one convenience Client request.
+struct RequestOptions {
+  /// Request body (empty for a body-less request).
+  std::string_view body{};
+  /// Content-Type set when the body is not empty.
+  std::string_view content_type = "application/octet-stream";
+};
+
+/// Tunables of an HTTP Client and its connections.
+struct ClientOptions {
+  /// Maximum number of idle keep-alive connections kept pooled across origins.
+  std::uint64_t max_idle_connections = 64;
   /// Maximum accepted size of one response head (status-line + header fields).
   std::uint64_t max_header_size = 64 * 1024;
-  /// Maximum accepted decoded body size (0 = unlimited).
+  /// Maximum accepted decoded response body size (0 = unlimited).
   std::uint64_t max_body_size = 16 * 1024 * 1024;
+  /// Maximum accepted size of a transparently decompressed response body.
+  std::uint64_t max_decompressed_body_size = 16 * 1024 * 1024;
+  /// TCP connect timeout; 0 disables it.
+  std::chrono::milliseconds connect_timeout{10000};
+  /// Per-socket-operation timeout of a request; 0 disables it.
+  std::chrono::milliseconds request_timeout{30000};
+  /// Size of a connection receive buffer and TLS plaintext chunk.
+  std::uint32_t read_buffer_size = 16 * 1024;
   /// Value of the automatic User-Agent header.
   std::string user_agent = "kiwaii-http-client/0.1";
-  /// Size of the per-connection read buffer.
-  std::uint32_t read_buffer_size = 16 * 1024;
   /// PEM CA bundle used as the TLS trust anchor; empty uses the system store.
   std::string ca_file;
+  /// DNS resolver configuration used when a URL host is not an IPv4 literal.
+  dns::ResolverOptions resolver{};
   /// Advertise "Accept-Encoding: gzip, deflate" and decode gzip/deflate responses.
   bool compression = true;
   /// Verify the TLS peer certificate against the trust store and server name.
   bool verify_peer = true;
   /// Disable Nagle's algorithm (TCP_NODELAY) on the connections.
   bool tcp_nodelay = true;
-  /// Upstream resource of the cache's local pool; the pool is the fallback of
-  /// every per-request 16 KiB scratch arena. Its own fallback is the global
-  /// allocator. It must outlive the engine: a pending reactor callback may hold
-  /// the last reference to the cache.
+  /// Memory resource backing response parsing / returned response fields. It
+  /// must outlive every returned Response (the process default resource is safe).
   std::pmr::memory_resource* resource = std::pmr::get_default_resource();
 };
 
-/// Options of one prepared HTTP request.
-struct HttpRequestOptions {
-  /// Request body (empty for a body-less request).
-  std::string_view body{};
-  /// Content-Type set when the body is not empty.
-  std::string_view content_type = "application/octet-stream";
-  /// Memory resource backing every dynamically allocated request field (target,
-  /// headers, body) and the completion callback.
-  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
-};
+class Connection;
 
-namespace detail {
-
-/// Type-erased completion of one client request (dojio::Result<Response>).
-using HttpResponseCallback = kiwaii::detail::Callback<dojio::Result<http::Response>>;
-
-} // namespace detail
-
-/// A prepared HTTP request: method, parsed URL, body and the header builder the
-/// caller may add fields to before submitting.
-struct PreparedHttpRequest {
-  http::Method method = http::Method::Get;
-  http::Url url;
-  http::HeadersWriter headers;
-  std::pmr::string body;
-  std::pmr::memory_resource* resource = std::pmr::get_default_resource();
-  using result_value = http::Response;
-  using result = dojio::Result<result_value>;
-
-  PreparedHttpRequest() = default;
-  /// Constructs an empty request whose fields are allocated with resource (a
-  /// named constructor is needed: a move assignment would not preserve it).
-  explicit PreparedHttpRequest(std::pmr::memory_resource* resource)
-      : url(resource), headers(resource), body(resource), resource(resource) {}
-
-  /// First header value with the given name, if any.
-  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
-};
-
-/// Shared, pimpl HTTP session cache: the pooled connections and the DNS
-/// resolver cache they resolve through. Copies share the same cache; the last
-/// one destroys it.
-class HttpSessionCache {
+/// Direct-style HTTP/1.1 client with a keep-alive connection pool.
+/// Move-only; intended to be used from one scheduler thread.
+class Client {
 public:
-  HttpSessionCache();
-  HttpSessionCache(const HttpSessionCache& other);
-  HttpSessionCache(HttpSessionCache&& other) noexcept;
-  HttpSessionCache& operator=(const HttpSessionCache& other);
-  HttpSessionCache& operator=(HttpSessionCache&& other) noexcept;
-  ~HttpSessionCache();
+  /// Builds a client. No I/O is performed here; /etc/resolv.conf is read lazily
+  /// on the first non-IPv4 host lookup. Validates the size limits.
+  [[nodiscard]] static dojio::Result<Client> create(ClientOptions options = {});
 
-  /// Builds a session cache. resolver defaults to a fresh DNS cache built with
-  /// the default ResolverCacheOptions.
-  [[nodiscard]] static HttpSessionCache make(SessionCacheOptions options = {},
-                                             dns::ResolverCache resolver = dns::ResolverCache::make());
+  Client(Client&& other) noexcept;
+  Client& operator=(Client&& other) noexcept;
+  Client(const Client&) = delete;
+  Client& operator=(const Client&) = delete;
+  ~Client();
 
-  /// True when the cache is usable (it owns an implementation).
-  [[nodiscard]] bool valid() const noexcept;
+  /// Effective options.
+  [[nodiscard]] const ClientOptions& options() const noexcept;
 
-  /// Sends request through the pool and fires callback with the response. The
-  /// callback is invoked as callback(RingEngine&, dojio::Result<Response>,
-  /// HttpSessionCache).
-  template <class Callback>
-  dojio::OperationId submit(dojio::RingEngine& engine, PreparedHttpRequest request, Callback callback) const {
-    static_assert(std::is_invocable_v<Callback&, dojio::RingEngine&, PreparedHttpRequest::result, HttpSessionCache>,
-                  "callback must be invocable as callback(RingEngine&, Result<Response>, HttpSessionCache)");
-    auto adapted = kiwaii::detail::make_callback<PreparedHttpRequest::result>(
-        request.resource, [callback = std::move(callback), cache = *this](dojio::RingEngine& ring,
-                                                                          PreparedHttpRequest::result result) mutable {
-          callback(ring, std::move(result), cache);
-        });
-    return send(engine, std::move(request), std::move(adapted));
+  /// Sends one request through the keep-alive pool. The URL provides the
+  /// origin; request.target, headers and body are sent as provided (defaults
+  /// and Host are filled by the connection).
+  [[nodiscard]] dojio::Result<Response> send(const Url& url, ClientRequest request);
+
+  /// Sends one request through the keep-alive pool.
+  [[nodiscard]] dojio::Result<Response> request(Method method, const Url& url, RequestOptions options = {});
+  [[nodiscard]] dojio::Result<Response> request(Method method, std::string_view url_text, RequestOptions options = {});
+
+  /// Convenience helpers.
+  [[nodiscard]] dojio::Result<Response> get(std::string_view url_text) { return request(Method::Get, url_text); }
+  [[nodiscard]] dojio::Result<Response> get(const Url& url) { return request(Method::Get, url); }
+  [[nodiscard]] dojio::Result<Response> post(std::string_view url_text, std::string_view body,
+                                             std::string_view content_type = "application/x-www-form-urlencoded") {
+    return request(Method::Post, url_text, RequestOptions{body, content_type});
   }
+  [[nodiscard]] dojio::Result<Response> post(const Url& url, std::string_view body,
+                                             std::string_view content_type = "application/x-www-form-urlencoded") {
+    return request(Method::Post, url, RequestOptions{body, content_type});
+  }
+
+  /// Opens a dedicated connection to url, outside the idle pool. The
+  /// connection supports explicit pipelining through Connection::pipeline.
+  [[nodiscard]] dojio::Result<Connection> open(const Url& url);
 
 private:
   struct Impl;
-  explicit HttpSessionCache(dojio::SharedValue<Impl> impl);
-
-  /// Enqueues one request on the pooled connection of its origin. Defined in
-  /// the library (the pimpl is incomplete here).
-  dojio::OperationId send(dojio::RingEngine& engine, PreparedHttpRequest request,
-                          dojio::BoxPtr<detail::HttpResponseCallback> callback) const;
-
-  dojio::SharedValue<Impl> impl_;
+  explicit Client(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
 };
 
-/// Submits request through cache. The callback is invoked as
-/// callback(RingEngine&, dojio::Result<Response>, HttpSessionCache). Found by
-/// ADL on the PreparedHttpRequest / HttpSessionCache arguments.
-///
-/// Returns k_invalid_operation_id: the send may begin with an asynchronous DNS
-/// resolve and spans several reactor operations, so it is not cancellable as a
-/// single operation id.
-template <class Callback>
-dojio::OperationId submit(dojio::RingEngine& engine, PreparedHttpRequest request, HttpSessionCache cache,
-                          Callback callback) {
-  return cache.submit(engine, std::move(request), std::move(callback));
-}
+/// A direct-style HTTP/1.1 connection (plain TCP or TLS over TCP).
+/// Move-only. Send and receive are ordered; pipeline() coalesces several
+/// requests in one write and reads the responses in order.
+class Connection {
+public:
+  Connection(Connection&& other) noexcept;
+  Connection& operator=(Connection&& other) noexcept;
+  Connection(const Connection&) = delete;
+  Connection& operator=(const Connection&) = delete;
+  ~Connection();
 
-/// Builds a prepared request for method / url. The URL's Host field and the
-/// body are filled from url and options; the client adds the remaining defaults
-/// (User-Agent, Accept-Encoding, Connection, Content-Length) when sending.
-[[nodiscard]] PreparedHttpRequest prepare_http_request(http::Method method, http::Url url,
-                                                       HttpRequestOptions options = {});
+  /// Serializes and sends one request (fills Host/User-Agent/Connection and
+  /// framing defaults when absent). Validates the target and header fields.
+  [[nodiscard]] dojio::Result<void> send(ClientRequest request);
 
-} // namespace kiwaii::client
+  /// Reads the next response; request_method is the method of the matching
+  /// request (HEAD responses carry no body).
+  [[nodiscard]] dojio::Result<Response> receive(Method request_method);
+
+  /// send() followed by receive().
+  [[nodiscard]] dojio::Result<Response> exchange(ClientRequest request);
+
+  /// Sends all requests in one coalesced write, then reads exactly
+  /// requests.size() responses in order. On any error the connection becomes
+  /// unusable.
+  [[nodiscard]] dojio::Result<std::vector<Response>> pipeline(const std::vector<ClientRequest>& requests);
+
+  /// Closes the connection (idempotent).
+  [[nodiscard]] dojio::Result<void> close();
+
+  /// True while the socket is open and the connection can still be reused.
+  [[nodiscard]] bool valid() const noexcept;
+
+private:
+  struct Impl;
+  friend class Client;
+  explicit Connection(std::unique_ptr<Impl> impl);
+  static dojio::Result<Connection> connect_new(const ClientOptions& options, std::string host, std::uint16_t port,
+                                               bool tls, const std::vector<dojio::IpEndpoint>& endpoints);
+  std::unique_ptr<Impl> impl_;
+};
+
+} // namespace kiwaii::http
