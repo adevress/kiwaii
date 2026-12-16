@@ -19,6 +19,7 @@
 namespace http = kiwaii::http;
 using kiwaii::test::RawConn;
 using kiwaii::test::run_fiber;
+using kiwaii::test::text_response;
 
 namespace {
 
@@ -49,10 +50,10 @@ struct RouterServer {
         const std::uint16_t bound_port = server->port();
         promise->set_value(bound_port);
         auto* server_ptr = &*server;
-        auto served = server->serve([&](const http::Request& request) -> dojio::Result<http::ServerResponse> {
+        auto served = server->serve([&](const http::Request& request) -> dojio::Result<http::ServerResponseBuilder> {
           if (request.path() == "/__stop") {
             server_ptr->stop();
-            return http::ServerResponse::make(http::Status::Ok, "bye\n");
+            return text_response(http::Status::Ok, "bye\n");
           }
           return router.dispatch(request);
         });
@@ -82,28 +83,28 @@ struct RouterServer {
 TEST_CASE("router: static, parameter, catch-all, 404 and 405") {
   RouterServer server;
   server.start([](http::Router& router) {
-    router.get("/hello", [](const http::Request&) { return http::ServerResponse::make(http::Status::Ok, "hello"); });
+    router.get("/hello", [](const http::Request&) { return text_response(http::Status::Ok, "hello"); });
     router.get("/users/{{id}}", [](const http::Request&, const http::RouteParams& params) {
-      return http::ServerResponse::make(http::Status::Ok, std::string{"user:"} + std::string{params.get("id")});
+      return text_response(http::Status::Ok, std::string{"user:"} + std::string{params.get("id")});
     });
     router.post("/users/{{id}}", [](const http::Request&, const http::RouteParams& params) {
-      return http::ServerResponse::make(http::Status::Ok, std::string{"post:"} + std::string{params.get("id")});
+      return text_response(http::Status::Ok, std::string{"post:"} + std::string{params.get("id")});
     });
     router.get("/static/{{path...}}", [](const http::Request&, const http::RouteParams& params) {
-      return http::ServerResponse::make(http::Status::Ok, std::string{"asset:"} + std::string{params.get("path")});
+      return text_response(http::Status::Ok, std::string{"asset:"} + std::string{params.get("path")});
     });
     // backtracking: the static /a/b/d must not shadow the parameter route /a/{{x}}/c
     router.get("/a/{{x}}/c", [](const http::Request&, const http::RouteParams& params) {
-      return http::ServerResponse::make(http::Status::Ok, std::string{"param:"} + std::string{params.get("x")});
+      return text_response(http::Status::Ok, std::string{"param:"} + std::string{params.get("x")});
     });
-    router.get("/a/b/d", [](const http::Request&) { return http::ServerResponse::make(http::Status::Ok, "static"); });
+    router.get("/a/b/d", [](const http::Request&) { return text_response(http::Status::Ok, "static"); });
     // direct-style asynchronous handler: suspends the connection fiber before replying
-    router.get("/slow", [](const http::Request&) -> dojio::Result<http::ServerResponse> {
+    router.get("/slow", [](const http::Request&) -> dojio::Result<http::ServerResponseBuilder> {
       auto slept = dojio::effio::sleep(std::chrono::milliseconds{5});
       if (!slept.has_value()) {
         return tl::unexpected(slept.error());
       }
-      return http::ServerResponse::make(http::Status::Ok, "after sleep");
+      return text_response(http::Status::Ok, "after sleep");
     });
   });
   REQUIRE(server.port != 0);
@@ -150,9 +151,7 @@ TEST_CASE("router: static, parameter, catch-all, 404 and 405") {
 
 TEST_CASE("router: pattern validation rejects malformed routes") {
   http::Router router;
-  const auto any = [](const http::Request&, const http::RouteParams&) {
-    return http::ServerResponse::make(http::Status::Ok, "ok");
-  };
+  const auto any = [](const http::Request&, const http::RouteParams&) { return text_response(http::Status::Ok, "ok"); };
   CHECK(router.add(http::Method::Get, "/a/{{x}}", any));
   CHECK_FALSE(router.add(http::Method::Get, "/a/{{}}", any));
   CHECK_FALSE(router.add(http::Method::Get, "/a/{{...}}", any));
@@ -169,8 +168,7 @@ TEST_CASE("router: pattern validation rejects malformed routes") {
 TEST_CASE("client + server: direct-style client request through the pool") {
   RouterServer server;
   server.start([](http::Router& router) {
-    router.get("/hello",
-               [](const http::Request&) { return http::ServerResponse::make(http::Status::Ok, "hello world"); });
+    router.get("/hello", [](const http::Request&) { return text_response(http::Status::Ok, "hello world"); });
   });
   REQUIRE(server.port != 0);
 

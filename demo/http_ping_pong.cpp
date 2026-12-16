@@ -131,12 +131,16 @@ void run_server(const Options& options) {
     g_server_ready.store(true);
     auto* server_ptr = &*server;
     const double cpu_start = thread_cpu_seconds();
-    auto served = server->serve([server_ptr](const http::Request& request) -> http::ServerResponse {
+    auto served = server->serve([server_ptr](const http::Request& request) -> http::ServerResponseBuilder {
       if (request.path() == "/quit") {
         server_ptr->stop();
-        return http::ServerResponse::make(http::Status::Ok, "bye");
+        http::ServerResponseBuilder response;
+        response.status = http::Status::Ok;
+        response.headers.set(http::header_names::content_type, "text/plain; charset=utf-8");
+        response.body = "bye";
+        return response;
       }
-      http::ServerResponse response;
+      http::ServerResponseBuilder response;
       response.status = http::Status::Ok;
       response.body = "pong";
       return response;

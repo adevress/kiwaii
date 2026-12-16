@@ -365,38 +365,6 @@ bool Request::expect_continue() const {
   return false;
 }
 
-ServerResponse ServerResponse::make(Status status, std::string_view body, std::string_view content_type,
-                                    std::pmr::memory_resource* resource) {
-  ServerResponse res{resource};
-  res.status = status;
-  res.headers.set(header_names::content_type, content_type);
-  res.body.assign(body.data(), body.size());
-  return res;
-}
-
-ServerResponse ServerResponse::from_file(dojio::FileDescriptor source, std::uint64_t size,
-                                         std::string_view content_type, std::uint64_t offset,
-                                         std::pmr::memory_resource* resource) {
-  ServerResponse res{resource};
-  res.status = Status::Ok;
-  res.headers.set(header_names::content_type, content_type);
-  res.body_kind = BodyKind::File;
-  res.file = source;
-  res.file_offset = offset;
-  res.file_size = size;
-  return res;
-}
-
-ServerResponse ServerResponse::stream_response(dojio::BoxPtr<BodySource> source, std::string_view content_type,
-                                               std::pmr::memory_resource* resource) {
-  ServerResponse res{resource};
-  res.status = Status::Ok;
-  res.headers.set(header_names::content_type, content_type);
-  res.body_kind = BodyKind::Stream;
-  res.stream = std::move(source);
-  return res;
-}
-
 bool ClientRequest::expect_continue() const {
   const auto expect = header(header_names::expect);
   if (!expect.has_value()) {

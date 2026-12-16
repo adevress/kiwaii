@@ -16,8 +16,8 @@
 /// Matching prefers a static segment over a parameter at every step and
 /// backtracks when a static branch dead-ends. The router answers 404 when no
 /// route matches and 405 (with an Allow header) when a route matches the path
-/// but not the method. Handler callables return ServerResponse or
-/// dojio::Result<ServerResponse> and may suspend the fiber on direct-style I/O.
+/// but not the method. Handler callables return ServerResponseBuilder or
+/// dojio::Result<ServerResponseBuilder> and may suspend the fiber on direct-style I/O.
 
 #include <array>
 #include <cstdint>
@@ -111,19 +111,19 @@ struct RouteHandlerBase {
   RouteHandlerBase& operator=(const RouteHandlerBase&) = delete;
   virtual ~RouteHandlerBase() = default;
 
-  virtual dojio::Result<ServerResponse> call(const Request& request, const RouteParams& params) = 0;
+  virtual dojio::Result<ServerResponseBuilder> call(const Request& request, const RouteParams& params) = 0;
 };
 
 template <class Function> struct RouteHandlerModel final : RouteHandlerBase {
   explicit RouteHandlerModel(Function function) : function_(std::move(function)) {}
 
-  dojio::Result<ServerResponse> call(const Request& request, const RouteParams& params) override {
+  dojio::Result<ServerResponseBuilder> call(const Request& request, const RouteParams& params) override {
     using Return = std::decay_t<std::invoke_result_t<Function&, const Request&, const RouteParams&>>;
-    if constexpr (std::is_same_v<Return, ServerResponse>) {
-      return dojio::Result<ServerResponse>{function_(request, params)};
+    if constexpr (std::is_same_v<Return, ServerResponseBuilder>) {
+      return dojio::Result<ServerResponseBuilder>{function_(request, params)};
     } else {
-      static_assert(std::is_same_v<Return, dojio::Result<ServerResponse>>,
-                    "route handler must return ServerResponse or Result<ServerResponse>");
+      static_assert(std::is_same_v<Return, dojio::Result<ServerResponseBuilder>>,
+                    "route handler must return ServerResponseBuilder or Result<ServerResponseBuilder>");
       return function_(request, params);
     }
   }
@@ -135,13 +135,13 @@ template <class Function> struct RouteHandlerModel final : RouteHandlerBase {
 template <class Function> struct RouteHandlerOneArgModel final : RouteHandlerBase {
   explicit RouteHandlerOneArgModel(Function function) : function_(std::move(function)) {}
 
-  dojio::Result<ServerResponse> call(const Request& request, const RouteParams&) override {
+  dojio::Result<ServerResponseBuilder> call(const Request& request, const RouteParams&) override {
     using Return = std::decay_t<std::invoke_result_t<Function&, const Request&>>;
-    if constexpr (std::is_same_v<Return, ServerResponse>) {
-      return dojio::Result<ServerResponse>{function_(request)};
+    if constexpr (std::is_same_v<Return, ServerResponseBuilder>) {
+      return dojio::Result<ServerResponseBuilder>{function_(request)};
     } else {
-      static_assert(std::is_same_v<Return, dojio::Result<ServerResponse>>,
-                    "route handler must return ServerResponse or Result<ServerResponse>");
+      static_assert(std::is_same_v<Return, dojio::Result<ServerResponseBuilder>>,
+                    "route handler must return ServerResponseBuilder or Result<ServerResponseBuilder>");
       return function_(request);
     }
   }
@@ -224,10 +224,12 @@ public:
 
   /// Matches request and returns the selected handler's response, or a
   /// generated 404 / 405 response. May suspend through the selected handler.
-  [[nodiscard]] dojio::Result<ServerResponse> dispatch(const Request& request) const;
+  [[nodiscard]] dojio::Result<ServerResponseBuilder> dispatch(const Request& request) const;
 
   /// Callable facade so a Router can be passed directly to HttpServer::serve.
-  [[nodiscard]] dojio::Result<ServerResponse> operator()(const Request& request) const { return dispatch(request); }
+  [[nodiscard]] dojio::Result<ServerResponseBuilder> operator()(const Request& request) const {
+    return dispatch(request);
+  }
 
   /// Number of registered (method, pattern) routes.
   [[nodiscard]] std::uint64_t size() const noexcept { return route_count_; }

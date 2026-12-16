@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -111,6 +112,19 @@ void set_tcp_nodelay(std::int32_t fd) {
   return std::holds_alternative<dojio::IoError>(error) && std::get<dojio::IoError>(error).value == -ETIMEDOUT;
 }
 
+[[nodiscard]] std::string_view memory_body_view(const ServerResponseBuilder::Body& body) {
+  if (const auto* text = std::get_if<std::pmr::string>(&body)) {
+    return *text;
+  }
+  if (const auto* bytes = std::get_if<std::pmr::vector<std::byte>>(&body)) {
+    if (bytes->empty()) {
+      return {};
+    }
+    return {reinterpret_cast<const char*>(bytes->data()), bytes->size()};
+  }
+  return {};
+}
+
 } // namespace
 
 /// Server implementation state shared by the accept loop and connection fibers.
@@ -175,12 +189,13 @@ private:
 
   void send_error(ParseError error, bool& close_after);
   bool handle_request(Request& request, bool& close_after);
-  bool send_response(const Request& request, ServerResponse& response, bool& close_after);
-  bool stream_file_response(const Request& request, ServerResponse& response, bool& close_after);
-  bool stream_source_response(const Request& request, ServerResponse& response, bool& close_after);
+  bool send_response(const Request& request, ServerResponseBuilder& response, bool& close_after);
+  bool stream_file_response(const Request& request, ServerResponseBuilder& response, bool& close_after);
+  bool stream_source_response(const Request& request, ServerResponseBuilder& response, bool& close_after);
 
-  void serialize_memory_response(const Request& request, ServerResponse& response, std::string& out, bool& close_after);
-  void serialize_head_only(const Request& request, ServerResponse& response, std::string& out, bool chunked,
+  void serialize_memory_response(const Request& request, ServerResponseBuilder& response, std::string& out,
+                                 bool& close_after);
+  void serialize_head_only(const Request& request, ServerResponseBuilder& response, std::string& out, bool chunked,
                            std::optional<std::uint64_t> content_length);
   [[nodiscard]] bool decompress_request(Request& request, bool& close_after);
 
@@ -284,7 +299,7 @@ bool ServerConnection::decompress_request(Request& request, bool& close_after) {
   return true;
 }
 
-void ServerConnection::serialize_head_only(const Request& request, ServerResponse& response, std::string& out,
+void ServerConnection::serialize_head_only(const Request& request, ServerResponseBuilder& response, std::string& out,
                                            bool chunked, std::optional<std::uint64_t> content_length) {
   out += to_string(request.version);
   out += ' ';
@@ -356,17 +371,19 @@ void ServerConnection::serialize_head_only(const Request& request, ServerRespons
   out += "\r\n";
 }
 
-void ServerConnection::serialize_memory_response(const Request& request, ServerResponse& response, std::string& out,
-                                                 bool& close_after) {
+void ServerConnection::serialize_memory_response(const Request& request, ServerResponseBuilder& response,
+                                                 std::string& out, bool& close_after) {
   const bool head_only = request.method == Method::Head;
   const bool send_body = !head_only && !body_forbidden(response.status);
-  if (server_.options.compression() && send_body && response.body.size() >= server_.options.compression_min_size &&
+  std::string_view body = memory_body_view(response.body);
+  if (server_.options.compression() && send_body && body.size() >= server_.options.compression_min_size &&
       !response.headers.contains(header_names::content_encoding)) {
     const auto accept = request.header(header_names::accept_encoding).value_or("");
     if (const auto encoding = select_encoding(accept); encoding.has_value() && *encoding != Encoding::Identity) {
-      auto compressed = compress(*encoding, response.body, server_.options.compression_level, 0);
+      auto compressed = compress(*encoding, body, server_.options.compression_level, 0);
       if (compressed.has_value()) {
-        response.body = std::pmr::string{*compressed, &arena_};
+        response.body.emplace<std::pmr::string>(*compressed, &arena_);
+        body = memory_body_view(response.body);
         response.headers.set(header_names::content_encoding, std::string{to_string(*encoding)});
         add_vary_accept_encoding(response.headers);
       }
@@ -421,7 +438,7 @@ void ServerConnection::serialize_memory_response(const Request& request, ServerR
     char len_buf[20];
     out += header_names::content_length;
     out += ": ";
-    out += format_uint(len_buf, sizeof(len_buf), response.body.size());
+    out += format_uint(len_buf, sizeof(len_buf), static_cast<std::uint64_t>(body.size()));
     out += "\r\n";
   }
   if (!request.keep_alive()) {
@@ -442,16 +459,18 @@ void ServerConnection::serialize_memory_response(const Request& request, ServerR
   }
   out += "\r\n";
   if (send_body) {
-    out.append(response.body.data(), response.body.size());
+    out.append(body.data(), body.size());
   }
 }
 
-bool ServerConnection::stream_file_response(const Request& request, ServerResponse& response, bool& close_after) {
-  const dojio::FileDescriptor source = response.file;
+bool ServerConnection::stream_file_response(const Request& request, ServerResponseBuilder& response,
+                                            bool& close_after) {
+  auto& file_body = std::get<ServerResponseBuilder::FileBody>(response.body);
+  const dojio::FileDescriptor source = file_body.descriptor;
   const bool head_only = request.method == Method::Head;
   const bool send_body = !head_only && !body_forbidden(response.status);
-  const std::uint64_t total_size = response.file_size;
-  const std::uint64_t start_offset = response.file_offset;
+  const std::uint64_t total_size = file_body.size;
+  const std::uint64_t start_offset = file_body.offset;
 
   if (!request.keep_alive()) {
     close_after = true;
@@ -459,12 +478,12 @@ bool ServerConnection::stream_file_response(const Request& request, ServerRespon
   serialize_head_only(request, response, out_, false, total_size);
   if (!send_body) {
     kiwaii::detail::close_fd(source);
-    response.file = dojio::FileDescriptor{-1};
+    file_body.descriptor = dojio::FileDescriptor{-1};
     return true;
   }
   if (!flush_out()) {
     kiwaii::detail::close_fd(source);
-    response.file = dojio::FileDescriptor{-1};
+    file_body.descriptor = dojio::FileDescriptor{-1};
     return false;
   }
   std::uint64_t offset = start_offset;
@@ -496,33 +515,35 @@ bool ServerConnection::stream_file_response(const Request& request, ServerRespon
     }
   }
   kiwaii::detail::close_fd(source);
-  response.file = dojio::FileDescriptor{-1};
+  file_body.descriptor = dojio::FileDescriptor{-1};
   return ok;
 }
 
-bool ServerConnection::stream_source_response(const Request& request, ServerResponse& response, bool& close_after) {
-  if (!response.stream) {
+bool ServerConnection::stream_source_response(const Request& request, ServerResponseBuilder& response,
+                                              bool& close_after) {
+  auto& stream = std::get<dojio::BoxPtr<BodySource>>(response.body);
+  if (!stream) {
     return true;
   }
   const bool head_only = request.method == Method::Head;
   const bool send_body = !head_only && !body_forbidden(response.status);
-  const std::optional<std::uint64_t> announced = response.stream->size();
+  const std::optional<std::uint64_t> announced = stream->size();
   if (!request.keep_alive()) {
     close_after = true;
   }
   serialize_head_only(request, response, out_, !announced.has_value(), announced);
   if (!send_body) {
-    response.stream.reset();
+    stream.reset();
     return true;
   }
   if (!flush_out()) {
-    response.stream.reset();
+    stream.reset();
     return false;
   }
   std::uint64_t written = 0;
   bool ok = true;
   for (;;) {
-    auto chunk = response.stream->next();
+    auto chunk = stream->next();
     if (!chunk.has_value()) {
       ok = false;
       break;
@@ -555,44 +576,48 @@ bool ServerConnection::stream_source_response(const Request& request, ServerResp
     out_ = "0\r\n\r\n";
     ok = flush_out();
   }
-  response.stream.reset();
+  stream.reset();
   return ok;
 }
 
-bool ServerConnection::send_response(const Request& request, ServerResponse& response, bool& close_after) {
-  switch (response.body_kind) {
-  case ServerResponse::BodyKind::File:
-    return stream_file_response(request, response, close_after);
-  case ServerResponse::BodyKind::Stream:
-    return stream_source_response(request, response, close_after);
-  case ServerResponse::BodyKind::Memory:
-  default:
-    serialize_memory_response(request, response, out_, close_after);
-    if (out_.size() > server_.options.max_output_buffer_size) {
-      return flush_out();
-    }
-    return true;
-  }
+bool ServerConnection::send_response(const Request& request, ServerResponseBuilder& response, bool& close_after) {
+  return std::visit(
+      [&](auto& body) -> bool {
+        using Body = std::decay_t<decltype(body)>;
+        static_cast<void>(body);
+        if constexpr (std::is_same_v<Body, std::pmr::string> || std::is_same_v<Body, std::pmr::vector<std::byte>>) {
+          serialize_memory_response(request, response, out_, close_after);
+          if (out_.size() > server_.options.max_output_buffer_size) {
+            return flush_out();
+          }
+          return true;
+        } else if constexpr (std::is_same_v<Body, ServerResponseBuilder::FileBody>) {
+          return stream_file_response(request, response, close_after);
+        } else {
+          return stream_source_response(request, response, close_after);
+        }
+      },
+      response.body);
 }
 
 bool ServerConnection::handle_request(Request& request, bool& close_after) {
   if (!decompress_request(request, close_after)) {
     return true; // send_error already populated out_ and close_after
   }
-  dojio::Result<ServerResponse> result = tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+  dojio::Result<ServerResponseBuilder> result = tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
   try {
     result = handler_.call(request);
   } catch (...) {
     result = tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
   }
   if (!result.has_value()) {
-    ServerResponse error_response{&arena_};
+    ServerResponseBuilder error_response{&arena_};
     error_response.status = Status::InternalServerError;
     error_response.headers.set(header_names::content_type, "text/plain; charset=utf-8");
     error_response.body = "internal server error\n";
     return send_response(request, error_response, close_after);
   }
-  ServerResponse response = std::move(*result);
+  ServerResponseBuilder response = std::move(*result);
   if (!request.keep_alive()) {
     close_after = true;
   }

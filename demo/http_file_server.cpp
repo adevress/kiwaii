@@ -3,10 +3,10 @@
 // A single process runs an HTTP/1.1 server on one thread and one effio
 // scheduler. Every request is handled by a plain direct-style handler that
 // suspends its connection fiber on dojio::effio file I/O (openat, fstat,
-// directory streaming, pread) and returns a ServerResponse value. There is no
+// directory streaming, pread) and returns a ServerResponseBuilder value. There is no
 // callback and no blocking read/write/open on the server thread.
 //
-// Files are streamed by the server through Response::from_file: the handler
+// Files are streamed by the server through ServerResponseBuilder::FileBody: the handler
 // only opens/stats the file, the connection fiber reads and sends chunks with
 // effio::pread. Directory listings use effio::opendir_generator (an effect
 // generator) and escape every name with the public kiwaii helpers.
@@ -217,11 +217,15 @@ struct ListingEntry {
   bool is_directory = false;
 };
 
-http::ServerResponse reply_text(http::Status status, std::string_view body) {
-  return http::ServerResponse::make(status, body, "text/plain; charset=utf-8");
+http::ServerResponseBuilder reply_text(http::Status status, std::string_view body) {
+  http::ServerResponseBuilder response;
+  response.status = status;
+  response.headers.set(http::header_names::content_type, "text/plain; charset=utf-8");
+  response.body.emplace<std::pmr::string>().assign(body.data(), body.size());
+  return response;
 }
 
-http::ServerResponse list_directory(dojio::FileDescriptor root, const std::string& relative,
+http::ServerResponseBuilder list_directory(dojio::FileDescriptor root, const std::string& relative,
                                     std::string_view url_path) {
   auto generator = dojio::effio::opendir_generator(root, relative.empty() ? "." : relative);
   if (!generator.has_value()) {
@@ -280,7 +284,7 @@ http::ServerResponse list_directory(dojio::FileDescriptor root, const std::strin
     html += "</a></li>\n";
   }
   html += "</ul>\n<hr>\n</body>\n</html>\n";
-  http::ServerResponse response;
+  http::ServerResponseBuilder response;
   response.status = http::Status::Ok;
   response.headers.set(http::header_names::content_type, "text/html; charset=utf-8");
   response.headers.set(http::header_names::x_content_type_options, "nosniff");
@@ -288,9 +292,9 @@ http::ServerResponse list_directory(dojio::FileDescriptor root, const std::strin
   return response;
 }
 
-http::ServerResponse handle_request(const http::Request& request, dojio::FileDescriptor root) {
+http::ServerResponseBuilder handle_request(const http::Request& request, dojio::FileDescriptor root) {
   if (request.method != http::Method::Get) {
-    http::ServerResponse response = reply_text(http::Status::MethodNotAllowed, "method not allowed\n");
+    http::ServerResponseBuilder response = reply_text(http::Status::MethodNotAllowed, "method not allowed\n");
     response.headers.set(http::header_names::allow, "GET");
     return response;
   }
@@ -324,8 +328,9 @@ http::ServerResponse handle_request(const http::Request& request, dojio::FileDes
     return reply_text(http::Status::Forbidden, "forbidden\n");
   }
   const std::uint64_t size = static_cast<std::uint64_t>(info->st_size);
-  http::ServerResponse response =
-      http::ServerResponse::from_file(fd, size, http::mime_type(fd), 0);
+  http::ServerResponseBuilder response;
+  response.headers.set(http::header_names::content_type, http::mime_type(fd));
+  response.body.emplace<http::ServerResponseBuilder::FileBody>(http::ServerResponseBuilder::FileBody{fd, 0, size});
   response.headers.set(http::header_names::x_content_type_options, "nosniff");
   return response;
 }

@@ -2,15 +2,18 @@
 
 /// Core HTTP/1.1 message types: Version, Status, the received messages
 /// (Request / Response) whose header sections are parsed into a HeadersReader,
-/// the messages being sent (ClientRequest / ServerResponse) whose header
+/// the messages being sent (ClientRequest / ServerResponseBuilder) whose header
 /// sections are built with a HeadersWriter, and the helpers that derive message
 /// semantics (keep-alive, framing, serialization).
 
+#include <cstddef>
 #include <cstdint>
 #include <memory_resource>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
+#include <vector>
 
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
@@ -243,44 +246,33 @@ public:
 };
 
 /// An HTTP response being sent by a server: its header section is built with a
-/// HeadersWriter, its body is either an in-memory string, a file descriptor
-/// range (streamed with effio::pread) or a pull-based BodySource.
-struct ServerResponse {
-  /// How the body is produced.
-  enum class BodyKind : std::uint8_t { Memory, File, Stream };
+/// HeadersWriter, its body is either an in-memory string or byte vector, a file
+/// descriptor range (streamed with effio::pread) or a pull-based BodySource.
+struct ServerResponseBuilder {
+  /// File descriptor range streamed by the server. Ownership of descriptor is
+  /// transferred to the response (the server closes it after sending or on
+  /// failure).
+  struct FileBody {
+    dojio::FileDescriptor descriptor{-1};
+    /// Byte offset in the file where the body starts.
+    std::uint64_t offset = 0;
+    /// Number of bytes to stream.
+    std::uint64_t size = 0;
+  };
+
+  /// In-memory string or bytes, file range, or pull-based producer (owned).
+  using Body = std::variant<std::pmr::string, std::pmr::vector<std::byte>, FileBody, dojio::BoxPtr<BodySource>>;
 
   Status status = Status::Ok;
   Version version = Version::Http11;
   HeadersWriter headers;
-  std::pmr::string body;
-  BodyKind body_kind = BodyKind::Memory;
-  /// Kind::File: descriptor streamed by the server; ownership is transferred to
-  /// the response (the server closes it after sending or on failure).
-  dojio::FileDescriptor file{-1};
-  /// Kind::File: byte offset in file where the body starts.
-  std::uint64_t file_offset = 0;
-  /// Kind::File: number of bytes to stream.
-  std::uint64_t file_size = 0;
-  /// Kind::Stream: pull-based producer (owned by the response).
-  dojio::BoxPtr<BodySource> stream;
+  Body body;
 
-  ServerResponse() = default;
+  ServerResponseBuilder() = default;
   /// Constructs an empty response whose fields are allocated with resource.
-  explicit ServerResponse(std::pmr::memory_resource* resource) : headers(resource), body(resource) {}
+  explicit ServerResponseBuilder(std::pmr::memory_resource* resource)
+      : headers(resource), body(std::in_place_type<std::pmr::string>, resource) {}
 
-  /// Builds a simple response with the given status and body (and a Content-Type).
-  static ServerResponse make(Status status, std::string_view body = {},
-                             std::string_view content_type = "text/plain; charset=utf-8",
-                             std::pmr::memory_resource* resource = std::pmr::get_default_resource());
-  /// Builds a response whose body is streamed from source (Content-Length = size).
-  static ServerResponse from_file(dojio::FileDescriptor source, std::uint64_t size,
-                                  std::string_view content_type = "application/octet-stream", std::uint64_t offset = 0,
-                                  std::pmr::memory_resource* resource = std::pmr::get_default_resource());
-  /// Builds a response whose body is pulled from source (chunked unless source
-  /// reports its size).
-  static ServerResponse stream_response(dojio::BoxPtr<BodySource> source,
-                                        std::string_view content_type = "application/octet-stream",
-                                        std::pmr::memory_resource* resource = std::pmr::get_default_resource());
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
 };

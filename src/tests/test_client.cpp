@@ -19,6 +19,7 @@ using kiwaii::test::RawRequestReader;
 using kiwaii::test::RawServer;
 using kiwaii::test::run_fiber;
 using kiwaii::test::RunningServer;
+using kiwaii::test::text_response;
 
 namespace {
 
@@ -326,17 +327,17 @@ TEST_CASE("pmr: parse_url allocates from the supplied resource") {
 
 TEST_CASE("client: end-to-end against the kiwaii server") {
   RunningServer srv;
-  srv.start([](const http::Request& req) -> http::ServerResponse {
+  srv.start([](const http::Request& req) -> http::ServerResponseBuilder {
     if (req.path() == "/echo") {
       const std::string echo =
           std::string{http::to_string(req.method)} + " " + std::string{req.target} + "\n" + std::string{req.body};
-      return http::ServerResponse::make(http::Status::Ok, echo);
+      return text_response(http::Status::Ok, echo);
     }
     if (req.path() == "/big") {
       static const std::string body(20000, 'y');
-      return http::ServerResponse::make(http::Status::Ok, body, "text/plain");
+      return text_response(http::Status::Ok, body, "text/plain");
     }
-    return http::ServerResponse::make(http::Status::NotFound, "nope\n");
+    return text_response(http::Status::NotFound, "nope\n");
   });
   REQUIRE(srv.port != 0);
 

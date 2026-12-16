@@ -28,6 +28,15 @@
 
 namespace kiwaii::test {
 
+inline kiwaii::http::ServerResponseBuilder text_response(kiwaii::http::Status status, std::string_view body,
+                                                         std::string_view content_type = "text/plain; charset=utf-8") {
+  kiwaii::http::ServerResponseBuilder response;
+  response.status = status;
+  response.headers.set(kiwaii::http::header_names::content_type, content_type);
+  response.body.emplace<std::pmr::string>().assign(body.data(), body.size());
+  return response;
+}
+
 /// Blocking raw TCP connection to 127.0.0.1:port (test-side client).
 struct RawConn {
   std::int32_t fd = -1;
@@ -222,15 +231,15 @@ struct RunningServer {
         promise->set_value(bound_port);
         auto* server_ptr = &*server;
         auto served =
-            server->serve([&](const kiwaii::http::Request& req) -> dojio::Result<kiwaii::http::ServerResponse> {
+            server->serve([&](const kiwaii::http::Request& req) -> dojio::Result<kiwaii::http::ServerResponseBuilder> {
               if (req.path() == "/__stop") {
                 server_ptr->stop();
-                return kiwaii::http::ServerResponse::make(kiwaii::http::Status::Ok, "bye\n");
+                return text_response(kiwaii::http::Status::Ok, "bye\n");
               }
               auto response = handler(req);
               using Return = std::decay_t<decltype(response)>;
-              if constexpr (std::is_same_v<Return, kiwaii::http::ServerResponse>) {
-                return dojio::Result<kiwaii::http::ServerResponse>{std::move(response)};
+              if constexpr (std::is_same_v<Return, kiwaii::http::ServerResponseBuilder>) {
+                return dojio::Result<kiwaii::http::ServerResponseBuilder>{std::move(response)};
               } else {
                 return response;
               }

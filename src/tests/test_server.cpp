@@ -25,6 +25,7 @@
 namespace http = kiwaii::http;
 using kiwaii::test::RawConn;
 using kiwaii::test::RunningServer;
+using kiwaii::test::text_response;
 
 namespace {
 
@@ -37,34 +38,33 @@ std::string big_text() {
 }
 
 auto test_handler() {
-  return [](const http::Request& req) -> http::ServerResponse {
+  return [](const http::Request& req) -> http::ServerResponseBuilder {
     const std::string_view path = req.path();
     if (path == "/hello") {
-      return http::ServerResponse::make(http::Status::Ok, "hello world");
+      return text_response(http::Status::Ok, "hello world");
     }
     if (path == "/echo") {
       const std::string echo =
           std::string{http::to_string(req.method)} + " " + std::string{req.target} + "\n" + std::string{req.body};
-      return http::ServerResponse::make(http::Status::Ok, echo,
-                                        req.header("content-type").value_or("text/plain; charset=utf-8"));
+      return text_response(http::Status::Ok, echo, req.header("content-type").value_or("text/plain; charset=utf-8"));
     }
     if (path == "/big") {
       static const std::string body = big_text();
-      return http::ServerResponse::make(http::Status::Ok, body, "text/plain; charset=utf-8");
+      return text_response(http::Status::Ok, body, "text/plain; charset=utf-8");
     }
     if (path == "/upload" && req.method == http::Method::Post) {
       auto form = http::parse_multipart_body(req.header("content-type").value_or(""), req.body);
       if (!form.has_value()) {
-        return http::ServerResponse::make(http::Status::BadRequest, "multipart parse error\n");
+        return text_response(http::Status::BadRequest, "multipart parse error\n");
       }
       std::string report = "parts=" + std::to_string(form->parts.size()) + "\n";
       for (const auto& part : form->parts) {
         report += "name=" + part.name().value_or("?") + " filename=" + part.filename().value_or("-") +
                   " size=" + std::to_string(part.data.size()) + "\n";
       }
-      return http::ServerResponse::make(http::Status::Ok, std::move(report));
+      return text_response(http::Status::Ok, std::move(report));
     }
-    return http::ServerResponse::make(http::Status::NotFound, "nope\n");
+    return text_response(http::Status::NotFound, "nope\n");
   };
 }
 
@@ -501,13 +501,17 @@ TEST_CASE("server: streamed response is delivered in full with the announced len
   REQUIRE(source_fd >= 0);
   const std::uint64_t size = static_cast<std::uint64_t>(stream_payload().size());
   RunningServer srv;
-  srv.start([source_fd, size](const http::Request& req) -> http::ServerResponse {
+  srv.start([source_fd, size](const http::Request& req) -> http::ServerResponseBuilder {
     if (req.path() == "/echo") {
-      return http::ServerResponse::make(http::Status::Ok, "echo\n");
+      return text_response(http::Status::Ok, "echo\n");
     }
     const std::uint64_t announced = req.path() == "/short" ? size + 1000 : size;
     const std::int32_t copy = static_cast<std::int32_t>(::dup(source_fd));
-    return http::ServerResponse::from_file(dojio::FileDescriptor{copy}, announced, "text/plain; charset=utf-8");
+    http::ServerResponseBuilder response;
+    response.headers.set(http::header_names::content_type, "text/plain; charset=utf-8");
+    response.body.emplace<http::ServerResponseBuilder::FileBody>(
+        http::ServerResponseBuilder::FileBody{dojio::FileDescriptor{copy}, 0, announced});
+    return response;
   });
   REQUIRE(srv.port != 0);
 
@@ -538,9 +542,12 @@ TEST_CASE("server: streamed response is delivered in full with the announced len
 
 TEST_CASE("server: a produced body is chunked when no Content-Length is set") {
   RunningServer srv;
-  srv.start([](const http::Request&) -> http::ServerResponse {
+  srv.start([](const http::Request&) -> http::ServerResponseBuilder {
     auto source = dojio::BoxPtr<ChunkSource>::make();
-    return http::ServerResponse::stream_response(std::move(source), "text/plain; charset=utf-8");
+    http::ServerResponseBuilder response;
+    response.headers.set(http::header_names::content_type, "text/plain; charset=utf-8");
+    response.body.emplace<dojio::BoxPtr<http::BodySource>>(std::move(source));
+    return response;
   });
   RawConn c{srv.port};
   REQUIRE(c.ok());
@@ -556,8 +563,8 @@ TEST_CASE("server: a produced body is chunked when no Content-Length is set") {
 
 TEST_CASE("server: header injection in a handler response is dropped") {
   RunningServer srv;
-  srv.start([](const http::Request&) -> http::ServerResponse {
-    auto response = http::ServerResponse::make(http::Status::Ok, "ok");
+  srv.start([](const http::Request&) -> http::ServerResponseBuilder {
+    auto response = text_response(http::Status::Ok, "ok");
     response.headers.set("x-bad", "value\r\ninjected: 1");
     response.headers.set("x-good", "yes");
     return response;
@@ -572,12 +579,12 @@ TEST_CASE("server: header injection in a handler response is dropped") {
 
 TEST_CASE("server: stop cancels an in-flight suspended handler") {
   RunningServer srv;
-  srv.start([](const http::Request&) -> dojio::Result<http::ServerResponse> {
+  srv.start([](const http::Request&) -> dojio::Result<http::ServerResponseBuilder> {
     auto slept = dojio::effio::sleep(std::chrono::seconds{5});
     if (!slept.has_value()) {
       return tl::unexpected(slept.error());
     }
-    return http::ServerResponse::make(http::Status::Ok, "done");
+    return text_response(http::Status::Ok, "done");
   });
   RawConn c{srv.port};
   REQUIRE(c.ok());
@@ -614,7 +621,7 @@ TEST_CASE("server: pipelined requests keep intact headers across arena reuse") {
   RunningServer srv;
   srv.start([](const http::Request& req) {
     const std::string value{req.header("x-test").value_or("missing")};
-    return http::ServerResponse::make(http::Status::Ok, value);
+    return text_response(http::Status::Ok, value);
   });
   RawConn c{srv.port};
   REQUIRE(c.ok());

@@ -109,11 +109,26 @@ TEST_CASE("serialize_request with chunked transfer encoding") {
   CHECK(wire == "POST /chunked HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n");
 }
 
-TEST_CASE("ServerResponse::make sets status, body and content type") {
-  auto res = http::ServerResponse::make(http::Status::NotFound, "nope", "text/plain");
+TEST_CASE("ServerResponseBuilder stores its body in a variant") {
+  http::ServerResponseBuilder res;
+  res.status = http::Status::NotFound;
+  res.headers.set(http::header_names::content_type, "text/plain");
+  res.body.emplace<std::pmr::string>().assign("nope");
   CHECK(http::value(res.status) == 404);
-  CHECK(res.body == "nope");
+  CHECK(std::get<std::pmr::string>(res.body) == "nope");
   CHECK(*res.header("content-type") == "text/plain");
+
+  http::ServerResponseBuilder file_response;
+  file_response.body.emplace<http::ServerResponseBuilder::FileBody>(
+      http::ServerResponseBuilder::FileBody{dojio::FileDescriptor{3}, 7, 11});
+  const auto& file_body = std::get<http::ServerResponseBuilder::FileBody>(file_response.body);
+  CHECK(file_body.descriptor.value() == 3);
+  CHECK(file_body.offset == 7);
+  CHECK(file_body.size == 11);
+
+  http::ServerResponseBuilder bytes_response;
+  bytes_response.body.emplace<std::pmr::vector<std::byte>>().push_back(std::byte{0x42});
+  CHECK(std::get<std::pmr::vector<std::byte>>(bytes_response.body).size() == 1);
 }
 
 TEST_CASE("method: known verbs map to the enum and back") {

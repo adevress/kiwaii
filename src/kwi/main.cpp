@@ -430,28 +430,36 @@ http::Status status_for_open_error(const dojio::ErrorCode& error) {
   return http::Status::InternalServerError;
 }
 
-http::ServerResponse serve_request(const ServeOptions& options, const http::Request& request,
-                                   dojio::FileDescriptor root) {
+http::ServerResponseBuilder text_response(http::Status status, std::string_view body) {
+  http::ServerResponseBuilder response;
+  response.status = status;
+  response.headers.set(http::header_names::content_type, "text/plain; charset=utf-8");
+  response.body.emplace<std::pmr::string>().assign(body.data(), body.size());
+  return response;
+}
+
+http::ServerResponseBuilder serve_request(const ServeOptions& options, const http::Request& request,
+                                          dojio::FileDescriptor root) {
   if (request.method != http::Method::Get && request.method != http::Method::Head) {
-    http::ServerResponse response = http::ServerResponse::make(http::Status::MethodNotAllowed, "method not allowed\n");
+    http::ServerResponseBuilder response = text_response(http::Status::MethodNotAllowed, "method not allowed\n");
     response.headers.set(http::header_names::allow, "GET, HEAD");
     return response;
   }
   const auto relative = safe_relative_path(request.path());
   if (!relative.has_value()) {
-    return http::ServerResponse::make(http::Status::Forbidden, "forbidden\n");
+    return text_response(http::Status::Forbidden, "forbidden\n");
   }
   std::string path = relative->empty() ? "." : *relative;
   auto opened =
       dojio::effio::open_at(root, path, static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (!opened.has_value()) {
-    return http::ServerResponse::make(status_for_open_error(opened.error()), "not found\n");
+    return text_response(status_for_open_error(opened.error()), "not found\n");
   }
   dojio::FileDescriptor fd = opened->fd;
   auto info = dojio::effio::fstat(fd);
   if (!info.has_value()) {
     static_cast<void>(dojio::effio::close(fd));
-    return http::ServerResponse::make(http::Status::InternalServerError, "stat error\n");
+    return text_response(http::Status::InternalServerError, "stat error\n");
   }
   if (S_ISDIR(info->st_mode)) {
     static_cast<void>(dojio::effio::close(fd));
@@ -459,23 +467,25 @@ http::ServerResponse serve_request(const ServeOptions& options, const http::Requ
     auto index = dojio::effio::open_at(root, index_path,
                                        static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     if (!index.has_value()) {
-      return http::ServerResponse::make(http::Status::NotFound, "not found\n");
+      return text_response(http::Status::NotFound, "not found\n");
     }
     fd = index->fd;
     info = dojio::effio::fstat(fd);
     if (!info.has_value() || !S_ISREG(info->st_mode)) {
       static_cast<void>(dojio::effio::close(fd));
-      return http::ServerResponse::make(http::Status::NotFound, "not found\n");
+      return text_response(http::Status::NotFound, "not found\n");
     }
   } else if (!S_ISREG(info->st_mode)) {
     static_cast<void>(dojio::effio::close(fd));
-    return http::ServerResponse::make(http::Status::Forbidden, "forbidden\n");
+    return text_response(http::Status::Forbidden, "forbidden\n");
   }
   if (options.verbose()) {
     fmt::print(stderr, "{} {} -> {}\n", http::to_string(request.method), request.target, path);
   }
   const std::uint64_t size = static_cast<std::uint64_t>(info->st_size);
-  http::ServerResponse response = http::ServerResponse::from_file(fd, size, http::mime_type(fd), 0);
+  http::ServerResponseBuilder response;
+  response.headers.set(http::header_names::content_type, http::mime_type(fd));
+  response.body.emplace<http::ServerResponseBuilder::FileBody>(http::ServerResponseBuilder::FileBody{fd, 0, size});
   response.headers.set(http::header_names::x_content_type_options, "nosniff");
   return response;
 }
@@ -560,7 +570,7 @@ int run_serve(int argc, char** argv) {
     return 2;
   }
 
-  struct sigaction action {};
+  struct sigaction action{};
   action.sa_handler = handle_sigint;
   ::sigaction(SIGINT, &action, nullptr);  // C API boundary
   ::sigaction(SIGTERM, &action, nullptr); // C API boundary

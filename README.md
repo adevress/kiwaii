@@ -63,12 +63,15 @@ auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 
   }
   kiwaii::http::Router router;
   router.get("/ping", [](const kiwaii::http::Request&) {
-    return kiwaii::http::ServerResponse::make(kiwaii::http::Status::Ok, "pong");
+    kiwaii::http::ServerResponseBuilder response;
+    response.body = "pong";
+    return response;
   });
   router.get("/users/{{id}}", [](const kiwaii::http::Request&,
                                  const kiwaii::http::RouteParams& params) {
-    return kiwaii::http::ServerResponse::make(
-        kiwaii::http::Status::Ok, std::string{"user "} + std::string{params.get("id")});
+    kiwaii::http::ServerResponseBuilder response;
+    response.body = std::string{"user "} + std::string{params.get("id")};
+    return response;
   });
   auto served = server->serve(router); // returns on stop() or scope cancellation
   return served.has_value() ? 0 : 1;
@@ -80,25 +83,32 @@ A handler is any callable `Response(const Request&)` or
 may perform file, socket or timer I/O with `dojio::effio` before returning:
 
 ```cpp
-server->serve([](const kiwaii::http::Request&) -> dojio::Result<kiwaii::http::ServerResponse> {
+server->serve([](const kiwaii::http::Request&) -> dojio::Result<kiwaii::http::ServerResponseBuilder> {
+  kiwaii::http::ServerResponseBuilder response;
   auto opened = dojio::effio::open("/etc/hostname", O_RDONLY);
   if (!opened.has_value()) {
-    return kiwaii::http::ServerResponse::make(kiwaii::http::Status::NotFound, "not found\n");
+    response.status = kiwaii::http::Status::NotFound;
+    response.body = "not found\n";
+    return response;
   }
   auto info = dojio::effio::fstat(opened->fd);
   if (!info.has_value()) {
-    return kiwaii::http::ServerResponse::make(kiwaii::http::Status::InternalServerError, "stat error\n");
+    response.status = kiwaii::http::Status::InternalServerError;
+    response.body = "stat error\n";
+    return response;
   }
   // The server streams the descriptor and closes it after sending.
-  return kiwaii::http::ServerResponse::from_file(opened->fd, static_cast<std::uint64_t>(info->st_size),
-                                                 "text/plain");
+  response.headers.set(kiwaii::http::header_names::content_type, "text/plain");
+  response.body.emplace<kiwaii::http::ServerResponseBuilder::FileBody>(
+      kiwaii::http::ServerResponseBuilder::FileBody{opened->fd, 0, static_cast<std::uint64_t>(info->st_size)});
+  return response;
 });
 ```
 
 `server.stop()` stops the accept loop and cancels active connection fibers on
-the same scheduler thread. `ServerResponse` bodies are in-memory strings, file
-descriptor ranges (`from_file`), or pull-based `BodySource` objects
-(`stream_response`), with fixed-length or chunked framing.
+the same scheduler thread. `ServerResponseBuilder::body` is a `std::variant` of
+`std::pmr::string`, `std::pmr::vector<std::byte>`, `ServerResponseBuilder::FileBody`,
+or `dojio::BoxPtr<BodySource>`, with fixed-length or chunked framing.
 
 ### HTTP client
 

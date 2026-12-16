@@ -61,9 +61,12 @@ void append_allow(const detail::RouteNode& node, std::string& out) {
 }
 
 /// Builds a minimal status response, optionally with an Allow header.
-ServerResponse make_status(Status status, std::string_view body, std::pmr::memory_resource* resource,
-                           std::string_view allow = {}) {
-  ServerResponse response = ServerResponse::make(status, body, "text/plain; charset=utf-8", resource);
+ServerResponseBuilder make_status(Status status, std::string_view body, std::pmr::memory_resource* resource,
+                                  std::string_view allow = {}) {
+  ServerResponseBuilder response{resource};
+  response.status = status;
+  response.headers.set(header_names::content_type, "text/plain; charset=utf-8");
+  response.body.emplace<std::pmr::string>(resource).assign(body.data(), body.size());
   if (!allow.empty()) {
     response.headers.set(header_names::allow, allow);
   }
@@ -239,7 +242,7 @@ bool Router::add(Method method, std::string_view pattern, dojio::BoxPtr<detail::
   return true;
 }
 
-dojio::Result<ServerResponse> Router::dispatch(const Request& request) const {
+dojio::Result<ServerResponseBuilder> Router::dispatch(const Request& request) const {
   const std::string_view target = request.target;
   const std::size_t query = target.find('?');
   const std::string_view path = query == std::string_view::npos ? target : target.substr(0, query);

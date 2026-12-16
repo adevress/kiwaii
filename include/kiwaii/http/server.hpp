@@ -4,7 +4,7 @@
 ///
 /// The server owns one listening socket and runs one fiber per accepted
 /// connection. A request handler is a plain direct-style callable returning a
-/// ServerResponse (or dojio::Result<ServerResponse>): it may itself perform
+/// ServerResponseBuilder (or dojio::Result<ServerResponseBuilder>): it may itself perform
 /// asynchronous file, socket or timer I/O through dojio::effio before
 /// returning. There is no callback, no ResponseWriter and no lifecycle handle.
 ///
@@ -130,19 +130,19 @@ struct RequestHandlerBase {
   RequestHandlerBase& operator=(const RequestHandlerBase&) = delete;
   virtual ~RequestHandlerBase() = default;
 
-  virtual dojio::Result<ServerResponse> call(const Request& request) = 0;
+  virtual dojio::Result<ServerResponseBuilder> call(const Request& request) = 0;
 };
 
 template <class Function> struct RequestHandlerModel final : RequestHandlerBase {
   explicit RequestHandlerModel(Function function) : function_(std::move(function)) {}
 
-  dojio::Result<ServerResponse> call(const Request& request) override {
+  dojio::Result<ServerResponseBuilder> call(const Request& request) override {
     using Return = std::decay_t<std::invoke_result_t<Function&, const Request&>>;
-    if constexpr (std::is_same_v<Return, ServerResponse>) {
-      return dojio::Result<ServerResponse>{function_(request)};
+    if constexpr (std::is_same_v<Return, ServerResponseBuilder>) {
+      return dojio::Result<ServerResponseBuilder>{function_(request)};
     } else {
-      static_assert(std::is_same_v<Return, dojio::Result<ServerResponse>>,
-                    "server handler must return ServerResponse or Result<ServerResponse>");
+      static_assert(std::is_same_v<Return, dojio::Result<ServerResponseBuilder>>,
+                    "server handler must return ServerResponseBuilder or Result<ServerResponseBuilder>");
       return function_(request);
     }
   }
@@ -185,14 +185,15 @@ public:
 
   /// Runs the accept loop and one fiber per connection until stop() or the
   /// surrounding structured scope is cancelled. handler is invoked as
-  /// handler(const Request&) and must return ServerResponse or
-  /// dojio::Result<ServerResponse>; it may suspend on direct-style I/O.
+  /// handler(const Request&) and must return ServerResponseBuilder or
+  /// dojio::Result<ServerResponseBuilder>; it may suspend on direct-style I/O.
   template <class Handler> dojio::Result<void> serve(Handler&& handler) {
     static_assert(std::is_invocable_v<Handler&, const Request&>,
                   "server handler must be invocable as handler(const Request&)");
     using Return = std::decay_t<std::invoke_result_t<Handler&, const Request&>>;
-    static_assert(std::is_same_v<Return, ServerResponse> || std::is_same_v<Return, dojio::Result<ServerResponse>>,
-                  "server handler must return ServerResponse or Result<ServerResponse>");
+    static_assert(std::is_same_v<Return, ServerResponseBuilder> ||
+                      std::is_same_v<Return, dojio::Result<ServerResponseBuilder>>,
+                  "server handler must return ServerResponseBuilder or Result<ServerResponseBuilder>");
     return serve_impl(detail::make_request_handler(resource(), std::forward<Handler>(handler)));
   }
 
