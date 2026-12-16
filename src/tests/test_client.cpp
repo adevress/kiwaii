@@ -41,6 +41,32 @@ std::string lower(std::string_view s) {
   return out;
 }
 
+std::vector<std::byte> bytes_of(std::string_view text) {
+  std::vector<std::byte> out(text.size());
+  for (std::size_t i = 0; i < text.size(); i += 1) {
+    out[i] = static_cast<std::byte>(static_cast<unsigned char>(text[i]));
+  }
+  return out;
+}
+
+class RequestChunkSource final : public http::BodySource {
+public:
+  RequestChunkSource() : chunks_{bytes_of("streamed "), bytes_of("body")} {}
+
+  [[nodiscard]] dojio::Result<std::span<std::byte>> next() override {
+    if (index_ >= chunks_.size()) {
+      return std::span<std::byte>{};
+    }
+    const std::span<std::byte> chunk{chunks_[index_].data(), chunks_[index_].size()};
+    index_ += 1;
+    return chunk;
+  }
+
+private:
+  std::vector<std::vector<std::byte>> chunks_;
+  std::size_t index_ = 0;
+};
+
 } // namespace
 
 TEST_CASE("client: GET with a Content-Length response") {
@@ -193,11 +219,11 @@ TEST_CASE("client: pipeline sends one coalesced write and returns ordered respon
     if (!connection.has_value()) {
       return tl::unexpected(connection.error());
     }
-    std::vector<http::ClientRequest> requests;
+    std::vector<http::ClientRequestBuilder> requests;
     for (int i = 0; i < 4; i += 1) {
-      http::ClientRequest request;
+      http::ClientRequestBuilder request;
       request.method = http::Method::Get;
-      request.target = "/" + std::to_string(i);
+      request.url.target = "/" + std::to_string(i);
       requests.push_back(std::move(request));
     }
     auto responses = connection->pipeline(std::move(requests));
@@ -371,6 +397,37 @@ TEST_CASE("client: end-to-end against the kiwaii server") {
   CHECK(run->value()[0] == "GET /echo?a=1\n");
   CHECK(run->value()[1] == "POST /echo\npayload body");
   CHECK(run->value()[2] == std::string(20000, 'y'));
+}
+
+TEST_CASE("client: streams a BodySource request body with chunked framing") {
+  RunningServer srv;
+  srv.start([](const http::Request& req) -> http::ServerResponseBuilder {
+    if (req.path() == "/echo") {
+      return text_response(http::Status::Ok, req.body);
+    }
+    return text_response(http::Status::NotFound, "nope\n");
+  });
+  REQUIRE(srv.port != 0);
+
+  const auto run = run_fiber([&]() -> dojio::Result<std::string> {
+    auto client = http::Client::create();
+    if (!client.has_value()) {
+      return tl::unexpected(client.error());
+    }
+    http::ClientRequestBuilder request;
+    request.method = http::Method::Put;
+    request.url = loopback_url(srv.port, "/echo");
+    auto source = dojio::BoxPtr<RequestChunkSource>::make();
+    request.body.emplace<dojio::BoxPtr<http::BodySource>>(std::move(source));
+    auto response = client->send(std::move(request));
+    if (!response.has_value()) {
+      return tl::unexpected(response.error());
+    }
+    return std::string{response->body.data(), response->body.size()};
+  });
+  REQUIRE(run.has_value());
+  REQUIRE(run->has_value());
+  CHECK(run->value() == "streamed body");
 }
 
 TEST_CASE("client: a closed pooled connection is replaced by a fresh one") {

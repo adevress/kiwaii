@@ -2,7 +2,7 @@
 
 /// Core HTTP/1.1 message types: Version, Status, the received messages
 /// (Request / Response) whose header sections are parsed into a HeadersReader,
-/// the messages being sent (ClientRequest / ServerResponseBuilder) whose header
+/// the messages being sent (ClientRequestBuilder / ServerResponseBuilder) whose header
 /// sections are built with a HeadersWriter, and the helpers that derive message
 /// semantics (keep-alive, framing, serialization).
 
@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory_resource>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -20,6 +21,7 @@
 #include <dojio/result.hpp>
 
 #include <kiwaii/http/headers.hpp>
+#include <kiwaii/http/url.hpp>
 
 namespace kiwaii::http {
 
@@ -206,32 +208,13 @@ struct Response {
   }
 };
 
-/// An HTTP request being sent by a client: its header section is built with a
-/// HeadersWriter and serialized by serialize_request().
-struct ClientRequest {
-  Method method = Method::Get;
-  std::pmr::string target;
-  Version version = Version::Http11;
-  HeadersWriter headers;
-  std::pmr::string body;
-
-  ClientRequest() = default;
-  /// Constructs an empty request whose fields are allocated with resource.
-  explicit ClientRequest(std::pmr::memory_resource* resource) : target(resource), headers(resource), body(resource) {}
-
-  /// First header value with the given name, if any.
-  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
-  /// True when the request carries "Expect: 100-continue".
-  [[nodiscard]] bool expect_continue() const;
-};
-
-/// Pull-based response body source for a server response.
+/// Pull-based request or response body source.
 ///
 /// next() is a direct-style call: it may suspend the connection fiber through
-/// dojio::effio (file or network I/O). The returned view stays valid until the
-/// next call to next() or the destruction of the source. Returning std::nullopt
-/// ends the body. A source whose size() is known is framed with Content-Length;
-/// otherwise the server uses chunked transfer encoding.
+/// dojio::effio (file or network I/O). The returned span stays valid until the
+/// next call to next() or the destruction of the source. Returning an empty
+/// span ends the body. A source whose size() is known is framed with
+/// Content-Length; otherwise the message uses chunked transfer encoding.
 class BodySource {
 public:
   BodySource() = default;
@@ -239,29 +222,57 @@ public:
   BodySource& operator=(const BodySource&) = delete;
   virtual ~BodySource() = default;
 
-  /// Produces the next chunk, std::nullopt at end of body, or an error.
-  [[nodiscard]] virtual dojio::Result<std::optional<std::string_view>> next() = 0;
+  /// Produces the next chunk of body bytes, an empty span at end of body, or an
+  /// error.
+  [[nodiscard]] virtual dojio::Result<std::span<std::byte>> next() = 0;
   /// Total body length when known in advance.
   [[nodiscard]] virtual std::optional<std::uint64_t> size() const noexcept { return std::nullopt; }
 };
 
-/// An HTTP response being sent by a server: its header section is built with a
-/// HeadersWriter, its body is either an in-memory string or byte vector, a file
-/// descriptor range (streamed with effio::pread) or a pull-based BodySource.
-struct ServerResponseBuilder {
-  /// File descriptor range streamed by the server. Ownership of descriptor is
-  /// transferred to the response (the server closes it after sending or on
-  /// failure).
-  struct FileBody {
-    dojio::FileDescriptor descriptor{-1};
-    /// Byte offset in the file where the body starts.
-    std::uint64_t offset = 0;
-    /// Number of bytes to stream.
-    std::uint64_t size = 0;
-  };
+/// File descriptor range streamed as a message body. Ownership of descriptor is
+/// transferred to the message builder; the transport closes it after sending or
+/// on failure.
+struct MessageFileBody {
+  dojio::FileDescriptor descriptor{-1};
+  /// Byte offset in the file where the body starts.
+  std::uint64_t offset = 0;
+  /// Number of bytes to stream.
+  std::uint64_t size = 0;
+};
 
-  /// In-memory string or bytes, file range, or pull-based producer (owned).
-  using Body = std::variant<std::pmr::string, std::pmr::vector<std::byte>, FileBody, dojio::BoxPtr<BodySource>>;
+/// Body of a message being built for sending: in-memory string or bytes, file
+/// range, or pull-based producer (owned).
+using MessageBody =
+    std::variant<std::pmr::string, std::pmr::vector<std::byte>, MessageFileBody, dojio::BoxPtr<BodySource>>;
+
+/// An HTTP request being sent by a client: its URL, header section and body
+/// are built with this type and serialized by serialize_request().
+struct ClientRequestBuilder {
+  using FileBody = MessageFileBody;
+  using Body = MessageBody;
+
+  Url url;
+  Method method = Method::Get;
+  Version version = Version::Http11;
+  HeadersWriter headers;
+  Body body;
+
+  ClientRequestBuilder() = default;
+  /// Constructs an empty request whose fields are allocated with resource.
+  explicit ClientRequestBuilder(std::pmr::memory_resource* resource)
+      : url(resource), headers(resource), body(std::in_place_type<std::pmr::string>, resource) {}
+
+  /// First header value with the given name, if any.
+  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
+  /// True when the request carries "Expect: 100-continue".
+  [[nodiscard]] bool expect_continue() const;
+};
+
+/// An HTTP response being sent by a server: its header section is built with a
+/// HeadersWriter and its body is streamed or buffered according to Body.
+struct ServerResponseBuilder {
+  using FileBody = MessageFileBody;
+  using Body = MessageBody;
 
   Status status = Status::Ok;
   Version version = Version::Http11;
@@ -286,19 +297,41 @@ struct ClientRequestDefaults {
   bool keep_alive = false;
 };
 
+namespace detail {
+
+/// Known size of a message body, or nullopt when produced by a streaming source
+/// of unknown length.
+[[nodiscard]] std::optional<std::uint64_t> message_body_size(const MessageBody& body);
+
+/// Framing selected when serializing a client request head.
+struct RequestFraming {
+  bool chunked = false;
+};
+
+/// Serializes the request line and header fields (without the body) to out,
+/// filling missing defaults. body_size is the known body length or nullopt when
+/// unknown; unknown lengths select chunked transfer encoding unless the caller
+/// already provided a framing field. Returns the body framing selected.
+[[nodiscard]] RequestFraming serialize_request_head_into(std::string& out, const ClientRequestBuilder& request,
+                                                         const ClientRequestDefaults& defaults,
+                                                         std::optional<std::uint64_t> body_size);
+
+} // namespace detail
+
 /// Serializes a client request (request-line, header fields, body) to wire
 /// format, filling missing defaults (Host, User-Agent, Accept-Encoding, and
-/// Connection: keep-alive). A Content-Length field is added when neither
-/// Content-Length nor Transfer-Encoding is present; with Transfer-Encoding:
-/// chunked the body is sent with chunked framing.
-[[nodiscard]] std::string serialize_request(const ClientRequest& request, const ClientRequestDefaults& defaults);
+/// Connection: keep-alive). A Content-Length field is added when the body size
+/// is known and no framing header is present; otherwise chunked transfer
+/// encoding is used.
+[[nodiscard]] std::string serialize_request(const ClientRequestBuilder& request, const ClientRequestDefaults& defaults);
 
 /// Appends the wire form of request (with defaults) to out, avoiding a temporary
 /// string on the client hot path.
-void serialize_request_into(std::string& out, const ClientRequest& request, const ClientRequestDefaults& defaults);
+void serialize_request_into(std::string& out, const ClientRequestBuilder& request,
+                            const ClientRequestDefaults& defaults);
 
 /// Serializes a client request without default fields.
-[[nodiscard]] std::string serialize_request(const ClientRequest& request);
+[[nodiscard]] std::string serialize_request(const ClientRequestBuilder& request);
 
 /// Current time as an IMF-fixdate (RFC 9110 section 5.6.7), e.g. "Sun, 06 Nov 1994 08:49:37 GMT".
 [[nodiscard]] std::string http_date_now();

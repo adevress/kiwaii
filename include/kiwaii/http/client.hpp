@@ -98,10 +98,10 @@ public:
   /// Effective options.
   [[nodiscard]] const ClientOptions& options() const noexcept;
 
-  /// Sends one request through the keep-alive pool. The URL provides the
-  /// origin; request.target, headers and body are sent as provided (defaults
-  /// and Host are filled by the connection).
-  [[nodiscard]] dojio::Result<Response> send(const Url& url, ClientRequest request);
+  /// Sends one request through the keep-alive pool. The request URL provides
+  /// the origin and target; headers and body are sent as provided (defaults and
+  /// Host are filled by the connection).
+  [[nodiscard]] dojio::Result<Response> send(ClientRequestBuilder request);
 
   /// Sends one request through the keep-alive pool.
   [[nodiscard]] dojio::Result<Response> request(Method method, const Url& url, RequestOptions options = {});
@@ -142,19 +142,19 @@ public:
 
   /// Serializes and sends one request (fills Host/User-Agent/Connection and
   /// framing defaults when absent). Validates the target and header fields.
-  [[nodiscard]] dojio::Result<void> send(ClientRequest request);
+  [[nodiscard]] dojio::Result<void> send(ClientRequestBuilder request);
 
   /// Reads the next response; request_method is the method of the matching
   /// request (HEAD responses carry no body).
   [[nodiscard]] dojio::Result<Response> receive(Method request_method);
 
   /// send() followed by receive().
-  [[nodiscard]] dojio::Result<Response> exchange(ClientRequest request);
+  [[nodiscard]] dojio::Result<Response> exchange(ClientRequestBuilder request);
 
   /// Sends all requests in one coalesced write, then reads exactly
   /// requests.size() responses in order. On any error the connection becomes
   /// unusable.
-  [[nodiscard]] dojio::Result<std::vector<Response>> pipeline(const std::vector<ClientRequest>& requests);
+  [[nodiscard]] dojio::Result<std::vector<Response>> pipeline(const std::vector<ClientRequestBuilder>& requests);
 
   /// Closes the connection (idempotent).
   [[nodiscard]] dojio::Result<void> close();

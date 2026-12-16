@@ -63,6 +63,7 @@ struct FetchOptions {
   std::optional<http::Method> method;
   std::vector<std::string> headers;
   std::string data;
+  bool data_from_stdin = false;
   std::string output;
   std::string ca_file;
   std::string user_agent = "kwi/0.1";
@@ -70,6 +71,7 @@ struct FetchOptions {
   std::chrono::milliseconds timeout{30000};
   Flags flags{(1ULL << k_compressed) | (1ULL << k_verify_peer)};
 
+  [[nodiscard]] bool has_body() const noexcept { return data_from_stdin || !data.empty(); }
   [[nodiscard]] bool head() const noexcept { return flags.test(k_head); }
   void set_head(bool value) noexcept { flags.set(k_head, value); }
   [[nodiscard]] bool include() const noexcept { return flags.test(k_include); }
@@ -129,6 +131,33 @@ dojio::Result<void> write_output(const std::string& output, std::string_view dat
   return result;
 }
 
+/// Streams stdin as a chunked request body (curl-style "@-").
+class StdinBodySource final : public http::BodySource {
+public:
+  [[nodiscard]] dojio::Result<std::span<std::byte>> next() override {
+    if (finished_) {
+      return std::span<std::byte>{};
+    }
+    buffer_.resize(k_chunk_size);
+    auto read = dojio::effio::read(dojio::FileDescriptor{STDIN_FILENO}, std::move(buffer_));
+    if (!read.has_value()) {
+      finished_ = true;
+      return tl::unexpected(read.error());
+    }
+    buffer_ = std::move(read->buffer);
+    if (read->size == 0) {
+      finished_ = true;
+      return std::span<std::byte>{};
+    }
+    return std::span<std::byte>{buffer_.data(), static_cast<std::size_t>(read->size)};
+  }
+
+private:
+  static constexpr std::size_t k_chunk_size = 64 * 1024;
+  std::vector<std::byte> buffer_;
+  bool finished_ = false;
+};
+
 std::optional<http::Url> resolve_location(const http::Url& current, std::string_view location,
                                           std::pmr::memory_resource* resource) {
   if (location.starts_with("http://") || location.starts_with("https://")) {
@@ -155,7 +184,7 @@ int run_fetch(int argc, char** argv) {
   options.add_options()
       ("X,request", "HTTP method to use", cxxopts::value<std::string>())
       ("H,header", "Pass a custom header to the server", cxxopts::value<std::vector<std::string>>())
-      ("d,data", "HTTP body to send", cxxopts::value<std::string>())
+      ("d,data,data-binary", "HTTP body to send (@- reads stdin)", cxxopts::value<std::string>())
       ("o,output", "Write output to a file instead of stdout", cxxopts::value<std::string>())
       ("I,head", "Fetch the headers only (HEAD)")
       ("i,include", "Include the response headers in the output")
@@ -197,7 +226,14 @@ int run_fetch(int argc, char** argv) {
   }
   fetch_options.headers =
       result.count("header") != 0U ? result["header"].as<std::vector<std::string>>() : std::vector<std::string>{};
-  fetch_options.data = result.count("data") != 0U ? result["data"].as<std::string>() : std::string{};
+  if (result.count("data") != 0U) {
+    const std::string data = result["data"].as<std::string>();
+    if (data == "@-") {
+      fetch_options.data_from_stdin = true;
+    } else {
+      fetch_options.data = data;
+    }
+  }
   fetch_options.output = result.count("output") != 0U ? result["output"].as<std::string>() : std::string{};
   fetch_options.ca_file = result.count("cacert") != 0U ? result["cacert"].as<std::string>() : std::string{};
   fetch_options.user_agent = result["user-agent"].as<std::string>();
@@ -235,20 +271,25 @@ int run_fetch(int argc, char** argv) {
       http::Url current = std::move(*parsed);
       std::uint32_t redirect_count = 0;
       for (;;) {
-        http::ClientRequest request;
+        http::ClientRequestBuilder request;
         if (fetch_options.head()) {
           request.method = http::Method::Head;
         } else if (fetch_options.method.has_value()) {
           request.method = *fetch_options.method;
         } else {
-          request.method = fetch_options.data.empty() ? http::Method::Get : http::Method::Post;
+          request.method = fetch_options.has_body() ? http::Method::Post : http::Method::Get;
         }
         request.version = http::Version::Http11;
-        request.target.assign(current.target.data(), current.target.size());
-        request.body.assign(fetch_options.data.data(), fetch_options.data.size());
+        request.url = current;
+        if (fetch_options.data_from_stdin) {
+          auto source = dojio::BoxPtr<StdinBodySource>::make();
+          request.body.emplace<dojio::BoxPtr<http::BodySource>>(std::move(source));
+        } else {
+          request.body.emplace<std::pmr::string>().assign(fetch_options.data.data(), fetch_options.data.size());
+        }
         request.headers.set(http::header_names::user_agent, fetch_options.user_agent);
         request.headers.set(http::header_names::accept, "*/*");
-        if (!request.body.empty()) {
+        if (fetch_options.has_body()) {
           request.headers.set(http::header_names::content_type, "application/x-www-form-urlencoded");
         }
         for (const auto& header : fetch_options.headers) {
@@ -263,7 +304,7 @@ int run_fetch(int argc, char** argv) {
         if (fetch_options.verbose()) {
           fmt::print(stderr, "* {} {}\n", http::to_string(request.method), current.target);
         }
-        auto response = client->send(current, std::move(request));
+        auto response = client->send(std::move(request));
         if (!response.has_value()) {
           failed = true;
           if (!fetch_options.silent()) {

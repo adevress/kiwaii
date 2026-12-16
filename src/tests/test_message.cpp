@@ -75,18 +75,18 @@ TEST_CASE("request chunked/expect_continue detection") {
 }
 
 TEST_CASE("serialize_request adds Content-Length when no framing header is set") {
-  http::ClientRequest req;
+  http::ClientRequestBuilder req;
   req.method = http::Method::Post;
-  req.target = "/submit";
+  req.url.target = "/submit";
   req.body = "hello";
   const std::string wire = http::serialize_request(req);
   CHECK(wire == "POST /submit HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello");
 }
 
 TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
-  http::ClientRequest req;
+  http::ClientRequestBuilder req;
   req.method = http::Method::Get;
-  req.target = "/";
+  req.url.target = "/";
   req.headers.set("Host", "example.com");
   req.headers.set("Content-Length", "0");
   const std::string wire = http::serialize_request(req);
@@ -100,9 +100,9 @@ TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
 }
 
 TEST_CASE("serialize_request with chunked transfer encoding") {
-  http::ClientRequest req;
+  http::ClientRequestBuilder req;
   req.method = http::Method::Post;
-  req.target = "/chunked";
+  req.url.target = "/chunked";
   req.headers.set("Transfer-Encoding", "chunked");
   req.body = "hello world";
   const std::string wire = http::serialize_request(req);

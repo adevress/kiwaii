@@ -131,7 +131,7 @@ Direct pipelining is available on an explicit connection:
 ```cpp
 auto client = kiwaii::http::Client::create();
 auto connection = client->open(url);
-std::vector<kiwaii::http::ClientRequest> requests; // filled with GET requests
+std::vector<kiwaii::http::ClientRequestBuilder> requests; // filled with GET requests
 auto responses = connection->pipeline(requests);   // one coalesced write, ordered responses
 ```
 

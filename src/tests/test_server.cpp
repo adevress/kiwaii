@@ -116,20 +116,31 @@ std::int32_t make_payload_file(std::string& path) {
   return fd;
 }
 
+std::vector<std::byte> bytes_of(std::string_view text) {
+  std::vector<std::byte> out(text.size());
+  for (std::size_t i = 0; i < text.size(); i += 1) {
+    out[i] = static_cast<std::byte>(static_cast<unsigned char>(text[i]));
+  }
+  return out;
+}
+
 /// Pull-based body source used by the chunked response test.
 class ChunkSource final : public http::BodySource {
 public:
-  [[nodiscard]] dojio::Result<std::optional<std::string_view>> next() override {
-    if (index_ >= 2U) {
-      return std::optional<std::string_view>{std::nullopt};
+  ChunkSource() : chunks_{bytes_of("chunk-one\n"), bytes_of("chunk-two\n")} {}
+
+  [[nodiscard]] dojio::Result<std::span<std::byte>> next() override {
+    if (index_ >= chunks_.size()) {
+      return std::span<std::byte>{};
     }
-    const std::string_view chunk = index_ == 0U ? std::string_view{"chunk-one\n"} : std::string_view{"chunk-two\n"};
+    const std::span<std::byte> chunk{chunks_[index_].data(), chunks_[index_].size()};
     index_ += 1;
-    return std::optional<std::string_view>{chunk};
+    return chunk;
   }
 
 private:
-  std::uint32_t index_ = 0;
+  std::vector<std::vector<std::byte>> chunks_;
+  std::size_t index_ = 0;
 };
 
 } // namespace

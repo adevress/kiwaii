@@ -179,12 +179,12 @@ void run_client(const Options& options, std::uint32_t client_index, std::uint16_
     if (!connection.has_value()) {
       return false;
     }
-    std::vector<http::ClientRequest> batch;
+    std::vector<http::ClientRequestBuilder> batch;
     batch.reserve(static_cast<std::size_t>(options.pipeline));
     for (std::uint64_t i = 0; i < options.pipeline; i += 1) {
-      http::ClientRequest request;
+      http::ClientRequestBuilder request;
       request.method = http::Method::Get;
-      request.target = "/ping";
+      request.url.target = "/ping";
       batch.push_back(std::move(request));
     }
     std::uint64_t remaining = request_count;

@@ -1,8 +1,14 @@
 #include <kiwaii/http/message.hpp>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <ctime>
+#include <span>
+#include <type_traits>
+#include <utility>
+
+#include <dojio/dojio.hpp>
 
 namespace kiwaii::http {
 
@@ -23,6 +29,39 @@ void append_hex(std::string& out, std::uint64_t value) {
   const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value, 16);
   (void)ec;
   out.append(buf, static_cast<std::size_t>(end - buf));
+}
+
+[[nodiscard]] std::string_view message_body_view(const MessageBody& body) {
+  if (const auto* text = std::get_if<std::pmr::string>(&body)) {
+    return *text;
+  }
+  if (const auto* bytes = std::get_if<std::pmr::vector<std::byte>>(&body)) {
+    if (bytes->empty()) {
+      return {};
+    }
+    return {reinterpret_cast<const char*>(bytes->data()), bytes->size()};
+  }
+  return {};
+}
+
+void append_body_bytes(std::string& out, std::string_view data, bool chunked) {
+  if (data.empty()) {
+    return;
+  }
+  if (chunked) {
+    append_hex(out, static_cast<std::uint64_t>(data.size()));
+    out += "\r\n";
+    out.append(data.data(), data.size());
+    out += "\r\n";
+    return;
+  }
+  out.append(data.data(), data.size());
+}
+
+void append_body_end(std::string& out, bool chunked) {
+  if (chunked) {
+    out += "0\r\n\r\n";
+  }
 }
 
 [[nodiscard]] bool iequals_token(std::string_view a, std::string_view b) {
@@ -365,7 +404,7 @@ bool Request::expect_continue() const {
   return false;
 }
 
-bool ClientRequest::expect_continue() const {
+bool ClientRequestBuilder::expect_continue() const {
   const auto expect = header(header_names::expect);
   if (!expect.has_value()) {
     return false;
@@ -378,10 +417,33 @@ bool ClientRequest::expect_continue() const {
   return false;
 }
 
-void serialize_request_into(std::string& out, const ClientRequest& request, const ClientRequestDefaults& defaults) {
+namespace detail {
+
+std::optional<std::uint64_t> message_body_size(const MessageBody& body) {
+  if (const auto* text = std::get_if<std::pmr::string>(&body)) {
+    return static_cast<std::uint64_t>(text->size());
+  }
+  if (const auto* bytes = std::get_if<std::pmr::vector<std::byte>>(&body)) {
+    return static_cast<std::uint64_t>(bytes->size());
+  }
+  if (const auto* file = std::get_if<MessageFileBody>(&body)) {
+    return file->size;
+  }
+  if (const auto* stream = std::get_if<dojio::BoxPtr<BodySource>>(&body)) {
+    if (!*stream) {
+      return std::uint64_t{0};
+    }
+    return (*stream)->size();
+  }
+  return std::nullopt;
+}
+
+RequestFraming serialize_request_head_into(std::string& out, const ClientRequestBuilder& request,
+                                           const ClientRequestDefaults& defaults,
+                                           std::optional<std::uint64_t> body_size) {
   out += to_string(request.method);
   out += ' ';
-  out += request.target;
+  out += request.url.target;
   out += ' ';
   out += to_string(request.version);
   out += "\r\n";
@@ -432,34 +494,85 @@ void serialize_request_into(std::string& out, const ClientRequest& request, cons
     out += ": keep-alive\r\n";
   }
   if (!has_te && !has_cl) {
-    out += header_names::content_length;
-    out += ": ";
-    append_uint(out, static_cast<std::uint64_t>(request.body.size()));
-    out += "\r\n";
+    if (body_size.has_value()) {
+      out += header_names::content_length;
+      out += ": ";
+      append_uint(out, *body_size);
+      out += "\r\n";
+    } else {
+      out += header_names::transfer_encoding;
+      out += ": chunked\r\n";
+      has_te = true;
+    }
   }
   out += "\r\n";
-  if (has_te) {
-    // chunked framing
-    if (!request.body.empty()) {
-      append_hex(out, static_cast<std::uint64_t>(request.body.size()));
-      out += "\r\n";
-      out += request.body;
-      out += "\r\n";
-    }
-    out += "0\r\n\r\n";
-  } else {
-    out += request.body;
-  }
+  return RequestFraming{has_te};
 }
 
-std::string serialize_request(const ClientRequest& request, const ClientRequestDefaults& defaults) {
+} // namespace detail
+
+void serialize_request_into(std::string& out, const ClientRequestBuilder& request,
+                            const ClientRequestDefaults& defaults) {
+  const detail::RequestFraming framing =
+      detail::serialize_request_head_into(out, request, defaults, detail::message_body_size(request.body));
+  std::visit(
+      [&](const auto& body) {
+        using BodyType = std::decay_t<decltype(body)>;
+        if constexpr (std::is_same_v<BodyType, std::pmr::string> ||
+                      std::is_same_v<BodyType, std::pmr::vector<std::byte>>) {
+          append_body_bytes(out, message_body_view(request.body), framing.chunked);
+        } else if constexpr (std::is_same_v<BodyType, MessageFileBody>) {
+          if (!body.descriptor) {
+            return;
+          }
+          std::array<std::byte, 16 * 1024> buffer{};
+          std::uint64_t offset = body.offset;
+          std::uint64_t remaining = body.size;
+          while (remaining > 0) {
+            const std::uint64_t wanted = std::min<std::uint64_t>(remaining, buffer.size());
+            auto read = dojio::effio::pread(body.descriptor, offset,
+                                            std::span<std::byte>{buffer.data(), static_cast<std::size_t>(wanted)});
+            if (!read.has_value() || read->size == 0) {
+              break;
+            }
+            const std::string_view chunk{reinterpret_cast<const char*>(buffer.data()),
+                                         static_cast<std::size_t>(read->size)};
+            append_body_bytes(out, chunk, framing.chunked);
+            offset += read->size;
+            remaining -= read->size;
+          }
+        } else {
+          if (!body) {
+            return;
+          }
+          for (;;) {
+            auto chunk = body->next();
+            if (!chunk.has_value() || chunk->empty()) {
+              break;
+            }
+            const std::string_view data{reinterpret_cast<const char*>(chunk->data()), chunk->size()};
+            append_body_bytes(out, data, framing.chunked);
+          }
+        }
+      },
+      request.body);
+  append_body_end(out, framing.chunked);
+}
+
+std::string serialize_request(const ClientRequestBuilder& request, const ClientRequestDefaults& defaults) {
   std::string out;
-  out.reserve(request.body.size() + 256);
+  if (const auto* text = std::get_if<std::pmr::string>(&request.body)) {
+    out.reserve(text->size() + 256);
+  } else if (const auto* bytes = std::get_if<std::pmr::vector<std::byte>>(&request.body)) {
+    out.reserve(bytes->size() + 256);
+  } else {
+    out.reserve(256);
+  }
   serialize_request_into(out, request, defaults);
   return out;
 }
 
-std::string serialize_request(const ClientRequest& request) {
+std::string serialize_request(const ClientRequestBuilder& request) {
   return serialize_request(request, ClientRequestDefaults{});
 }
 

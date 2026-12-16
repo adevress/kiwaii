@@ -111,6 +111,19 @@ struct Origin {
   return key;
 }
 
+void frame_chunk(std::string& out, std::string_view data) {
+  if (data.empty()) {
+    return;
+  }
+  char header[20];
+  const auto [end, ec] = std::to_chars(header, header + sizeof(header), static_cast<std::uint64_t>(data.size()), 16);
+  (void)ec;
+  out.append(header, static_cast<std::size_t>(end - header));
+  out += "\r\n";
+  out.append(data.data(), data.size());
+  out += "\r\n";
+}
+
 } // namespace
 
 /// One connection's implementation: socket, TLS pump, buffers and parser.
@@ -136,9 +149,129 @@ struct Connection::Impl {
 
   [[nodiscard]] bool reusable() const noexcept { return fd && !broken && !server_close; }
 
-  void serialize_into(std::string& out, const ClientRequest& request) {
+  void serialize_into(std::string& out, const ClientRequestBuilder& request) {
     const ClientRequestDefaults defaults{host_header, options.user_agent, options.compression, true};
     serialize_request_into(out, request, defaults);
+  }
+
+  [[nodiscard]] dojio::Result<void> send_body_chunk(std::string_view data, bool chunked) {
+    if (chunked) {
+      wire.clear();
+      frame_chunk(wire, data);
+      return send_bytes(wire);
+    }
+    return send_bytes(data);
+  }
+
+  [[nodiscard]] dojio::Result<void> send_request_body(const ClientRequestBuilder::Body& body, bool chunked) {
+    if (const auto* file = std::get_if<MessageFileBody>(&body)) {
+      const dojio::FileDescriptor source = file->descriptor;
+      if (!source) {
+        if (file->size != 0) {
+          return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+        }
+        if (chunked) {
+          wire = "0\r\n\r\n";
+          return send_bytes(wire);
+        }
+        return {};
+      }
+      std::array<std::byte, 16 * 1024> buffer{};
+      std::uint64_t offset = file->offset;
+      std::uint64_t remaining = file->size;
+      dojio::Result<void> result{};
+      while (remaining > 0) {
+        const std::uint64_t wanted = std::min<std::uint64_t>(remaining, buffer.size());
+        auto read =
+            dojio::effio::pread(source, offset, std::span<std::byte>{buffer.data(), static_cast<std::size_t>(wanted)});
+        if (!read.has_value() || read->size == 0) {
+          result = tl::unexpected(read.has_value() ? dojio::ErrorCode{dojio::IoError{-EIO}} : read.error());
+          break;
+        }
+        const std::string_view chunk{reinterpret_cast<const char*>(buffer.data()),
+                                     static_cast<std::size_t>(read->size)};
+        auto sent = send_body_chunk(chunk, chunked);
+        if (!sent.has_value()) {
+          result = tl::unexpected(sent.error());
+          break;
+        }
+        offset += read->size;
+        remaining -= read->size;
+      }
+      kiwaii::detail::close_fd(source);
+      if (!result.has_value()) {
+        return result;
+      }
+      if (chunked) {
+        wire = "0\r\n\r\n";
+        return send_bytes(wire);
+      }
+      return {};
+    }
+    if (const auto* stream_ptr = std::get_if<dojio::BoxPtr<BodySource>>(&body)) {
+      const dojio::BoxPtr<BodySource>& stream = *stream_ptr;
+      if (!stream) {
+        if (chunked) {
+          wire = "0\r\n\r\n";
+          return send_bytes(wire);
+        }
+        return {};
+      }
+      const std::optional<std::uint64_t> announced = stream->size();
+      std::uint64_t written = 0;
+      dojio::Result<void> result{};
+      for (;;) {
+        auto chunk = stream->next();
+        if (!chunk.has_value()) {
+          result = tl::unexpected(chunk.error());
+          break;
+        }
+        if (chunk->empty()) {
+          break;
+        }
+        const std::string_view data{reinterpret_cast<const char*>(chunk->data()), chunk->size()};
+        if (announced.has_value() && written + static_cast<std::uint64_t>(data.size()) > *announced) {
+          result = tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+          break;
+        }
+        auto sent = send_body_chunk(data, chunked);
+        if (!sent.has_value()) {
+          result = tl::unexpected(sent.error());
+          break;
+        }
+        written += static_cast<std::uint64_t>(data.size());
+      }
+      if (!result.has_value()) {
+        return result;
+      }
+      if (announced.has_value() && written != *announced) {
+        return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+      }
+      if (chunked) {
+        wire = "0\r\n\r\n";
+        return send_bytes(wire);
+      }
+      return {};
+    }
+    return {};
+  }
+
+  [[nodiscard]] dojio::Result<void> send_request(const ClientRequestBuilder& request) {
+    const ClientRequestDefaults defaults{host_header, options.user_agent, options.compression, true};
+    if (std::holds_alternative<std::pmr::string>(request.body) ||
+        std::holds_alternative<std::pmr::vector<std::byte>>(request.body)) {
+      wire.clear();
+      serialize_request_into(wire, request, defaults);
+      return send_bytes(wire);
+    }
+    wire.clear();
+    const detail::RequestFraming framing =
+        detail::serialize_request_head_into(wire, request, defaults, detail::message_body_size(request.body));
+    auto sent = send_bytes(wire);
+    if (!sent.has_value()) {
+      return sent;
+    }
+    return send_request_body(request.body, framing.chunked);
   }
 
   [[nodiscard]] dojio::Result<void> raw_tls_read() {
@@ -446,14 +579,17 @@ struct Connection::Impl {
 
 namespace {
 
-/// Builds a ClientRequest value from a method/url and per-request options.
-[[nodiscard]] ClientRequest make_client_request(Method method, const Url& url, RequestOptions options) {
-  ClientRequest request;
+/// Builds a ClientRequestBuilder value from a method/url and per-request options.
+[[nodiscard]] ClientRequestBuilder make_client_request(Method method, const Url& url, RequestOptions options) {
+  ClientRequestBuilder request;
+  request.url.scheme.assign(url.scheme.data(), url.scheme.size());
+  request.url.host.assign(url.host.data(), url.host.size());
+  request.url.port = url.port;
+  request.url.target.assign(url.target.data(), url.target.size());
   request.method = method;
   request.version = Version::Http11;
-  request.target.assign(url.target.data(), url.target.size());
-  request.body.assign(options.body.data(), options.body.size());
-  if (!request.body.empty()) {
+  request.body.emplace<std::pmr::string>().assign(options.body.data(), options.body.size());
+  if (!options.body.empty()) {
     request.headers.set(header_names::content_type, options.content_type);
   }
   return request;
@@ -469,8 +605,8 @@ namespace {
   return {};
 }
 
-[[nodiscard]] dojio::Result<void> validate_request_for_send(const ClientRequest& request) {
-  if (!valid_request_target(request.target)) {
+[[nodiscard]] dojio::Result<void> validate_request_for_send(const ClientRequestBuilder& request) {
+  if (!valid_request_target(request.url.target)) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
   }
   return {};
@@ -546,16 +682,14 @@ dojio::Result<void> Connection::close() {
   return {};
 }
 
-dojio::Result<void> Connection::send(ClientRequest request) {
+dojio::Result<void> Connection::send(ClientRequestBuilder request) {
   if (!impl_ || !impl_->fd || impl_->broken) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}});
   }
   if (auto valid = validate_request_for_send(request); !valid.has_value()) {
     return valid;
   }
-  impl_->wire.clear();
-  impl_->serialize_into(impl_->wire, request);
-  auto sent = impl_->send_bytes(impl_->wire);
+  auto sent = impl_->send_request(request);
   if (!sent.has_value()) {
     impl_->broken = true;
     return tl::unexpected(sent.error());
@@ -570,7 +704,7 @@ dojio::Result<Response> Connection::receive(Method request_method) {
   return impl_->receive_response(request_method);
 }
 
-dojio::Result<Response> Connection::exchange(ClientRequest request) {
+dojio::Result<Response> Connection::exchange(ClientRequestBuilder request) {
   const Method method = request.method;
   auto sent = send(std::move(request));
   if (!sent.has_value()) {
@@ -579,7 +713,7 @@ dojio::Result<Response> Connection::exchange(ClientRequest request) {
   return receive(method);
 }
 
-dojio::Result<std::vector<Response>> Connection::pipeline(const std::vector<ClientRequest>& requests) {
+dojio::Result<std::vector<Response>> Connection::pipeline(const std::vector<ClientRequestBuilder>& requests) {
   if (!impl_ || !impl_->fd || impl_->broken) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}});
   }
@@ -590,13 +724,33 @@ dojio::Result<std::vector<Response>> Connection::pipeline(const std::vector<Clie
     if (auto valid = validate_request_for_send(request); !valid.has_value()) {
       return tl::unexpected(valid.error());
     }
-    impl_->serialize_into(impl_->wire, request);
+    const bool memory = std::holds_alternative<std::pmr::string>(request.body) ||
+                        std::holds_alternative<std::pmr::vector<std::byte>>(request.body);
+    if (memory) {
+      impl_->serialize_into(impl_->wire, request);
+    } else {
+      if (!impl_->wire.empty()) {
+        auto sent = impl_->send_bytes(impl_->wire);
+        impl_->wire.clear();
+        if (!sent.has_value()) {
+          impl_->broken = true;
+          return tl::unexpected(sent.error());
+        }
+      }
+      auto sent = impl_->send_request(request);
+      if (!sent.has_value()) {
+        impl_->broken = true;
+        return tl::unexpected(sent.error());
+      }
+    }
     methods.push_back(request.method);
   }
-  auto sent = impl_->send_bytes(impl_->wire);
-  if (!sent.has_value()) {
-    impl_->broken = true;
-    return tl::unexpected(sent.error());
+  if (!impl_->wire.empty()) {
+    auto sent = impl_->send_bytes(impl_->wire);
+    if (!sent.has_value()) {
+      impl_->broken = true;
+      return tl::unexpected(sent.error());
+    }
   }
   std::vector<Response> responses;
   responses.reserve(methods.size());
@@ -676,17 +830,18 @@ dojio::Result<Connection> Client::open(const Url& url) {
   return impl_->open_connection(url);
 }
 
-dojio::Result<Response> Client::send(const Url& url, ClientRequest request) {
+dojio::Result<Response> Client::send(ClientRequestBuilder request) {
   if (!impl_) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
   }
-  if (auto valid = validate_url_for_open(url); !valid.has_value()) {
+  if (auto valid = validate_url_for_open(request.url); !valid.has_value()) {
     return tl::unexpected(valid.error());
   }
-  if (!valid_request_target(request.target)) {
+  if (!valid_request_target(request.url.target)) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
   }
-  const std::string key = origin_key(std::string_view{url.host.data(), url.host.size()}, url.port, url.is_tls());
+  const std::string key = origin_key(std::string_view{request.url.host.data(), request.url.host.size()},
+                                     request.url.port, request.url.is_tls());
   std::optional<Connection> connection;
   if (auto it = impl_->idle.find(key); it != impl_->idle.end()) {
     while (!it->second.empty()) {
@@ -701,7 +856,7 @@ dojio::Result<Response> Client::send(const Url& url, ClientRequest request) {
     }
   }
   if (!connection.has_value()) {
-    auto opened = impl_->open_connection(url);
+    auto opened = impl_->open_connection(request.url);
     if (!opened.has_value()) {
       return tl::unexpected(opened.error());
     }
@@ -722,7 +877,7 @@ dojio::Result<Response> Client::send(const Url& url, ClientRequest request) {
 }
 
 dojio::Result<Response> Client::request(Method method, const Url& url, RequestOptions options) {
-  return send(url, make_client_request(method, url, options));
+  return send(make_client_request(method, url, options));
 }
 
 dojio::Result<Response> Client::request(Method method, std::string_view url_text, RequestOptions options) {

@@ -548,10 +548,10 @@ bool ServerConnection::stream_source_response(const Request& request, ServerResp
       ok = false;
       break;
     }
-    if (!chunk->has_value()) {
+    if (chunk->empty()) {
       break;
     }
-    const std::string_view data = chunk->value();
+    const std::string_view data{reinterpret_cast<const char*>(chunk->data()), chunk->size()};
     if (announced.has_value() && written + data.size() > *announced) {
       ok = false;
       break;
