@@ -12,6 +12,19 @@ namespace {
          value == '-' || value == '_' || value == '.' || value == '~';
 }
 
+[[nodiscard]] std::int32_t hex_digit_value(char digit) noexcept {
+  if (digit >= '0' && digit <= '9') {
+    return digit - '0';
+  }
+  if (digit >= 'a' && digit <= 'f') {
+    return digit - 'a' + 10;
+  }
+  if (digit >= 'A' && digit <= 'F') {
+    return digit - 'A' + 10;
+  }
+  return -1;
+}
+
 } // namespace
 
 void append_html_escaped(std::pmr::string& out, std::string_view text) {
@@ -64,6 +77,42 @@ std::pmr::string percent_encode(std::string_view text, std::pmr::memory_resource
   std::pmr::string out{resource};
   out.reserve(text.size());
   append_percent_encoded(out, text);
+  return out;
+}
+
+bool append_percent_decoded(std::pmr::string& out, std::string_view text) {
+  const std::size_t initial_size = out.size();
+  const std::uint64_t size = static_cast<std::uint64_t>(text.size());
+  std::uint64_t i = 0;
+  while (i < size) {
+    const char c = text[static_cast<std::size_t>(i)];
+    if (c != '%') {
+      out += c;
+      i += 1;
+      continue;
+    }
+    if (i + 2 >= size) {
+      out.resize(initial_size);
+      return false;
+    }
+    const std::int32_t high = hex_digit_value(text[static_cast<std::size_t>(i + 1)]);
+    const std::int32_t low = hex_digit_value(text[static_cast<std::size_t>(i + 2)]);
+    if (high < 0 || low < 0) {
+      out.resize(initial_size);
+      return false;
+    }
+    out += static_cast<char>(static_cast<std::uint32_t>(high * 16 + low));
+    i += 3;
+  }
+  return true;
+}
+
+std::optional<std::pmr::string> percent_decode(std::string_view text, std::pmr::memory_resource* resource) {
+  std::pmr::string out{resource};
+  out.reserve(text.size());
+  if (!append_percent_decoded(out, text)) {
+    return std::nullopt;
+  }
   return out;
 }
 

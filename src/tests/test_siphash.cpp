@@ -5,8 +5,10 @@
 
 #include <array>
 #include <cstdint>
+#include <memory_resource>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace {
 
@@ -101,4 +103,24 @@ TEST_CASE("siphash24: long inputs and the length byte") {
     CAPTURE(c.size);
     CHECK(kiwaii::siphash24(data, k_key_low, k_key_high) == c.expected);
   }
+}
+
+TEST_CASE("SipHash: keyed functor works transparently with std::unordered_map") {
+  const kiwaii::SipHashKey key{k_key_low, k_key_high};
+  const kiwaii::SipHash fixed_hash{key};
+  CHECK(fixed_hash(std::string_view{"Host"}) ==
+        static_cast<std::size_t>(kiwaii::siphash24("Host", k_key_low, k_key_high)));
+  CHECK(fixed_hash(std::string{"Host"}) == fixed_hash(std::string_view{"Host"}));
+  CHECK(fixed_hash(std::pmr::string{"Host"}) == fixed_hash(std::string_view{"Host"}));
+
+  std::unordered_map<std::string, int, kiwaii::SipHash> table;
+  table.emplace("http://127.0.0.1:80", 1);
+  table.emplace("https://[::1]:443", 2);
+  CHECK(table.at("http://127.0.0.1:80") == 1);
+  CHECK(table.at("https://[::1]:443") == 2);
+
+  // Two randomly keyed hashers should not share the same key.
+  const kiwaii::SipHashKey k1 = kiwaii::SipHashKey::random();
+  const kiwaii::SipHashKey k2 = kiwaii::SipHashKey::random();
+  CHECK((k1.low != k2.low || k1.high != k2.high));
 }

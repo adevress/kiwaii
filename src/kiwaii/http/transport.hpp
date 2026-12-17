@@ -29,9 +29,11 @@
 
 #include <dojio/dojio.hpp>
 
+#include <kiwaii/http/message.hpp>
 #include <kiwaii/tls/tls.hpp>
 
 #include "../net_io.hpp"
+#include "http_internal.hpp"
 
 namespace kiwaii::http::detail {
 
@@ -492,6 +494,132 @@ using Transport = std::variant<TcpTransport, TlsTransport>;
 transport_close(Transport& transport, std::chrono::milliseconds write_timeout = std::chrono::milliseconds{0},
                 bool graceful = false) {
   return std::visit([write_timeout, graceful](auto& t) { return t.close(write_timeout, graceful); }, transport);
+}
+
+/// Sends a body payload slice over transport, applying chunked framing when
+/// chunked is true.
+[[nodiscard]] inline dojio::Result<void> transport_send_chunk(Transport& transport, std::string_view data, bool chunked,
+                                                              std::string& scratch, std::chrono::milliseconds timeout) {
+  if (chunked) {
+    if (data.empty()) {
+      return {};
+    }
+    scratch.clear();
+    frame_chunk(scratch, data);
+    return transport_send(transport, scratch, timeout);
+  }
+  return transport_send(transport, data, timeout);
+}
+
+/// Streams a MessageFileBody over transport using effio::pread into file_buffer.
+[[nodiscard]] inline dojio::Result<void> transport_send_file_body(Transport& transport, const MessageFileBody& file,
+                                                                  bool chunked, std::span<std::byte> file_buffer,
+                                                                  std::string& scratch,
+                                                                  std::chrono::milliseconds timeout,
+                                                                  bool close_file_body) {
+  const dojio::FileDescriptor source = file.descriptor;
+  if (!source) {
+    if (file.size != 0) {
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+    }
+    if (chunked) {
+      return transport_send(transport, "0\r\n\r\n", timeout);
+    }
+    return {};
+  }
+  std::uint64_t offset = file.offset;
+  std::uint64_t remaining = file.size;
+  dojio::Result<void> result{};
+  while (remaining > 0) {
+    const std::uint64_t wanted = std::min<std::uint64_t>(remaining, static_cast<std::uint64_t>(file_buffer.size()));
+    auto read = dojio::effio::pread(source, offset, file_buffer.subspan(0, static_cast<std::size_t>(wanted)));
+    if (!read.has_value() || read->size == 0) {
+      result = tl::unexpected(read.has_value() ? dojio::ErrorCode{dojio::IoError{-EIO}} : read.error());
+      break;
+    }
+    const std::string_view chunk{reinterpret_cast<const char*>(file_buffer.data()),
+                                 static_cast<std::size_t>(read->size)};
+    auto sent = transport_send_chunk(transport, chunk, chunked, scratch, timeout);
+    if (!sent.has_value()) {
+      result = tl::unexpected(sent.error());
+      break;
+    }
+    offset += read->size;
+    remaining -= read->size;
+  }
+  if (close_file_body) {
+    kiwaii::detail::close_fd(source);
+  }
+  if (!result.has_value()) {
+    return result;
+  }
+  if (chunked) {
+    return transport_send(transport, "0\r\n\r\n", timeout);
+  }
+  return {};
+}
+
+/// Streams a pull-based BodySource over transport (validating size() when known).
+[[nodiscard]] inline dojio::Result<void>
+transport_send_source_body(Transport& transport, const dojio::BoxPtr<BodySource>& stream, bool chunked,
+                           std::string& scratch, std::chrono::milliseconds timeout, bool& body_consumed) {
+  if (!stream) {
+    if (chunked) {
+      return transport_send(transport, "0\r\n\r\n", timeout);
+    }
+    return {};
+  }
+  body_consumed = true;
+  const std::optional<std::uint64_t> announced = stream->size();
+  std::uint64_t written = 0;
+  for (;;) {
+    auto chunk = stream->next();
+    if (!chunk.has_value()) {
+      return tl::unexpected(chunk.error());
+    }
+    if (chunk->empty()) {
+      break;
+    }
+    const std::string_view data{reinterpret_cast<const char*>(chunk->data()), chunk->size()};
+    if (announced.has_value() && written + static_cast<std::uint64_t>(data.size()) > *announced) {
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+    }
+    auto sent = transport_send_chunk(transport, data, chunked, scratch, timeout);
+    if (!sent.has_value()) {
+      return tl::unexpected(sent.error());
+    }
+    written += static_cast<std::uint64_t>(data.size());
+  }
+  if (announced.has_value() && written != *announced) {
+    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+  }
+  if (chunked) {
+    return transport_send(transport, "0\r\n\r\n", timeout);
+  }
+  return {};
+}
+
+/// Streams any MessageBody variant (file, BodySource, or memory) over transport.
+[[nodiscard]] inline dojio::Result<void> transport_send_message_body(Transport& transport, const MessageBody& body,
+                                                                     bool chunked, std::span<std::byte> file_buffer,
+                                                                     std::string& scratch,
+                                                                     std::chrono::milliseconds timeout,
+                                                                     bool close_file_body, bool& body_consumed) {
+  if (const auto* file = std::get_if<MessageFileBody>(&body)) {
+    return transport_send_file_body(transport, *file, chunked, file_buffer, scratch, timeout, close_file_body);
+  }
+  if (const auto* stream_ptr = std::get_if<dojio::BoxPtr<BodySource>>(&body)) {
+    return transport_send_source_body(transport, *stream_ptr, chunked, scratch, timeout, body_consumed);
+  }
+  const std::string_view view = memory_body_view(body);
+  auto sent = transport_send_chunk(transport, view, chunked, scratch, timeout);
+  if (!sent.has_value()) {
+    return sent;
+  }
+  if (chunked) {
+    return transport_send(transport, "0\r\n\r\n", timeout);
+  }
+  return {};
 }
 
 } // namespace kiwaii::http::detail

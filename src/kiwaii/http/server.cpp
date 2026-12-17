@@ -332,52 +332,33 @@ void ServerConnection::serialize_memory_response(const Request& request, ServerR
 bool ServerConnection::stream_file_response(const Request& request, ServerResponseBuilder& response,
                                             bool& close_after) {
   auto& file_body = std::get<ServerResponseBuilder::FileBody>(response.body);
-  const dojio::FileDescriptor source = file_body.descriptor;
   const bool head_only = request.method == Method::Head;
   const bool send_body = !head_only && !body_forbidden(response.status);
-  const std::uint64_t total_size = file_body.size;
-  const std::uint64_t start_offset = file_body.offset;
 
-  serialize_response_head(request, response, out_, false, total_size, close_after);
+  serialize_response_head(request, response, out_, false, file_body.size, close_after);
   if (!send_body) {
-    kiwaii::detail::close_fd(source);
+    kiwaii::detail::close_fd(file_body.descriptor);
     file_body.descriptor = dojio::FileDescriptor{-1};
     return true;
   }
   if (!flush_out()) {
-    kiwaii::detail::close_fd(source);
+    kiwaii::detail::close_fd(file_body.descriptor);
     file_body.descriptor = dojio::FileDescriptor{-1};
     return false;
   }
-  std::uint64_t offset = start_offset;
-  std::uint64_t remaining = total_size;
   if (stream_buffer_.size() < static_cast<std::size_t>(stream_chunk_size_)) {
     stream_buffer_.resize(static_cast<std::size_t>(stream_chunk_size_));
   }
-  bool ok = true;
-  while (remaining > 0) {
-    const std::uint64_t wanted = std::min<std::uint64_t>(remaining, stream_chunk_size_);
-    try {
-      auto read = dojio::effio::pread(source, offset,
-                                      std::span<std::byte>{stream_buffer_.data(), static_cast<std::size_t>(wanted)});
-      if (!read.has_value() || read->size == 0) {
-        ok = false;
-        break;
-      }
-      const std::string_view chunk{reinterpret_cast<const char*>(stream_buffer_.data()),
-                                   static_cast<std::size_t>(read->size)};
-      if (!write(chunk)) {
-        ok = false;
-        break;
-      }
-      offset += read->size;
-      remaining -= read->size;
-    } catch (...) {
-      ok = false;
-      break;
-    }
+  bool ok = false;
+  try {
+    const std::span<std::byte> chunk_buf{stream_buffer_.data(), static_cast<std::size_t>(stream_chunk_size_)};
+    ok = detail::transport_send_file_body(transport_, file_body, false, chunk_buf, out_, server_.options.write_timeout,
+                                          /*close_file_body=*/true)
+             .has_value();
+  } catch (...) {
+    kiwaii::detail::close_fd(file_body.descriptor);
+    ok = false;
   }
-  kiwaii::detail::close_fd(source);
   file_body.descriptor = dojio::FileDescriptor{-1};
   return ok;
 }
@@ -400,42 +381,11 @@ bool ServerConnection::stream_source_response(const Request& request, ServerResp
     stream.reset();
     return false;
   }
-  std::uint64_t written = 0;
-  bool ok = true;
-  for (;;) {
-    auto chunk = stream->next();
-    if (!chunk.has_value()) {
-      ok = false;
-      break;
-    }
-    if (chunk->empty()) {
-      break;
-    }
-    const std::string_view data{reinterpret_cast<const char*>(chunk->data()), chunk->size()};
-    if (announced.has_value() && written + data.size() > *announced) {
-      ok = false;
-      break;
-    }
-    if (!announced.has_value()) {
-      out_.clear();
-      detail::frame_chunk(out_, data);
-      if (!flush_out()) {
-        ok = false;
-        break;
-      }
-    } else if (!write(data)) {
-      ok = false;
-      break;
-    }
-    written += data.size();
-  }
-  if (ok && announced.has_value() && written != *announced) {
-    ok = false;
-  }
-  if (ok && !announced.has_value()) {
-    out_ = "0\r\n\r\n";
-    ok = flush_out();
-  }
+  bool body_consumed = false;
+  const bool ok = detail::transport_send_source_body(transport_, stream, !announced.has_value(), out_,
+                                                     server_.options.write_timeout, body_consumed)
+                      .has_value();
+  out_.clear();
   stream.reset();
   return ok;
 }

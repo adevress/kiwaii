@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <dojio/result.hpp>
@@ -63,23 +64,42 @@ struct Question {
   RecordClass klass = RecordClass::In;
 };
 
-/// A decoded resource record. The fields not relevant to the record type are
-/// left at their default value.
+/// IPv4 address RDATA payload (host byte order) for A records.
+struct ARecord {
+  std::uint32_t address = 0;
+};
+
+/// IPv6 address RDATA payload (16 bytes in network order) for AAAA records.
+struct AaaaRecord {
+  std::array<std::uint8_t, 16> address{};
+};
+
+/// Domain-name target RDATA payload for CNAME, NS and PTR records.
+struct NameRecord {
+  std::string target;
+};
+
+/// Character-string list RDATA payload for TXT records.
+struct TxtRecord {
+  std::vector<std::string> strings;
+};
+
+/// Opaque RDATA payload for any other record type.
+struct RawRecord {
+  std::vector<std::uint8_t> data;
+};
+
+/// Typed RDATA payload of a decoded DNS resource record.
+using RecordData = std::variant<ARecord, AaaaRecord, NameRecord, TxtRecord, RawRecord>;
+
+/// A decoded resource record.
 struct ResourceRecord {
   std::string name;
   RecordType type = RecordType::A;
   RecordClass klass = RecordClass::In;
   std::uint32_t ttl = 0;
-  /// A: the IPv4 address in host byte order.
-  std::uint32_t ipv4 = 0;
-  /// AAAA: the 16 address bytes in network order.
-  std::array<std::uint8_t, 16> ipv6{};
-  /// CNAME / NS / PTR: the target name in presentation form.
-  std::string target;
-  /// TXT: the decoded character-strings.
-  std::vector<std::string> strings;
-  /// Raw rdata of any other record type.
-  std::vector<std::uint8_t> rdata;
+  /// Decoded RDATA payload corresponding to type.
+  RecordData data{RawRecord{}};
 };
 
 /// A decoded DNS message.

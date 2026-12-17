@@ -324,7 +324,9 @@ TEST_CASE("dns resolver: resolves an A record over UDP") {
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1);
   CHECK(result->value()[0].type == dns::RecordType::A);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "93.184.216.34");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "93.184.216.34");
   server.stop();
 }
 
@@ -338,7 +340,9 @@ TEST_CASE("dns resolver: falls back to TCP when the UDP response is truncated") 
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "1.2.3.4");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "1.2.3.4");
   udp.stop();
   tcp.stop();
 }
@@ -380,7 +384,9 @@ TEST_CASE("dns resolver: an absolute multi-label name is tried before search dom
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1U);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "1.2.3.4");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "1.2.3.4");
   {
     const std::lock_guard<std::mutex> lock(asked_mutex);
     REQUIRE(asked.size() == 1U);
@@ -410,7 +416,9 @@ TEST_CASE("dns resolver: ndots defers the absolute name behind the search list")
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1U);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "5.6.7.8");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "5.6.7.8");
   {
     const std::lock_guard<std::mutex> lock(asked_mutex);
     REQUIRE(asked.size() == 1U);
@@ -439,7 +447,9 @@ TEST_CASE("dns resolver: a trailing dot disables search domains") {
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1U);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "9.10.11.12");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "9.10.11.12");
   {
     const std::lock_guard<std::mutex> lock(asked_mutex);
     REQUIRE(asked.size() == 1U);
@@ -469,7 +479,11 @@ TEST_CASE("dns resolver: a cached answer is served without a second query") {
     if (!second.has_value() || second->empty()) {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
     }
-    return first->front().ipv4;
+    const auto* a = std::get_if<dns::ARecord>(&first->front().data);
+    if (a == nullptr) {
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+    }
+    return a->address;
   });
   REQUIRE(run.has_value());
   REQUIRE(run->has_value());

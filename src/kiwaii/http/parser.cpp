@@ -287,10 +287,6 @@ namespace {
   return true;
 }
 
-} // namespace
-
-namespace {
-
 /// Serializes the accumulated header fields and parses them back into a reader
 /// whose owned blob is allocated from result_resource (so it outlives the
 /// transient scratch the builder used).
@@ -306,6 +302,68 @@ namespace {
   std::pmr::string result_blob{*blob, result_resource};
   return HeadersReader::create(std::move(result_blob));
 }
+
+/// Shared incremental HTTP/1.1 head-section reader (start-line + headers +
+/// cumulative max_header_size budget enforcement + HeadersReader finalization).
+struct HeadReader {
+  enum class Step : std::uint8_t { NeedMore = 0, Complete = 1, Error = 2 };
+
+  template <typename ParseStartLine>
+  [[nodiscard]] static Step feed(std::string_view data, std::uint64_t& pos, std::pmr::string& line_buf,
+                                 std::uint64_t& head_size, std::uint64_t max_header_size, bool& start_line_parsed,
+                                 HeadersWriter& head_writer, HeadersReader& headers_out,
+                                 std::pmr::memory_resource* resource, std::pmr::memory_resource* scratch_resource,
+                                 ParseStartLine&& parse_start_line, ParseError& error_out) {
+    const std::uint64_t n = static_cast<std::uint64_t>(data.size());
+    bool head_done = false;
+    while (pos < n) {
+      std::string_view line;
+      std::uint64_t consumed = 0;
+      const bool got_line = next_line(data, pos, line_buf, line, consumed);
+      head_size += consumed;
+      if (head_size > max_header_size) {
+        error_out = ParseError::HeaderTooLarge;
+        return Step::Error;
+      }
+      if (!got_line) {
+        return Step::NeedMore;
+      }
+      if (line.empty()) {
+        line_buf.clear();
+        if (!start_line_parsed) {
+          continue; // ignore empty lines before the start-line (RFC 9112 section 2.2)
+        }
+        head_done = true;
+        break;
+      }
+      ParseError e = ParseError::None;
+      if (!start_line_parsed) {
+        e = parse_start_line(line);
+        if (e == ParseError::None) {
+          start_line_parsed = true;
+        }
+      } else {
+        e = parse_header_line(line, head_writer);
+      }
+      line_buf.clear();
+      if (e != ParseError::None) {
+        error_out = e;
+        return Step::Error;
+      }
+    }
+    if (!head_done) {
+      return Step::NeedMore;
+    }
+    auto reader = finalize_reader(head_writer, resource);
+    if (!reader.has_value()) {
+      error_out = ParseError::BadHeader;
+      return Step::Error;
+    }
+    headers_out = std::move(*reader);
+    head_writer = HeadersWriter{scratch_resource};
+    return Step::Complete;
+  }
+};
 
 } // namespace
 
@@ -596,75 +654,24 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
   FeedResult out;
   out.rest = data;
   std::uint64_t pos = 0;
-  const std::uint64_t n = static_cast<std::uint64_t>(data.size());
   if (state_ == State::Done) {
     return out; // reset() must be called before the next request
   }
   if (state_ == State::Head) {
-    bool head_done = false;
-    while (pos < n) {
-      std::string_view line;
-      std::uint64_t consumed = 0;
-      if (!detail::next_line(data, pos, line_, line, consumed)) {
-        head_size_ += consumed;
-        if (head_size_ > max_header_size_) {
-          out.step = Step::Error;
-          out.error = ParseError::HeaderTooLarge;
-          out.rest = {};
-          return out;
-        }
-        out.step = Step::NeedMore;
-        out.rest = {};
-        return out;
-      }
-      head_size_ += consumed;
-      if (head_size_ > max_header_size_) {
-        out.step = Step::Error;
-        out.error = ParseError::HeaderTooLarge;
-        out.rest = {};
-        return out;
-      }
-      if (line.empty()) {
-        line_.clear();
-        if (!request_line_parsed_) {
-          continue; // ignore empty lines before the request-line (RFC 9112 section 2.2)
-        }
-        head_done = true;
-        break;
-      }
-      ParseError e = ParseError::None;
-      if (!request_line_parsed_) {
-        e = parse_request_line(line);
-        if (e == ParseError::None) {
-          request_line_parsed_ = true;
-        }
-      } else {
-        e = detail::parse_header_line(line, head_writer_);
-      }
-      line_.clear();
-      if (e != ParseError::None) {
-        out.step = Step::Error;
-        out.error = e;
-        out.rest = {};
-        return out;
-      }
-    }
-    if (!head_done) {
+    ParseError head_error = ParseError::None;
+    const auto head_step = detail::HeadReader::feed(
+        data, pos, line_, head_size_, max_header_size_, request_line_parsed_, head_writer_, request_.headers, resource_,
+        scratch_resource_, [this](std::string_view line) { return parse_request_line(line); }, head_error);
+    if (head_step == detail::HeadReader::Step::NeedMore) {
       out.step = Step::NeedMore;
       out.rest = {};
       return out;
     }
-    // turn the accumulated fields into the message's parsed header reader
-    {
-      auto reader = detail::finalize_reader(head_writer_, resource_);
-      if (!reader.has_value()) {
-        out.step = Step::Error;
-        out.error = ParseError::BadHeader;
-        out.rest = {};
-        return out;
-      }
-      request_.headers = std::move(*reader);
-      head_writer_ = HeadersWriter{scratch_resource_};
+    if (head_step == detail::HeadReader::Step::Error) {
+      out.step = Step::Error;
+      out.error = head_error;
+      out.rest = {};
+      return out;
     }
     const ParseError e = validate_head();
     if (e != ParseError::None) {
@@ -836,75 +843,26 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
   FeedResult out;
   out.rest = data;
   std::uint64_t pos = 0;
-  const std::uint64_t n = static_cast<std::uint64_t>(data.size());
   if (state_ == State::Done) {
     return out; // reset() must be called before the next response
   }
   if (state_ == State::Head) {
-    bool head_done = false;
-    while (pos < n) {
-      std::string_view line;
-      std::uint64_t consumed = 0;
-      if (!detail::next_line(data, pos, line_, line, consumed)) {
-        head_size_ += consumed;
-        if (head_size_ > max_header_size_) {
-          out.step = Step::Error;
-          out.error = ParseError::HeaderTooLarge;
-          out.rest = {};
-          return out;
-        }
-        out.step = Step::NeedMore;
-        out.rest = {};
-        return out;
-      }
-      head_size_ += consumed;
-      if (head_size_ > max_header_size_) {
-        out.step = Step::Error;
-        out.error = ParseError::HeaderTooLarge;
-        out.rest = {};
-        return out;
-      }
-      if (line.empty()) {
-        line_.clear();
-        if (!flags_.test(k_status_line_parsed)) {
-          continue; // ignore empty lines before the status-line
-        }
-        head_done = true;
-        break;
-      }
-      ParseError e = ParseError::None;
-      if (!flags_.test(k_status_line_parsed)) {
-        e = parse_status_line(line);
-        if (e == ParseError::None) {
-          flags_.set(k_status_line_parsed);
-        }
-      } else {
-        e = detail::parse_header_line(line, head_writer_);
-      }
-      line_.clear();
-      if (e != ParseError::None) {
-        out.step = Step::Error;
-        out.error = e;
-        out.rest = {};
-        return out;
-      }
-    }
-    if (!head_done) {
+    bool status_line_parsed = flags_.test(k_status_line_parsed);
+    ParseError head_error = ParseError::None;
+    const auto head_step = detail::HeadReader::feed(
+        data, pos, line_, head_size_, max_header_size_, status_line_parsed, head_writer_, response_.headers, resource_,
+        scratch_resource_, [this](std::string_view line) { return parse_status_line(line); }, head_error);
+    flags_.set(k_status_line_parsed, status_line_parsed);
+    if (head_step == detail::HeadReader::Step::NeedMore) {
       out.step = Step::NeedMore;
       out.rest = {};
       return out;
     }
-    // turn the accumulated fields into the message's parsed header reader
-    {
-      auto reader = detail::finalize_reader(head_writer_, resource_);
-      if (!reader.has_value()) {
-        out.step = Step::Error;
-        out.error = ParseError::BadHeader;
-        out.rest = {};
-        return out;
-      }
-      response_.headers = std::move(*reader);
-      head_writer_ = HeadersWriter{scratch_resource_};
+    if (head_step == detail::HeadReader::Step::Error) {
+      out.step = Step::Error;
+      out.error = head_error;
+      out.rest = {};
+      return out;
     }
     const ParseError e = validate_head();
     if (e != ParseError::None) {

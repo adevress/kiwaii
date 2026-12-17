@@ -14,6 +14,7 @@
 #include <dojio/dojio.hpp>
 
 #include <kiwaii/dns/name.hpp>
+#include <kiwaii/siphash.hpp>
 
 #include "dns_internal.hpp"
 
@@ -31,13 +32,23 @@ struct CacheKey {
 };
 
 struct CacheKeyHash {
-  [[nodiscard]] std::size_t operator()(const CacheKey& key) const noexcept {
-    std::uint64_t h = 1469598103934665603ULL;
-    for (const char c : key.name) {
-      h ^= static_cast<unsigned char>(c);
-      h *= 1099511628211ULL;
-    }
-    h ^= static_cast<std::uint64_t>(key.type);
+  kiwaii::SipHashKey key{kiwaii::SipHashKey::random()};
+
+  [[nodiscard]] std::size_t operator()(const CacheKey& cache_key) const noexcept {
+    const std::uint64_t name_len = static_cast<std::uint64_t>(cache_key.name.size());
+    const std::uint16_t type_value = static_cast<std::uint16_t>(cache_key.type);
+    const std::uint64_t h = kiwaii::siphash_detail::siphash24_with(
+        name_len + 2U,
+        [&cache_key, name_len, type_value](std::uint64_t i) -> unsigned char {
+          if (i < name_len) {
+            return static_cast<unsigned char>(cache_key.name[static_cast<std::size_t>(i)]);
+          }
+          if (i == name_len) {
+            return static_cast<unsigned char>(type_value & 0xFFU);
+          }
+          return static_cast<unsigned char>((type_value >> 8U) & 0xFFU);
+        },
+        key.low, key.high);
     return static_cast<std::size_t>(h);
   }
 };
@@ -192,8 +203,8 @@ dojio::Result<std::vector<dojio::IpEndpoint>> Resolver::lookup_host(std::string_
   if (ipv4.has_value()) {
     std::vector<dojio::IpEndpoint> endpoints;
     for (const auto& record : *ipv4) {
-      if (record.type == RecordType::A) {
-        endpoints.emplace_back(dojio::Ipv4Endpoint{record.ipv4, port});
+      if (const auto* a = std::get_if<ARecord>(&record.data); a != nullptr) {
+        endpoints.emplace_back(dojio::Ipv4Endpoint{a->address, port});
       }
     }
     if (!endpoints.empty()) {
@@ -204,8 +215,8 @@ dojio::Result<std::vector<dojio::IpEndpoint>> Resolver::lookup_host(std::string_
   if (ipv6.has_value()) {
     std::vector<dojio::IpEndpoint> endpoints;
     for (const auto& record : *ipv6) {
-      if (record.type == RecordType::Aaaa) {
-        endpoints.emplace_back(dojio::Ipv6Endpoint{record.ipv6, port});
+      if (const auto* aaaa = std::get_if<AaaaRecord>(&record.data); aaaa != nullptr) {
+        endpoints.emplace_back(dojio::Ipv6Endpoint{aaaa->address, port});
       }
     }
     if (!endpoints.empty()) {

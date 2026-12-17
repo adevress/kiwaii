@@ -954,3 +954,53 @@ TEST_CASE("client: connection pool respects max_idle_connections under multi-fib
   CHECK(*run);
   CHECK(ok_count.load() == k_fibers * k_rounds);
 }
+
+TEST_CASE("client: IPv6 loopback URL sends bracketed Host header and reuses pooled connection") {
+  std::string observed_host;
+  std::uint64_t requests_served = 0;
+
+  const auto run = run_fiber([&]() -> bool {
+    auto server = http::HttpServer::listen(dojio::Ipv6Endpoint::loopback(0));
+    if (!server.has_value()) {
+      // Allow environments where IPv6 loopback is unavailable.
+      if (std::holds_alternative<dojio::IoError>(server.error())) {
+        const std::int32_t err = std::get<dojio::IoError>(server.error()).value;
+        if (err == -EAFNOSUPPORT || err == -EADDRNOTAVAIL) {
+          return true;
+        }
+      }
+      return false;
+    }
+    const std::uint16_t port = server->port();
+    bool client_ok = false;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&]() {
+        static_cast<void>(server->serve([&](const http::Request& req) -> http::ServerResponseBuilder {
+          requests_served += 1;
+          if (const auto h = req.headers.get("Host"); h.has_value()) {
+            observed_host = std::string{*h};
+          }
+          return text_response(http::Status::Ok, "ipv6:" + std::string{req.path()});
+        }));
+      });
+      sw.fork([&]() {
+        auto client = http::Client::create();
+        if (!client.has_value()) {
+          server->stop();
+          return;
+        }
+        const std::string base = "http://[::1]:" + std::to_string(port);
+        auto r1 = client->get(base + "/one");
+        auto r2 = client->get(base + "/two");
+        client_ok = r1.has_value() && r2.has_value() && std::string_view{r1->body} == "ipv6:/one" &&
+                    std::string_view{r2->body} == "ipv6:/two" && observed_host == "[::1]:" + std::to_string(port) &&
+                    requests_served == 2;
+        server->stop();
+      });
+    });
+    return client_ok;
+  });
+
+  REQUIRE(run.has_value());
+  CHECK(*run);
+}

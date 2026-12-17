@@ -692,10 +692,16 @@ TEST_CASE("tls server context: certificate and configuration validation") {
 
   SUBCASE("Session::create_server rejects a client Context") {
     auto client_ctx = tls::Context::create(ca_path, true);
-    REQUIRE(client_ctx);
-    CHECK_FALSE(client_ctx->is_server());
-    auto session = tls::Session::create_server(*client_ctx);
+    REQUIRE(client_ctx.has_value());
+    CHECK_FALSE((*client_ctx)->is_server());
+    auto session = tls::Session::create_server(**client_ctx);
     CHECK_FALSE(session.has_value());
+  }
+
+  SUBCASE("Context::create reports an error when CA file cannot be loaded") {
+    auto missing = tls::Context::create("/nonexistent/kiwaii-missing-ca.pem", true);
+    CHECK_FALSE(missing.has_value());
+    CHECK_FALSE(missing.error().empty());
   }
 }
 
@@ -717,10 +723,10 @@ TEST_CASE("tls session: in-memory client/server TLS 1.3 handshake and data excha
   REQUIRE(server_ctx.has_value());
 
   auto client_ctx = tls::Context::create(ca_path, true);
-  REQUIRE(client_ctx);
+  REQUIRE(client_ctx.has_value());
 
   auto server_session = tls::Session::create_server(**server_ctx);
-  auto client_session = tls::Session::create(*client_ctx, "localhost");
+  auto client_session = tls::Session::create(**client_ctx, "localhost");
   REQUIRE(server_session.has_value());
   REQUIRE(client_session.has_value());
 
@@ -1171,13 +1177,13 @@ TEST_CASE("transport: TlsTransport composes TcpTransport and exchanges encrypted
     scfg.key_file = key_path;
     auto srv_ctx = tls::Context::create_server(scfg);
     auto cli_ctx = tls::Context::create(ca_path, true);
-    if (!srv_ctx.has_value() || !cli_ctx) {
+    if (!srv_ctx.has_value() || !cli_ctx.has_value()) {
       ::close(fds[0]); // C API boundary
       ::close(fds[1]); // C API boundary
       return false;
     }
     auto srv_sess = tls::Session::create_server(**srv_ctx);
-    auto cli_sess = tls::Session::create(*cli_ctx, "localhost");
+    auto cli_sess = tls::Session::create(**cli_ctx, "localhost");
     if (!srv_sess.has_value() || !cli_sess.has_value()) {
       ::close(fds[0]); // C API boundary
       ::close(fds[1]); // C API boundary
@@ -1185,7 +1191,7 @@ TEST_CASE("transport: TlsTransport composes TcpTransport and exchanges encrypted
     }
 
     http::detail::Transport client_t{std::in_place_type<http::detail::TlsTransport>,
-                                     http::detail::TcpTransport{dojio::FileDescriptor{fds[0]}, 4096U}, cli_ctx,
+                                     http::detail::TcpTransport{dojio::FileDescriptor{fds[0]}, 4096U}, *cli_ctx,
                                      std::move(*cli_sess), 4096U};
     http::detail::Transport server_t{std::in_place_type<http::detail::TlsTransport>,
                                      http::detail::TcpTransport{dojio::FileDescriptor{fds[1]}, 4096U}, *srv_ctx,

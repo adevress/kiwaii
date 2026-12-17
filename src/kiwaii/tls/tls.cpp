@@ -124,11 +124,12 @@ bool Context::verify_peer() const { return impl_ != nullptr && impl_->flags.test
 
 bool Context::is_server() const { return impl_ != nullptr && impl_->flags.test(Impl::k_is_server); }
 
-dojio::SharedValue<Context> Context::create(std::string_view ca_file, bool verify_peer) {
+tl::expected<dojio::SharedValue<Context>, std::string> Context::create(std::string_view ca_file, bool verify_peer) {
+  ERR_clear_error(); // C API boundary
   auto impl = std::make_unique<Impl>();
   impl->ctx = SSL_CTX_new(TLS_client_method()); // C API boundary
   if (impl->ctx == nullptr) {
-    return {};
+    return tl::unexpected(std::string{"SSL_CTX_new failed: "} + drain_error_queue());
   }
   impl->flags.set(Impl::k_verify_peer, verify_peer);
   impl->flags.set(Impl::k_is_server, false);
@@ -146,7 +147,9 @@ dojio::SharedValue<Context> Context::create(std::string_view ca_file, bool verif
     if (!trust_loaded) {
       // no usable trust store: sessions would fail verification, which is safer
       // than silently trusting anything, but the context itself is unusable
-      return {};
+      std::string prefix = ca_file.empty() ? "failed to load default CA trust store: "
+                                           : "failed to load CA file '" + std::string{ca_file} + "': ";
+      return tl::unexpected(std::move(prefix) + drain_error_queue());
     }
   }
   return dojio::SharedValue<Context>::make_with_allocator(std::pmr::new_delete_resource(), std::move(impl));
@@ -207,7 +210,7 @@ Session::Session(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 Session::~Session() = default;
 
-tl::expected<std::unique_ptr<Session>, std::string> Session::create(Context& context, std::string server_name) {
+tl::expected<std::unique_ptr<Session>, std::string> Session::create(Context& context, std::string_view server_name) {
   auto ssl = create_ssl_with_memory_bios(context.impl().ctx);
   if (!ssl.has_value()) {
     return tl::unexpected(ssl.error());
@@ -216,9 +219,10 @@ tl::expected<std::unique_ptr<Session>, std::string> Session::create(Context& con
   impl->ssl = *ssl;
   SSL_set_connect_state(impl->ssl); // C API boundary
   if (!server_name.empty()) {
+    const std::string host{server_name};
     // SNI (RFC 6066) and host name verification (RFC 6125)
-    SSL_set_tlsext_host_name(impl->ssl, server_name.c_str()); // C API boundary
-    SSL_set1_host(impl->ssl, server_name.c_str());            // C API boundary
+    SSL_set_tlsext_host_name(impl->ssl, host.c_str()); // C API boundary
+    SSL_set1_host(impl->ssl, host.c_str());            // C API boundary
   }
   return std::unique_ptr<Session>(new Session(std::move(impl)));
 }

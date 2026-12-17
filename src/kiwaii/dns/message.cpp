@@ -4,10 +4,10 @@
 #include <array>
 #include <cerrno>
 
-#include <fmt/format.h>
-
 #include <kiwaii/dns/name.hpp>
 #include <kiwaii/http/headers.hpp>
+
+#include "../ip_format.hpp"
 
 namespace kiwaii::dns {
 
@@ -56,14 +56,17 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
     // store the IPv4 address in host byte order
-    record.ipv4 = read_u32(data, rdata_start);
+    record.data = ARecord{read_u32(data, rdata_start)};
     break;
-  case RecordType::Aaaa:
+  case RecordType::Aaaa: {
     if (rdlength != 16) {
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
-    std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(rdata_start), 16, record.ipv6.begin());
+    AaaaRecord aaaa;
+    std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(rdata_start), 16, aaaa.address.begin());
+    record.data = aaaa;
     break;
+  }
   case RecordType::Cname:
   case RecordType::Ns:
   case RecordType::Ptr: {
@@ -72,10 +75,11 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
     if (!target.has_value()) {
       return tl::unexpected(target.error());
     }
-    record.target = std::move(*target);
+    record.data = NameRecord{std::move(*target)};
     break;
   }
   case RecordType::Txt: {
+    TxtRecord txt;
     std::uint64_t pos = rdata_start;
     const std::uint64_t end = rdata_start + rdlength;
     while (pos < end) {
@@ -84,16 +88,20 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
       if (pos + length > end) {
         return tl::unexpected(dojio::IoError{-EBADMSG});
       }
-      record.strings.emplace_back(reinterpret_cast<const char*>(data.data() + static_cast<std::ptrdiff_t>(pos)),
-                                  static_cast<std::size_t>(length));
+      txt.strings.emplace_back(reinterpret_cast<const char*>(data.data() + static_cast<std::ptrdiff_t>(pos)),
+                               static_cast<std::size_t>(length));
       pos += length;
     }
+    record.data = std::move(txt);
     break;
   }
-  default:
-    record.rdata.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
-                        data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+  default: {
+    RawRecord raw;
+    raw.data.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
+                    data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+    record.data = std::move(raw);
     break;
+  }
   }
   offset = rdata_start + rdlength;
   return record;
@@ -259,53 +267,8 @@ dojio::Result<Message> parse_message(std::span<const std::uint8_t> data) {
   return message;
 }
 
-std::string ipv4_to_string(std::uint32_t address_host_order) {
-  return fmt::format("{}.{}.{}.{}", (address_host_order >> 24) & 0xFF, (address_host_order >> 16) & 0xFF,
-                     (address_host_order >> 8) & 0xFF, address_host_order & 0xFF);
-}
+std::string ipv4_to_string(std::uint32_t address_host_order) { return kiwaii::detail::format_ipv4(address_host_order); }
 
-std::string ipv6_to_string(const std::array<std::uint8_t, 16>& address) {
-  // RFC 5952 canonical form: lowercase hex, longest run of zero groups replaced
-  // by "::", no leading zeros.
-  std::array<std::uint16_t, 8> groups{};
-  for (std::uint64_t i = 0; i < 8; i += 1) {
-    groups[static_cast<std::size_t>(i)] = read_u16(address, i * 2);
-  }
-  std::uint64_t best_start = 8;
-  std::uint64_t best_length = 0;
-  std::uint64_t run_start = 0;
-  std::uint64_t run_length = 0;
-  for (std::uint64_t i = 0; i < 8; i += 1) {
-    if (groups[static_cast<std::size_t>(i)] == 0) {
-      if (run_length == 0) {
-        run_start = i;
-      }
-      run_length += 1;
-      if (run_length > best_length) {
-        best_length = run_length;
-        best_start = run_start;
-      }
-    } else {
-      run_length = 0;
-    }
-  }
-  if (best_length < 2) {
-    best_start = 8;
-    best_length = 0;
-  }
-  std::string out;
-  for (std::uint64_t i = 0; i < 8; i += 1) {
-    if (i == best_start) {
-      out += "::";
-      i += best_length - 1;
-      continue;
-    }
-    if (!out.empty() && out.back() != ':') {
-      out += ':';
-    }
-    out += fmt::format("{:x}", groups[static_cast<std::size_t>(i)]);
-  }
-  return out;
-}
+std::string ipv6_to_string(const std::array<std::uint8_t, 16>& address) { return kiwaii::detail::format_ipv6(address); }
 
 } // namespace kiwaii::dns

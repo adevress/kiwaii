@@ -87,7 +87,9 @@ TEST_CASE("dns message: parse an A response") {
   CHECK(message->answers[0].type == dns::RecordType::A);
   CHECK(message->answers[0].name == "example.com");
   CHECK(message->answers[0].ttl == 300);
-  CHECK(dns::ipv4_to_string(message->answers[0].ipv4) == "93.184.216.34");
+  const auto* a = std::get_if<dns::ARecord>(&message->answers[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "93.184.216.34");
 }
 
 TEST_CASE("dns message: parse an AAAA response") {
@@ -104,7 +106,9 @@ TEST_CASE("dns message: parse an AAAA response") {
   REQUIRE(message.has_value());
   REQUIRE(message->answers.size() == 1);
   CHECK(message->answers[0].type == dns::RecordType::Aaaa);
-  CHECK(dns::ipv6_to_string(message->answers[0].ipv6) == "2001:db8::1");
+  const auto* aaaa = std::get_if<dns::AaaaRecord>(&message->answers[0].data);
+  REQUIRE(aaaa != nullptr);
+  CHECK(dns::ipv6_to_string(aaaa->address) == "2001:db8::1");
 }
 
 TEST_CASE("dns message: parse a CNAME chain") {
@@ -133,9 +137,13 @@ TEST_CASE("dns message: parse a CNAME chain") {
   REQUIRE(message.has_value());
   REQUIRE(message->answers.size() == 2);
   CHECK(message->answers[0].type == dns::RecordType::Cname);
-  CHECK(message->answers[0].target == "example.com");
+  const auto* cname = std::get_if<dns::NameRecord>(&message->answers[0].data);
+  REQUIRE(cname != nullptr);
+  CHECK(cname->target == "example.com");
   CHECK(message->answers[1].type == dns::RecordType::A);
-  CHECK(dns::ipv4_to_string(message->answers[1].ipv4) == "1.2.3.4");
+  const auto* a = std::get_if<dns::ARecord>(&message->answers[1].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "1.2.3.4");
 }
 
 TEST_CASE("dns message: parse a TXT response") {
@@ -155,9 +163,31 @@ TEST_CASE("dns message: parse a TXT response") {
   const auto message = dns::parse_message(data);
   REQUIRE(message.has_value());
   REQUIRE(message->answers.size() == 1);
-  REQUIRE(message->answers[0].strings.size() == 2);
-  CHECK(message->answers[0].strings[0] == "v=spf1 ");
-  CHECK(message->answers[0].strings[1] == "-all");
+  const auto* txt = std::get_if<dns::TxtRecord>(&message->answers[0].data);
+  REQUIRE(txt != nullptr);
+  REQUIRE(txt->strings.size() == 2);
+  CHECK(txt->strings[0] == "v=spf1 ");
+  CHECK(txt->strings[1] == "-all");
+}
+
+TEST_CASE("dns message: unknown record type populates RawRecord") {
+  std::vector<std::uint8_t> data = response_header(4, 1);
+  put_u16(data, 0xC00C);
+  put_u16(data, static_cast<std::uint16_t>(dns::RecordType::Mx));
+  put_u16(data, static_cast<std::uint16_t>(dns::RecordClass::In));
+  put_u32(data, 45);
+  put_u16(data, 3);
+  data.push_back(0x00);
+  data.push_back(0x0A);
+  data.push_back(0x00);
+
+  const auto message = dns::parse_message(data);
+  REQUIRE(message.has_value());
+  REQUIRE(message->answers.size() == 1);
+  CHECK(message->answers[0].type == dns::RecordType::Mx);
+  const auto* raw = std::get_if<dns::RawRecord>(&message->answers[0].data);
+  REQUIRE(raw != nullptr);
+  CHECK(raw->data == std::vector<std::uint8_t>{0x00, 0x0A, 0x00});
 }
 
 TEST_CASE("dns message: malformed input is rejected") {

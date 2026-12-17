@@ -124,43 +124,6 @@ http::Status status_for_open_error(const dojio::ErrorCode& error) {
   return http::Status::InternalServerError;
 }
 
-std::optional<std::string> percent_decode(std::string_view text) {
-  const auto hex_value = [](char digit) -> std::int32_t {
-    if (digit >= '0' && digit <= '9') {
-      return digit - '0';
-    }
-    if (digit >= 'a' && digit <= 'f') {
-      return digit - 'a' + 10;
-    }
-    if (digit >= 'A' && digit <= 'F') {
-      return digit - 'A' + 10;
-    }
-    return -1;
-  };
-  std::string out;
-  out.reserve(text.size());
-  std::uint64_t i = 0;
-  const std::uint64_t size = static_cast<std::uint64_t>(text.size());
-  while (i < size) {
-    if (text[static_cast<std::uint64_t>(i)] != '%') {
-      out += text[static_cast<std::uint64_t>(i)];
-      i += 1;
-      continue;
-    }
-    if (i + 2 >= size) {
-      return std::nullopt;
-    }
-    const std::int32_t high = hex_value(text[static_cast<std::uint64_t>(i + 1)]);
-    const std::int32_t low = hex_value(text[static_cast<std::uint64_t>(i + 2)]);
-    if (high < 0 || low < 0) {
-      return std::nullopt;
-    }
-    out += static_cast<char>(static_cast<std::uint32_t>(high * 16 + low));
-    i += 3;
-  }
-  return out;
-}
-
 /// Resolves a request target against the document root, rejecting traversal.
 std::optional<std::string> safe_relative_path(std::string_view target) {
   std::string relative;
@@ -179,21 +142,21 @@ std::optional<std::string> safe_relative_path(std::string_view target) {
     if (raw.empty()) {
       continue;
     }
-    const std::optional<std::string> segment = percent_decode(raw);
+    const std::optional<std::pmr::string> segment = http::percent_decode(raw);
     if (!segment.has_value()) {
       return std::nullopt;
     }
     if (*segment == ".") {
       continue;
     }
-    if (segment->find('/') != std::string::npos || segment->find('\0') != std::string::npos ||
-        segment->find('\\') != std::string::npos || segment->front() == '.') {
+    if (segment->find('/') != std::pmr::string::npos || segment->find('\0') != std::pmr::string::npos ||
+        segment->find('\\') != std::pmr::string::npos || segment->front() == '.') {
       return std::nullopt;
     }
     if (!relative.empty()) {
       relative += '/';
     }
-    relative += *segment;
+    relative.append(segment->data(), segment->size());
   }
   return relative;
 }
@@ -297,8 +260,7 @@ http::ServerResponseBuilder handle_request(const http::Request& request, dojio::
     return response;
   }
   const std::string_view target_path = request.path();
-  if (target_path.empty() || target_path.front() != '/' ||
-      (target_path.size() >= 2 && target_path[1] == '/')) {
+  if (target_path.empty() || target_path.front() != '/' || (target_path.size() >= 2 && target_path[1] == '/')) {
     return reply_text(http::Status::BadRequest, "bad request\n");
   }
   const std::optional<std::string> relative = safe_relative_path(target_path);
@@ -306,8 +268,8 @@ http::ServerResponseBuilder handle_request(const http::Request& request, dojio::
     return reply_text(http::Status::Forbidden, "forbidden\n");
   }
   const std::string path = relative->empty() ? "." : *relative;
-  auto opened = dojio::effio::open_at(
-      root, path, static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  auto opened =
+      dojio::effio::open_at(root, path, static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (!opened.has_value()) {
     return reply_text(status_for_open_error(opened.error()), "not found\n");
   }
@@ -350,7 +312,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
     return 2;
   }
 
-  struct sigaction action {};
+  struct sigaction action{};
   action.sa_handler = handle_sigint;
   ::sigaction(SIGINT, &action, nullptr);  // C API boundary
   ::sigaction(SIGTERM, &action, nullptr); // C API boundary

@@ -109,6 +109,6 @@ kiwaii_add_bench(kiwaii_benchmarks
 # the kwi command line tool: fetch (HTTP client) and serve (HTTP server) plus
 # the DNS resolution used by fetch
 add_executable(kwi)
-target_sources(kwi PRIVATE "kwi/main.cpp")
+target_sources(kwi PRIVATE "kwi/main.cpp" "kwi/fetch.cpp" "kwi/serve.cpp")
 target_link_libraries(kwi PRIVATE kiwaii ${KIWAII_FMT_TARGET} cxxopts Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
 target_compile_options(kwi PRIVATE ${KIWAII_COMMON_FLAGS})

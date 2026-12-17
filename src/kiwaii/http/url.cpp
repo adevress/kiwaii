@@ -2,9 +2,31 @@
 
 #include <cerrno>
 #include <charconv>
-#include <fmt/format.h>
+#include <optional>
+
+#include <dojio/socket.hpp>
+
+#include "../ip_format.hpp"
 
 namespace kiwaii::http {
+
+namespace {
+
+[[nodiscard]] std::optional<std::uint16_t> parse_port(std::string_view port_str) noexcept {
+  if (port_str.empty()) {
+    return std::nullopt;
+  }
+  std::uint64_t port = 0;
+  const auto* first = port_str.data();
+  const auto* last = first + port_str.size();
+  const auto [ptr, ec] = std::from_chars(first, last, port, 10);
+  if (ec != std::errc{} || ptr != last || port == 0 || port > 65535) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint16_t>(port);
+}
+
+} // namespace
 
 Url::Url() : scheme("http"), target("/") {}
 
@@ -21,7 +43,7 @@ dojio::Result<Url> parse_url(std::string_view text, std::pmr::memory_resource* r
   if (scheme != "http" && !tls) {
     return tl::unexpected(dojio::IoError{-EPROTONOSUPPORT});
   }
-  std::string_view rest = text.substr(sep + scheme_sep.size());
+  const std::string_view rest = text.substr(sep + scheme_sep.size());
   // authority ends at the first '/'
   std::string_view authority = rest;
   std::string_view path_query = "/";
@@ -35,20 +57,44 @@ dojio::Result<Url> parse_url(std::string_view text, std::pmr::memory_resource* r
   }
   Url url{resource};
   url.port = tls ? 443 : 80;
-  // host[:port]; IPv6 literals are not supported (dojio connects over IPv4)
-  const auto colon = authority.rfind(':');
   std::string_view host = authority;
-  if (colon != std::string_view::npos) {
-    host = authority.substr(0, colon);
-    const std::string_view port_str = authority.substr(colon + 1);
-    std::uint64_t port = 0;
-    const auto* first = port_str.data();
-    const auto* last = first + port_str.size();
-    const auto [ptr, ec] = std::from_chars(first, last, port, 10);
-    if (ec != std::errc{} || ptr != last || port == 0 || port > 65535) {
+  if (authority.front() == '[') {
+    // RFC 3986 IPv6 literal: [address] or [address]:port
+    const auto close = authority.find(']');
+    if (close == std::string_view::npos || close == 1) {
       return tl::unexpected(dojio::IoError{-EINVAL});
     }
-    url.port = static_cast<std::uint16_t>(port);
+    host = authority.substr(1, close - 1);
+    if (!dojio::Ipv6Endpoint::parse(host, 1).has_value()) {
+      return tl::unexpected(dojio::IoError{-EINVAL});
+    }
+    if (close + 1 < authority.size()) {
+      if (authority[close + 1] != ':') {
+        return tl::unexpected(dojio::IoError{-EINVAL});
+      }
+      const auto port = parse_port(authority.substr(close + 2));
+      if (!port.has_value()) {
+        return tl::unexpected(dojio::IoError{-EINVAL});
+      }
+      url.port = *port;
+    }
+  } else {
+    if (authority.find('[') != std::string_view::npos || authority.find(']') != std::string_view::npos) {
+      return tl::unexpected(dojio::IoError{-EINVAL});
+    }
+    const auto colon = authority.find(':');
+    if (colon != std::string_view::npos) {
+      // Unbracketed IPv6 literals contain multiple colons and are invalid in URLs.
+      if (authority.find(':', colon + 1) != std::string_view::npos) {
+        return tl::unexpected(dojio::IoError{-EINVAL});
+      }
+      host = authority.substr(0, colon);
+      const auto port = parse_port(authority.substr(colon + 1));
+      if (!port.has_value()) {
+        return tl::unexpected(dojio::IoError{-EINVAL});
+      }
+      url.port = *port;
+    }
   }
   if (host.empty()) {
     return tl::unexpected(dojio::IoError{-EINVAL});
@@ -76,9 +122,8 @@ dojio::Result<Url> parse_url(std::string_view text, std::pmr::memory_resource* r
 
 bool Url::is_tls() const { return scheme == "https"; }
 
-std::string ipv4_to_string(std::uint32_t address_host_order) {
-  return fmt::format("{}.{}.{}.{}", (address_host_order >> 24) & 0xFFu, (address_host_order >> 16) & 0xFFu,
-                     (address_host_order >> 8) & 0xFFu, address_host_order & 0xFFu);
-}
+std::string ipv4_to_string(std::uint32_t address_host_order) { return kiwaii::detail::format_ipv4(address_host_order); }
+
+std::string ipv6_to_string(const std::array<std::uint8_t, 16>& address) { return kiwaii::detail::format_ipv6(address); }
 
 } // namespace kiwaii::http

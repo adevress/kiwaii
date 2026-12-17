@@ -21,6 +21,7 @@
 
 #include <kiwaii/http/compression.hpp>
 #include <kiwaii/http/parser.hpp>
+#include <kiwaii/siphash.hpp>
 #include <kiwaii/tls/tls.hpp>
 
 #include "../net_io.hpp"
@@ -46,23 +47,35 @@ namespace {
   return true;
 }
 
-/// Validates an authority host value constructed by a caller.
+/// Validates an authority host value constructed by a caller (unbracketed).
 [[nodiscard]] bool valid_host(std::string_view host) {
   if (host.empty()) {
     return false;
   }
   for (const char c : host) {
     const auto u = static_cast<unsigned char>(c);
-    if (u <= 0x20 || u == 0x7F) {
+    if (u <= 0x20 || u == 0x7F || c == '[' || c == ']') {
       return false;
     }
   }
   return true;
 }
 
+/// Appends host formatted for HTTP Host / authority (RFC 9110 §7.2): IPv6
+/// literals containing ':' are wrapped in '[' and ']'.
+void append_authority_host(std::string& out, std::string_view host) {
+  if (host.find(':') != std::string_view::npos) {
+    out += '[';
+    out.append(host.data(), host.size());
+    out += ']';
+    return;
+  }
+  out.append(host.data(), host.size());
+}
+
 [[nodiscard]] std::string origin_key(std::string_view host, std::uint16_t port, bool tls) {
   std::string key = tls ? "https://" : "http://";
-  key.append(host.data(), host.size());
+  append_authority_host(key, host);
   key += ':';
   detail::append_uint(key, port);
   return key;
@@ -88,7 +101,7 @@ struct Connection::Impl {
       : options(opts), transport(std::move(conn_transport)),
         parser(std::make_unique<ResponseParser>(opts.max_header_size, opts.max_body_size, false, opts.resource,
                                                 opts.resource)) {
-    host_header.assign(host_name.data(), host_name.size());
+    append_authority_host(host_header, host_name);
     const std::uint16_t default_port = use_tls ? 443 : 80;
     if (port_number != default_port) {
       host_header += ':';
@@ -122,115 +135,6 @@ struct Connection::Impl {
     serialize_request_into(out, request, defaults);
   }
 
-  [[nodiscard]] dojio::Result<void> send_body_chunk(std::string_view data, bool chunked) {
-    if (chunked) {
-      if (data.empty()) {
-        return {};
-      }
-      wire.clear();
-      detail::frame_chunk(wire, data);
-      return send_bytes(wire);
-    }
-    return send_bytes(data);
-  }
-
-  [[nodiscard]] dojio::Result<void> send_request_body(const ClientRequestBuilder::Body& body, bool chunked,
-                                                      bool close_file_body, bool& body_consumed) {
-    if (const auto* file = std::get_if<MessageFileBody>(&body)) {
-      const dojio::FileDescriptor source = file->descriptor;
-      if (!source) {
-        if (file->size != 0) {
-          return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
-        }
-        if (chunked) {
-          wire = "0\r\n\r\n";
-          return send_bytes(wire);
-        }
-        return {};
-      }
-      std::array<std::byte, 16 * 1024> buffer{};
-      std::uint64_t offset = file->offset;
-      std::uint64_t remaining = file->size;
-      dojio::Result<void> result{};
-      while (remaining > 0) {
-        const std::uint64_t wanted = std::min<std::uint64_t>(remaining, buffer.size());
-        auto read =
-            dojio::effio::pread(source, offset, std::span<std::byte>{buffer.data(), static_cast<std::size_t>(wanted)});
-        if (!read.has_value() || read->size == 0) {
-          result = tl::unexpected(read.has_value() ? dojio::ErrorCode{dojio::IoError{-EIO}} : read.error());
-          break;
-        }
-        const std::string_view chunk{reinterpret_cast<const char*>(buffer.data()),
-                                     static_cast<std::size_t>(read->size)};
-        auto sent = send_body_chunk(chunk, chunked);
-        if (!sent.has_value()) {
-          result = tl::unexpected(sent.error());
-          break;
-        }
-        offset += read->size;
-        remaining -= read->size;
-      }
-      if (close_file_body) {
-        kiwaii::detail::close_fd(source);
-      }
-      if (!result.has_value()) {
-        return result;
-      }
-      if (chunked) {
-        wire = "0\r\n\r\n";
-        return send_bytes(wire);
-      }
-      return {};
-    }
-    if (const auto* stream_ptr = std::get_if<dojio::BoxPtr<BodySource>>(&body)) {
-      const dojio::BoxPtr<BodySource>& stream = *stream_ptr;
-      if (!stream) {
-        if (chunked) {
-          wire = "0\r\n\r\n";
-          return send_bytes(wire);
-        }
-        return {};
-      }
-      body_consumed = true;
-      const std::optional<std::uint64_t> announced = stream->size();
-      std::uint64_t written = 0;
-      dojio::Result<void> result{};
-      for (;;) {
-        auto chunk = stream->next();
-        if (!chunk.has_value()) {
-          result = tl::unexpected(chunk.error());
-          break;
-        }
-        if (chunk->empty()) {
-          break;
-        }
-        const std::string_view data{reinterpret_cast<const char*>(chunk->data()), chunk->size()};
-        if (announced.has_value() && written + static_cast<std::uint64_t>(data.size()) > *announced) {
-          result = tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
-          break;
-        }
-        auto sent = send_body_chunk(data, chunked);
-        if (!sent.has_value()) {
-          result = tl::unexpected(sent.error());
-          break;
-        }
-        written += static_cast<std::uint64_t>(data.size());
-      }
-      if (!result.has_value()) {
-        return result;
-      }
-      if (announced.has_value() && written != *announced) {
-        return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
-      }
-      if (chunked) {
-        wire = "0\r\n\r\n";
-        return send_bytes(wire);
-      }
-      return {};
-    }
-    return {};
-  }
-
   [[nodiscard]] dojio::Result<void> send_request(const ClientRequestBuilder& request, bool close_file_body,
                                                  bool& body_consumed) {
     body_consumed = false;
@@ -248,7 +152,9 @@ struct Connection::Impl {
     if (!sent.has_value()) {
       return sent;
     }
-    return send_request_body(request.body, framing.chunked, close_file_body, body_consumed);
+    std::array<std::byte, 16 * 1024> file_buf{};
+    return detail::transport_send_message_body(transport, request.body, framing.chunked, file_buf, wire,
+                                               options.request_timeout, close_file_body, body_consumed);
   }
 
   [[nodiscard]] dojio::Result<void> send_request(const ClientRequestBuilder& request) {
@@ -616,10 +522,11 @@ struct Client::Impl {
 
   [[nodiscard]] dojio::Result<dojio::SharedValue<tls::Context>> shared_tls_context() {
     if (!tls_context) {
-      tls_context = tls::Context::create(options.ca_file, options.verify_peer);
-      if (!tls_context) {
+      auto created = tls::Context::create(options.ca_file, options.verify_peer);
+      if (!created.has_value()) {
         return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
       }
+      tls_context = std::move(*created);
     }
     return tls_context;
   }
@@ -706,7 +613,7 @@ struct Client::Impl {
   dojio::effio::Mutex resolver_mutex;
   dojio::SharedValue<tls::Context> tls_context;
   dojio::effio::Mutex pool_mutex;
-  std::unordered_map<std::string, std::vector<Connection>> idle;
+  std::unordered_map<std::string, std::vector<Connection>, kiwaii::SipHash> idle;
   std::uint64_t idle_count = 0;
 };
 

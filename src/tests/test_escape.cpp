@@ -1,5 +1,8 @@
 #include <doctest/doctest.h>
 
+#include <array>
+#include <cstddef>
+#include <memory_resource>
 #include <string>
 #include <string_view>
 
@@ -36,4 +39,29 @@ TEST_CASE("percent_encode: append matches the returning overload") {
   std::pmr::string out;
   http::append_percent_encoded(out, "a b/c");
   CHECK(out == http::percent_encode("a b/c"));
+}
+
+TEST_CASE("percent_decode: decodes valid escapes, rejects malformed ones, uses PMR resource") {
+  const auto plain = http::percent_decode("hello%20world%2Ftest%3a1");
+  REQUIRE(plain.has_value());
+  CHECK(*plain == "hello world/test:1");
+
+  const auto roundtrip = http::percent_decode(http::percent_encode("a b/c?d=e&f=\x01\x7f\x80"));
+  REQUIRE(roundtrip.has_value());
+  CHECK(*roundtrip == "a b/c?d=e&f=\x01\x7f\x80");
+
+  CHECK_FALSE(http::percent_decode("%").has_value());
+  CHECK_FALSE(http::percent_decode("abc%2").has_value());
+  CHECK_FALSE(http::percent_decode("%ZZ").has_value());
+
+  std::array<std::byte, 512> arena_buf{};
+  std::pmr::monotonic_buffer_resource arena{arena_buf.data(), arena_buf.size()};
+  const auto pmr_decoded = http::percent_decode("foo%20bar", &arena);
+  REQUIRE(pmr_decoded.has_value());
+  CHECK(*pmr_decoded == "foo bar");
+  CHECK(pmr_decoded->get_allocator().resource() == &arena);
+
+  std::pmr::string out{"prefix:", &arena};
+  CHECK_FALSE(http::append_percent_decoded(out, "bad%2G"));
+  CHECK(out == "prefix:"); // unchanged on failure
 }
