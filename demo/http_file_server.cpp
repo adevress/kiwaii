@@ -16,7 +16,6 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -32,7 +31,6 @@
 #include <utility>
 #include <vector>
 
-#include <cxxopts.hpp>
 #include <fmt/format.h>
 
 #include <dojio/dojio.hpp>
@@ -188,7 +186,7 @@ std::optional<std::string> safe_relative_path(std::string_view target) {
     if (*segment == ".") {
       continue;
     }
-    if (*segment == ".." || segment->find('/') != std::string::npos || segment->find('\0') != std::string::npos ||
+    if (segment->find('/') != std::string::npos || segment->find('\0') != std::string::npos ||
         segment->find('\\') != std::string::npos || segment->front() == '.') {
       return std::nullopt;
     }
@@ -226,8 +224,8 @@ http::ServerResponseBuilder reply_text(http::Status status, std::string_view bod
 }
 
 http::ServerResponseBuilder list_directory(dojio::FileDescriptor root, const std::string& relative,
-                                    std::string_view url_path) {
-  auto generator = dojio::effio::opendir_generator(root, relative.empty() ? "." : relative);
+                                           std::string_view url_path) {
+  auto generator = dojio::effio::opendir_generator(root, relative);
   if (!generator.has_value()) {
     return reply_text(http::Status::InternalServerError, "listing error\n");
   }

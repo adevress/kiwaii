@@ -18,8 +18,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
-#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <string>
@@ -58,12 +56,12 @@ struct FetchOptions {
   static constexpr std::size_t k_silent = 4;
   static constexpr std::size_t k_compressed = 5;
   static constexpr std::size_t k_verify_peer = 6;
-  using Flags = std::bitset<7>;
+  static constexpr std::size_t k_data_from_stdin = 7;
+  using Flags = std::bitset<8>;
 
   std::optional<http::Method> method;
   std::vector<std::string> headers;
   std::string data;
-  bool data_from_stdin = false;
   std::string output;
   std::string ca_file;
   std::string user_agent = "kwi/0.1";
@@ -71,7 +69,9 @@ struct FetchOptions {
   std::chrono::milliseconds timeout{30000};
   Flags flags{(1ULL << k_compressed) | (1ULL << k_verify_peer)};
 
-  [[nodiscard]] bool has_body() const noexcept { return data_from_stdin || !data.empty(); }
+  [[nodiscard]] bool has_body() const noexcept { return data_from_stdin() || !data.empty(); }
+  [[nodiscard]] bool data_from_stdin() const noexcept { return flags.test(k_data_from_stdin); }
+  void set_data_from_stdin(bool value) noexcept { flags.set(k_data_from_stdin, value); }
   [[nodiscard]] bool head() const noexcept { return flags.test(k_head); }
   void set_head(bool value) noexcept { flags.set(k_head, value); }
   [[nodiscard]] bool include() const noexcept { return flags.test(k_include); }
@@ -229,7 +229,7 @@ int run_fetch(int argc, char** argv) {
   if (result.count("data") != 0U) {
     const std::string data = result["data"].as<std::string>();
     if (data == "@-") {
-      fetch_options.data_from_stdin = true;
+      fetch_options.set_data_from_stdin(true);
     } else {
       fetch_options.data = data;
     }
@@ -281,7 +281,7 @@ int run_fetch(int argc, char** argv) {
         }
         request.version = http::Version::Http11;
         request.url = current;
-        if (fetch_options.data_from_stdin) {
+        if (fetch_options.data_from_stdin()) {
           auto source = dojio::BoxPtr<StdinBodySource>::make();
           request.body.emplace<dojio::BoxPtr<http::BodySource>>(std::move(source));
         } else {
@@ -436,13 +436,15 @@ std::optional<std::string> safe_relative_path(std::string_view target) {
       continue;
     }
     const std::optional<std::string> segment = percent_decode(raw);
-    if (!segment.has_value() || *segment == ".." || segment->find('/') != std::string::npos ||
-        segment->find('\0') != std::string::npos || segment->find('\\') != std::string::npos ||
-        segment->front() == '.') {
+    if (!segment.has_value()) {
       return std::nullopt;
     }
     if (*segment == ".") {
       continue;
+    }
+    if (segment->find('/') != std::string::npos || segment->find('\0') != std::string::npos ||
+        segment->find('\\') != std::string::npos || segment->front() == '.') {
+      return std::nullopt;
     }
     if (!relative.empty()) {
       relative += '/';

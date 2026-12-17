@@ -30,6 +30,7 @@
 #include <kiwaii/http/server.hpp>
 #include <kiwaii/tls/tls.hpp>
 
+#include "kiwaii/http/transport.hpp"
 #include "test_util.hpp"
 
 namespace http = kiwaii::http;
@@ -502,11 +503,10 @@ struct RunningTlsServer {
   }
 };
 
-/// Performs a raw OpenSSL client handshake with a specific max/min TLS version
-/// and optional client certificate/key, returning {handshake_ok, protocol_version}.
+/// Performs a raw OpenSSL client handshake with a specific max/min TLS version,
+/// returning {handshake_ok, protocol_version}.
 std::pair<bool, std::string> openssl_probe(std::uint16_t port, int min_proto, int max_proto,
-                                           const std::string& ca_file = {}, const std::string& client_cert_file = {},
-                                           const std::string& client_key_file = {}) {
+                                           const std::string& ca_file = {}) {
   SSL_CTX* ctx = SSL_CTX_new(TLS_client_method()); // C API boundary
   if (ctx == nullptr) {
     return {false, {}};
@@ -518,10 +518,6 @@ std::pair<bool, std::string> openssl_probe(std::uint16_t port, int min_proto, in
     SSL_CTX_load_verify_locations(ctx, ca_file.c_str(), nullptr);
   } else {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
-  }
-  if (!client_cert_file.empty() && !client_key_file.empty()) {
-    SSL_CTX_use_certificate_chain_file(ctx, client_cert_file.c_str());
-    SSL_CTX_use_PrivateKey_file(ctx, client_key_file.c_str(), SSL_FILETYPE_PEM);
   }
   kiwaii::test::RawConn conn{port};
   if (!conn.ok()) {
@@ -549,8 +545,7 @@ std::pair<bool, std::string> openssl_probe(std::uint16_t port, int min_proto, in
     if (ver != nullptr) {
       version = ver;
     }
-    // Send a minimal request so post-handshake TLS 1.3 alerts (e.g. mTLS cert failure)
-    // are observed on read.
+    // Send a minimal request to verify the TLS session transfers HTTP traffic cleanly.
     static constexpr std::string_view req = "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     int written = 0;
     for (;;) {
@@ -668,48 +663,29 @@ TEST_CASE("tls server context: certificate and configuration validation") {
     CHECK_FALSE(ctx.has_value());
   }
 
-  SUBCASE("in-memory PEM validation and mismatch detection") {
+  SUBCASE("valid certificate chain and private key files succeed") {
     tls::ServerConfig cfg;
-    cfg.cert_pem = "invalid pem";
-    cfg.key_pem = bundle_a->leaf_key_pem;
-    CHECK_FALSE(tls::Context::create_server(cfg).has_value());
-
-    cfg.cert_pem = bundle_a->chain_pem;
-    cfg.key_pem = "invalid key";
-    CHECK_FALSE(tls::Context::create_server(cfg).has_value());
-
-    cfg.cert_pem = bundle_a->chain_pem;
-    cfg.key_pem = bundle_b->leaf_key_pem;
-    CHECK_FALSE(tls::Context::create_server(cfg).has_value());
-
-    cfg.cert_pem = bundle_a->chain_pem;
-    cfg.key_pem = bundle_a->leaf_key_pem;
+    cfg.cert_file = chain_path;
+    cfg.key_file = key_path;
     auto ok = tls::Context::create_server(cfg);
     REQUIRE(ok.has_value());
     CHECK((*ok)->is_server());
+    CHECK_FALSE((*ok)->verify_peer());
   }
 
   SUBCASE("invalid protocol version range fails") {
     tls::ServerConfig cfg;
-    cfg.cert_pem = bundle_a->chain_pem;
-    cfg.key_pem = bundle_a->leaf_key_pem;
+    cfg.cert_file = chain_path;
+    cfg.key_file = key_path;
     cfg.min_version = tls::ProtocolVersion::Tls1_3;
     cfg.max_version = tls::ProtocolVersion::Tls1_2;
     CHECK_FALSE(tls::Context::create_server(cfg).has_value());
   }
 
-  SUBCASE("require_client_cert without client_ca_file fails") {
-    tls::ServerConfig cfg;
-    cfg.cert_pem = bundle_a->chain_pem;
-    cfg.key_pem = bundle_a->leaf_key_pem;
-    cfg.require_client_cert = true;
-    CHECK_FALSE(tls::Context::create_server(cfg).has_value());
-  }
-
   SUBCASE("invalid cipher_suites string fails") {
     tls::ServerConfig cfg;
-    cfg.cert_pem = bundle_a->chain_pem;
-    cfg.key_pem = bundle_a->leaf_key_pem;
+    cfg.cert_file = chain_path;
+    cfg.key_file = key_path;
     cfg.cipher_suites = "NOT_A_REAL_CIPHER_SUITE";
     CHECK_FALSE(tls::Context::create_server(cfg).has_value());
   }
@@ -728,11 +704,15 @@ TEST_CASE("tls session: in-memory client/server TLS 1.3 handshake and data excha
   REQUIRE(bundle.has_value());
   TestCert dir;
   const std::string ca_path = dir.directory + "/inmem_ca.pem";
+  const std::string chain_path = dir.directory + "/inmem_chain.pem";
+  const std::string key_path = dir.directory + "/inmem_leaf.key";
   REQUIRE(write_file_bytes(ca_path, bundle->ca_pem));
+  REQUIRE(write_file_bytes(chain_path, bundle->chain_pem));
+  REQUIRE(write_file_bytes(key_path, bundle->leaf_key_pem));
 
   tls::ServerConfig server_cfg;
-  server_cfg.cert_pem = bundle->chain_pem;
-  server_cfg.key_pem = bundle->leaf_key_pem;
+  server_cfg.cert_file = chain_path;
+  server_cfg.key_file = key_path;
   auto server_ctx = tls::Context::create_server(server_cfg);
   REQUIRE(server_ctx.has_value());
 
@@ -884,12 +864,16 @@ TEST_CASE("https server: listen_tls serves TLS 1.3 by default and verifies certi
   server.stop();
 }
 
-TEST_CASE("https server: TLS 1.2 opt-in, in-memory PEM, Router and is_tls()") {
+TEST_CASE("https server: TLS 1.2 opt-in, Router and is_tls()") {
   const auto bundle = CaBundle::generate("localhost", "DNS:localhost,IP:127.0.0.1");
   REQUIRE(bundle.has_value());
   TestCert dir;
-  const std::string ca_path = dir.directory + "/pem_ca.pem";
+  const std::string ca_path = dir.directory + "/optin_ca.pem";
+  const std::string chain_path = dir.directory + "/optin_chain.pem";
+  const std::string key_path = dir.directory + "/optin_leaf.key";
   REQUIRE(write_file_bytes(ca_path, bundle->ca_pem));
+  REQUIRE(write_file_bytes(chain_path, bundle->chain_pem));
+  REQUIRE(write_file_bytes(key_path, bundle->leaf_key_pem));
 
   // Verify is_tls() and listen_tls failure on bad config.
   const auto check_flags = kiwaii::test::run_fiber([&]() -> bool {
@@ -903,18 +887,18 @@ TEST_CASE("https server: TLS 1.2 opt-in, in-memory PEM, Router and is_tls()") {
       return false;
     }
     http::TlsServerOptions ok_opts;
-    ok_opts.cert_pem = bundle->chain_pem;
-    ok_opts.key_pem = bundle->leaf_key_pem;
+    ok_opts.cert_file = chain_path;
+    ok_opts.key_file = key_path;
     auto good_tls = http::HttpServer::listen_tls(dojio::Ipv4Endpoint::loopback(0), ok_opts);
     return good_tls.has_value() && good_tls->is_tls();
   });
   REQUIRE(check_flags.has_value());
   CHECK(*check_flags);
 
-  // Serve with Router + in-memory PEM + min_version = TLS 1.2.
+  // Serve with Router + min_version = TLS 1.2.
   http::TlsServerOptions opts;
-  opts.cert_pem = bundle->chain_pem;
-  opts.key_pem = bundle->leaf_key_pem;
+  opts.cert_file = chain_path;
+  opts.key_file = key_path;
   opts.min_version = tls::ProtocolVersion::Tls1_2;
   opts.max_version = tls::ProtocolVersion::Tls1_3;
 
@@ -955,11 +939,15 @@ TEST_CASE("https server: expired certificate is rejected by client") {
   REQUIRE(expired.has_value());
   TestCert dir;
   const std::string ca_path = dir.directory + "/exp_ca.pem";
+  const std::string chain_path = dir.directory + "/exp_chain.pem";
+  const std::string key_path = dir.directory + "/exp_leaf.key";
   REQUIRE(write_file_bytes(ca_path, expired->ca_pem));
+  REQUIRE(write_file_bytes(chain_path, expired->chain_pem));
+  REQUIRE(write_file_bytes(key_path, expired->leaf_key_pem));
 
   http::TlsServerOptions opts;
-  opts.cert_pem = expired->chain_pem;
-  opts.key_pem = expired->leaf_key_pem;
+  opts.cert_file = chain_path;
+  opts.key_file = key_path;
 
   RunningTlsServer server;
   REQUIRE(server.start([](const http::Request&) { return kiwaii::test::text_response(http::Status::Ok, "ok"); }, opts));
@@ -978,65 +966,18 @@ TEST_CASE("https server: expired certificate is rejected by client") {
   server.stop();
 }
 
-TEST_CASE("https server: mutual TLS (mTLS) requires valid client certificate") {
-  const auto server_bundle = CaBundle::generate("localhost", "DNS:localhost,IP:127.0.0.1");
-  const auto client_bundle = CaBundle::generate("trusted-client", "DNS:trusted-client");
-  const auto untrusted_client = CaBundle::generate("rogue-client", "DNS:rogue-client");
-  REQUIRE(server_bundle.has_value());
-  REQUIRE(client_bundle.has_value());
-  REQUIRE(untrusted_client.has_value());
-
-  TestCert dir;
-  const std::string server_ca = dir.directory + "/mtls_srv_ca.pem";
-  const std::string client_ca = dir.directory + "/mtls_cli_ca.pem";
-  const std::string client_cert = dir.directory + "/mtls_cli.pem";
-  const std::string client_key = dir.directory + "/mtls_cli.key";
-  const std::string rogue_cert = dir.directory + "/mtls_rogue.pem";
-  const std::string rogue_key = dir.directory + "/mtls_rogue.key";
-  REQUIRE(write_file_bytes(server_ca, server_bundle->ca_pem));
-  REQUIRE(write_file_bytes(client_ca, client_bundle->ca_pem));
-  REQUIRE(write_file_bytes(client_cert, client_bundle->chain_pem));
-  REQUIRE(write_file_bytes(client_key, client_bundle->leaf_key_pem));
-  REQUIRE(write_file_bytes(rogue_cert, untrusted_client->chain_pem));
-  REQUIRE(write_file_bytes(rogue_key, untrusted_client->leaf_key_pem));
-
-  http::TlsServerOptions opts;
-  opts.cert_pem = server_bundle->chain_pem;
-  opts.key_pem = server_bundle->leaf_key_pem;
-  opts.client_ca_file = client_ca;
-  opts.require_client_cert = true;
-
-  RunningTlsServer server;
-  REQUIRE(server.start([](const http::Request&) { return kiwaii::test::text_response(http::Status::Ok, "mtls-ok"); },
-                       opts));
-
-  // Without a client cert: rejected.
-  const auto [no_cert_ok, no_cert_ver] = openssl_probe(server.port, TLS1_3_VERSION, TLS1_3_VERSION, server_ca);
-  CHECK_FALSE(no_cert_ok);
-  static_cast<void>(no_cert_ver);
-
-  // With an untrusted client cert: rejected.
-  const auto [rogue_ok, rogue_ver] =
-      openssl_probe(server.port, TLS1_3_VERSION, TLS1_3_VERSION, server_ca, rogue_cert, rogue_key);
-  CHECK_FALSE(rogue_ok);
-  static_cast<void>(rogue_ver);
-
-  // With a trusted client cert: accepted.
-  const auto [trusted_ok, trusted_ver] =
-      openssl_probe(server.port, TLS1_3_VERSION, TLS1_3_VERSION, server_ca, client_cert, client_key);
-  CHECK(trusted_ok);
-  CHECK(trusted_ver == "TLSv1.3");
-
-  server.stop();
-}
-
 TEST_CASE("https server: stalled TLS handshake times out cleanly") {
   const auto bundle = CaBundle::generate("localhost", "DNS:localhost,IP:127.0.0.1");
   REQUIRE(bundle.has_value());
+  TestCert dir;
+  const std::string chain_path = dir.directory + "/stalled_chain.pem";
+  const std::string key_path = dir.directory + "/stalled_leaf.key";
+  REQUIRE(write_file_bytes(chain_path, bundle->chain_pem));
+  REQUIRE(write_file_bytes(key_path, bundle->leaf_key_pem));
 
   http::TlsServerOptions opts;
-  opts.cert_pem = bundle->chain_pem;
-  opts.key_pem = bundle->leaf_key_pem;
+  opts.cert_file = chain_path;
+  opts.key_file = key_path;
   opts.handshake_timeout = std::chrono::milliseconds{150};
 
   RunningTlsServer server;
@@ -1054,4 +995,264 @@ TEST_CASE("https server: stalled TLS handshake times out cleanly") {
   CHECK(elapsed.count() < 1500);
 
   server.stop();
+}
+
+TEST_CASE("https client: multi-fiber concurrency and transparent retry on server-closed pooled TLS connection") {
+  const auto bundle = CaBundle::generate("localhost", "DNS:localhost,IP:127.0.0.1");
+  REQUIRE(bundle.has_value());
+  TestCert dir;
+  const std::string ca_path = dir.directory + "/pool_ca.pem";
+  const std::string chain_path = dir.directory + "/pool_chain.pem";
+  const std::string key_path = dir.directory + "/pool_leaf.key";
+  REQUIRE(write_file_bytes(ca_path, bundle->ca_pem));
+  REQUIRE(write_file_bytes(chain_path, bundle->chain_pem));
+  REQUIRE(write_file_bytes(key_path, bundle->leaf_key_pem));
+
+  SUBCASE("concurrent HTTPS fibers share one Client and tls::Context") {
+    http::TlsServerOptions opts;
+    opts.cert_file = chain_path;
+    opts.key_file = key_path;
+
+    RunningTlsServer server;
+    REQUIRE(server.start(
+        [](const http::Request& req) -> http::ServerResponseBuilder {
+          return kiwaii::test::text_response(http::Status::Ok, "tls:" + std::string{req.path()});
+        },
+        opts));
+
+    constexpr std::uint64_t k_fibers = 8;
+    std::atomic<std::uint64_t> ok_count{0};
+
+    const auto res = kiwaii::test::run_fiber([&]() -> bool {
+      http::ClientOptions copts;
+      copts.ca_file = ca_path;
+      auto client = http::Client::create(copts);
+      if (!client.has_value()) {
+        return false;
+      }
+      for (std::uint64_t wave = 0; wave < 2; wave += 1) {
+        dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+          for (std::uint64_t i = 0; i < k_fibers; i += 1) {
+            sw.fork([&, wave, i]() {
+              const std::string path = "/w" + std::to_string(wave) + "/f" + std::to_string(i);
+              auto r = client->get(make_https_url(server.port, path));
+              if (r.has_value() && http::value(r->status) == 200 && std::string_view{r->body} == "tls:" + path) {
+                ok_count.fetch_add(1);
+              }
+            });
+          }
+        });
+      }
+      return true;
+    });
+    REQUIRE(res.has_value());
+    CHECK(*res);
+    CHECK(ok_count.load() == k_fibers * 2U);
+    server.stop();
+  }
+
+  SUBCASE("server closing idle TLS keep-alive connection triggers transparent retry") {
+    http::TlsServerOptions opts;
+    opts.cert_file = chain_path;
+    opts.key_file = key_path;
+    opts.keep_alive_timeout = std::chrono::milliseconds{60};
+
+    RunningTlsServer server;
+    REQUIRE(server.start(
+        [](const http::Request& req) -> http::ServerResponseBuilder {
+          return kiwaii::test::text_response(http::Status::Ok, "ok:" + std::string{req.path()});
+        },
+        opts));
+
+    const auto res = kiwaii::test::run_fiber([&]() -> dojio::Result<std::pair<std::string, std::string>> {
+      http::ClientOptions copts;
+      copts.ca_file = ca_path;
+      auto client = http::Client::create(copts);
+      if (!client.has_value()) {
+        return tl::unexpected(client.error());
+      }
+      auto r1 = client->get(make_https_url(server.port, "/first"));
+      if (!r1.has_value()) {
+        return tl::unexpected(r1.error());
+      }
+      // Wait longer than server keep_alive_timeout so the server closes the idle TLS session.
+      static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{180}));
+      auto r2 = client->get(make_https_url(server.port, "/second"));
+      if (!r2.has_value()) {
+        return tl::unexpected(r2.error());
+      }
+      return std::pair<std::string, std::string>{std::string{r1->body}, std::string{r2->body}};
+    });
+    REQUIRE(res.has_value());
+    REQUIRE(res->has_value());
+    CHECK(res->value().first == "ok:/first");
+    CHECK(res->value().second == "ok:/second");
+    server.stop();
+  }
+
+  SUBCASE("shared Client handles mixed concurrent plain HTTP and HTTPS fibers") {
+    http::TlsServerOptions tls_opts;
+    tls_opts.cert_file = chain_path;
+    tls_opts.key_file = key_path;
+    RunningTlsServer tls_server;
+    REQUIRE(tls_server.start(
+        [](const http::Request& req) -> http::ServerResponseBuilder {
+          return kiwaii::test::text_response(http::Status::Ok, "https:" + std::string{req.path()});
+        },
+        tls_opts));
+
+    kiwaii::test::RunningServer plain_server;
+    plain_server.start([](const http::Request& req) -> http::ServerResponseBuilder {
+      return kiwaii::test::text_response(http::Status::Ok, "http:" + std::string{req.path()});
+    });
+    REQUIRE(plain_server.port != 0);
+
+    constexpr std::uint64_t k_pairs = 8;
+    std::atomic<std::uint64_t> ok_count{0};
+
+    const auto res = kiwaii::test::run_fiber([&]() -> bool {
+      http::ClientOptions copts;
+      copts.ca_file = ca_path;
+      auto client = http::Client::create(copts);
+      if (!client.has_value()) {
+        return false;
+      }
+      dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+        for (std::uint64_t i = 0; i < k_pairs; i += 1) {
+          sw.fork([&, i]() {
+            const std::string p = "/s" + std::to_string(i);
+            auto r_tls = client->get(make_https_url(tls_server.port, p));
+            if (r_tls.has_value() && std::string_view{r_tls->body} == "https:" + p) {
+              ok_count.fetch_add(1);
+            }
+          });
+          sw.fork([&, i]() {
+            http::Url plain_url;
+            plain_url.scheme = "http";
+            plain_url.host = "127.0.0.1";
+            plain_url.port = plain_server.port;
+            plain_url.target = std::pmr::string{"/p" + std::to_string(i)};
+            auto r_plain = client->get(plain_url);
+            if (r_plain.has_value() && std::string_view{r_plain->body} == "http:/p" + std::to_string(i)) {
+              ok_count.fetch_add(1);
+            }
+          });
+        }
+      });
+      return true;
+    });
+
+    REQUIRE(res.has_value());
+    CHECK(*res);
+    CHECK(ok_count.load() == k_pairs * 2U);
+    tls_server.stop();
+  }
+}
+
+TEST_CASE("transport: TlsTransport composes TcpTransport and exchanges encrypted data via Transport variant") {
+  const auto bundle = CaBundle::generate("localhost", "DNS:localhost,IP:127.0.0.1");
+  REQUIRE(bundle.has_value());
+  TestCert dir;
+  const std::string ca_path = dir.directory + "/tr_ca.pem";
+  const std::string chain_path = dir.directory + "/tr_chain.pem";
+  const std::string key_path = dir.directory + "/tr_leaf.key";
+  REQUIRE(write_file_bytes(ca_path, bundle->ca_pem));
+  REQUIRE(write_file_bytes(chain_path, bundle->chain_pem));
+  REQUIRE(write_file_bytes(key_path, bundle->leaf_key_pem));
+
+  const auto run = kiwaii::test::run_fiber([&]() -> bool {
+    int fds[2] = {-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) != 0) { // C API boundary
+      return false;
+    }
+
+    tls::ServerConfig scfg;
+    scfg.cert_file = chain_path;
+    scfg.key_file = key_path;
+    auto srv_ctx = tls::Context::create_server(scfg);
+    auto cli_ctx = tls::Context::create(ca_path, true);
+    if (!srv_ctx.has_value() || !cli_ctx) {
+      ::close(fds[0]); // C API boundary
+      ::close(fds[1]); // C API boundary
+      return false;
+    }
+    auto srv_sess = tls::Session::create_server(**srv_ctx);
+    auto cli_sess = tls::Session::create(*cli_ctx, "localhost");
+    if (!srv_sess.has_value() || !cli_sess.has_value()) {
+      ::close(fds[0]); // C API boundary
+      ::close(fds[1]); // C API boundary
+      return false;
+    }
+
+    http::detail::Transport client_t{std::in_place_type<http::detail::TlsTransport>,
+                                     http::detail::TcpTransport{dojio::FileDescriptor{fds[0]}, 4096U}, cli_ctx,
+                                     std::move(*cli_sess), 4096U};
+    http::detail::Transport server_t{std::in_place_type<http::detail::TlsTransport>,
+                                     http::detail::TcpTransport{dojio::FileDescriptor{fds[1]}, 4096U}, *srv_ctx,
+                                     std::move(*srv_sess), 4096U};
+
+    if (!std::holds_alternative<http::detail::TlsTransport>(client_t) ||
+        !std::get<http::detail::TlsTransport>(client_t).underlying().is_open()) {
+      return false;
+    }
+
+    bool client_ok = false;
+    bool server_ok = false;
+    const std::string payload(64 * 1024, 'T');
+
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&]() {
+        if (!http::detail::transport_handshake(server_t, std::chrono::milliseconds{2000},
+                                               std::chrono::milliseconds{2000}, false)
+                 .has_value()) {
+          return;
+        }
+        std::string recvd;
+        while (recvd.size() < payload.size()) {
+          auto r = http::detail::transport_recv_into(server_t, recvd, std::chrono::milliseconds{2000},
+                                                     std::chrono::milliseconds{2000});
+          if (!r.has_value() || *r <= 0) {
+            return;
+          }
+        }
+        if (recvd != payload) {
+          return;
+        }
+        if (!http::detail::transport_send(server_t, "ack-tls", std::chrono::milliseconds{2000}).has_value()) {
+          return;
+        }
+        static_cast<void>(http::detail::transport_close(server_t, std::chrono::milliseconds{1000}, true));
+        server_ok = true;
+      });
+      sw.fork([&]() {
+        if (!http::detail::transport_handshake(client_t, std::chrono::milliseconds{2000},
+                                               std::chrono::milliseconds{2000}, true)
+                 .has_value()) {
+          return;
+        }
+        if (!http::detail::transport_send(client_t, payload, std::chrono::milliseconds{2000}).has_value()) {
+          return;
+        }
+        std::string reply;
+        while (reply.size() < 7U) {
+          auto r = http::detail::transport_recv_into(client_t, reply, std::chrono::milliseconds{2000},
+                                                     std::chrono::milliseconds{2000});
+          if (!r.has_value() || *r <= 0) {
+            return;
+          }
+        }
+        // After server's graceful close_notify, next recv_into returns 0 (EOF).
+        auto eof = http::detail::transport_recv_into(client_t, reply, std::chrono::milliseconds{2000},
+                                                     std::chrono::milliseconds{2000});
+        client_ok = (reply == "ack-tls") && eof.has_value() && (*eof == 0);
+        static_cast<void>(http::detail::transport_close(client_t, std::chrono::milliseconds{1000}, false));
+      });
+    });
+
+    return client_ok && server_ok && !http::detail::transport_is_open(client_t) &&
+           !http::detail::transport_is_open(server_t);
+  });
+
+  REQUIRE(run.has_value());
+  CHECK(*run);
 }

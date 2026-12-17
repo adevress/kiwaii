@@ -6,53 +6,21 @@
 #include <ctime>
 #include <span>
 #include <type_traits>
-#include <utility>
 
 #include <dojio/dojio.hpp>
+
+#include "http_internal.hpp"
 
 namespace kiwaii::http {
 
 namespace {
-
-/// Appends the decimal representation of value to out (hot path: no fmt, no
-/// format-string parsing, no allocation).
-void append_uint(std::string& out, std::uint64_t value) {
-  char buf[20];
-  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-  (void)ec;
-  out.append(buf, static_cast<std::size_t>(end - buf));
-}
-
-/// Appends the lowercase hexadecimal representation of value to out.
-void append_hex(std::string& out, std::uint64_t value) {
-  char buf[16];
-  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value, 16);
-  (void)ec;
-  out.append(buf, static_cast<std::size_t>(end - buf));
-}
-
-[[nodiscard]] std::string_view message_body_view(const MessageBody& body) {
-  if (const auto* text = std::get_if<std::pmr::string>(&body)) {
-    return *text;
-  }
-  if (const auto* bytes = std::get_if<std::pmr::vector<std::byte>>(&body)) {
-    if (bytes->empty()) {
-      return {};
-    }
-    return {reinterpret_cast<const char*>(bytes->data()), bytes->size()};
-  }
-  return {};
-}
 
 void append_body_bytes(std::string& out, std::string_view data, bool chunked) {
   if (data.empty()) {
     return;
   }
   if (chunked) {
-    append_hex(out, static_cast<std::uint64_t>(data.size()));
-    out += "\r\n";
-    out.append(data.data(), data.size());
-    out += "\r\n";
+    detail::frame_chunk(out, data);
     return;
   }
   out.append(data.data(), data.size());
@@ -62,52 +30,6 @@ void append_body_end(std::string& out, bool chunked) {
   if (chunked) {
     out += "0\r\n\r\n";
   }
-}
-
-[[nodiscard]] bool iequals_token(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(a.size()); i += 1) {
-    auto ca = static_cast<unsigned char>(a[static_cast<std::size_t>(i)]);
-    auto cb = static_cast<unsigned char>(b[static_cast<std::size_t>(i)]);
-    if (ca >= 'A' && ca <= 'Z') {
-      ca = static_cast<unsigned char>(ca + ('a' - 'A'));
-    }
-    if (cb >= 'A' && cb <= 'Z') {
-      cb = static_cast<unsigned char>(cb + ('a' - 'A'));
-    }
-    if (ca != cb) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/// Splits a comma-separated header value into trimmed tokens.
-[[nodiscard]] std::vector<std::string_view> split_tokens(std::string_view value) {
-  std::vector<std::string_view> out;
-  std::uint64_t start = 0;
-  const std::uint64_t n = static_cast<std::uint64_t>(value.size());
-  while (start <= n) {
-    const auto comma = value.find(',', static_cast<std::size_t>(start));
-    const std::uint64_t end = comma == std::string_view::npos ? n : static_cast<std::uint64_t>(comma);
-    std::string_view token = value.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start));
-    while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) {
-      token.remove_prefix(1);
-    }
-    while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) {
-      token.remove_suffix(1);
-    }
-    if (!token.empty()) {
-      out.push_back(token);
-    }
-    if (comma == std::string_view::npos) {
-      break;
-    }
-    start = static_cast<std::uint64_t>(comma) + 1;
-  }
-  return out;
 }
 
 } // namespace
@@ -320,21 +242,11 @@ std::string_view reason_phrase(Status status) {
 }
 
 bool connection_has_close(std::string_view connection_header) {
-  for (const auto token : split_tokens(connection_header)) {
-    if (iequals_token(token, "close")) {
-      return true;
-    }
-  }
-  return false;
+  return detail::header_has_token(connection_header, "close");
 }
 
 bool connection_has_keep_alive(std::string_view connection_header) {
-  for (const auto token : split_tokens(connection_header)) {
-    if (iequals_token(token, "keep-alive")) {
-      return true;
-    }
-  }
-  return false;
+  return detail::header_has_token(connection_header, "keep-alive");
 }
 
 bool keep_alive_for(Version version, std::string_view connection_header) {
@@ -380,62 +292,38 @@ std::optional<std::uint64_t> Request::content_length() const {
 
 bool Request::chunked() const {
   const auto te = header(header_names::transfer_encoding);
-  if (!te.has_value()) {
-    return false;
-  }
-  for (const auto token : split_tokens(*te)) {
-    if (iequals_token(token, "chunked")) {
-      return true;
-    }
-  }
-  return false;
+  return te.has_value() && detail::header_has_token(*te, "chunked");
 }
 
 bool Request::expect_continue() const {
   const auto expect = header(header_names::expect);
-  if (!expect.has_value()) {
-    return false;
-  }
-  for (const auto token : split_tokens(*expect)) {
-    if (iequals_token(token, "100-continue")) {
-      return true;
-    }
-  }
-  return false;
+  return expect.has_value() && detail::header_has_token(*expect, "100-continue");
 }
 
 bool ClientRequestBuilder::expect_continue() const {
   const auto expect = header(header_names::expect);
-  if (!expect.has_value()) {
-    return false;
-  }
-  for (const auto token : split_tokens(*expect)) {
-    if (iequals_token(token, "100-continue")) {
-      return true;
-    }
-  }
-  return false;
+  return expect.has_value() && detail::header_has_token(*expect, "100-continue");
 }
 
 namespace detail {
 
 std::optional<std::uint64_t> message_body_size(const MessageBody& body) {
-  if (const auto* text = std::get_if<std::pmr::string>(&body)) {
-    return static_cast<std::uint64_t>(text->size());
-  }
-  if (const auto* bytes = std::get_if<std::pmr::vector<std::byte>>(&body)) {
-    return static_cast<std::uint64_t>(bytes->size());
-  }
-  if (const auto* file = std::get_if<MessageFileBody>(&body)) {
-    return file->size;
-  }
-  if (const auto* stream = std::get_if<dojio::BoxPtr<BodySource>>(&body)) {
-    if (!*stream) {
-      return std::uint64_t{0};
-    }
-    return (*stream)->size();
-  }
-  return std::nullopt;
+  return std::visit(
+      [](const auto& value) -> std::optional<std::uint64_t> {
+        using BodyType = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<BodyType, std::pmr::string> ||
+                      std::is_same_v<BodyType, std::pmr::vector<std::byte>>) {
+          return static_cast<std::uint64_t>(value.size());
+        } else if constexpr (std::is_same_v<BodyType, MessageFileBody>) {
+          return value.size;
+        } else {
+          if (!value) {
+            return std::uint64_t{0};
+          }
+          return value->size();
+        }
+      },
+      body);
 }
 
 RequestFraming serialize_request_head_into(std::string& out, const ClientRequestBuilder& request,
@@ -520,7 +408,7 @@ void serialize_request_into(std::string& out, const ClientRequestBuilder& reques
         using BodyType = std::decay_t<decltype(body)>;
         if constexpr (std::is_same_v<BodyType, std::pmr::string> ||
                       std::is_same_v<BodyType, std::pmr::vector<std::byte>>) {
-          append_body_bytes(out, message_body_view(request.body), framing.chunked);
+          append_body_bytes(out, detail::memory_body_view(request.body), framing.chunked);
         } else if constexpr (std::is_same_v<BodyType, MessageFileBody>) {
           if (!body.descriptor) {
             return;

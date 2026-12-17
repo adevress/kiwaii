@@ -1,13 +1,8 @@
 #include <kiwaii/http/client.hpp>
 
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -29,25 +24,12 @@
 #include <kiwaii/tls/tls.hpp>
 
 #include "../net_io.hpp"
+#include "http_internal.hpp"
+#include "transport.hpp"
 
 namespace kiwaii::http {
 
 namespace {
-
-/// Appends the decimal representation of value to out.
-void append_uint(std::string& out, std::uint64_t value) {
-  char buf[20];
-  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-  (void)ec;
-  out.append(buf, static_cast<std::size_t>(end - buf));
-}
-
-/// Formats value into buf and returns the view.
-std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
-  const auto [end, ec] = std::to_chars(buf, buf + size, value);
-  (void)ec;
-  return std::string_view{buf, static_cast<std::size_t>(end - buf)};
-}
 
 /// Validates a request target: origin-form starting with '/' and no control
 /// byte / space (never serialized raw into the request line).
@@ -78,76 +60,62 @@ std::string_view format_uint(char* buf, std::size_t size, std::uint64_t value) {
   return true;
 }
 
-[[nodiscard]] dojio::Result<dojio::FileDescriptor> create_socket_for(const dojio::IpEndpoint& endpoint) {
-  const auto make = [&](dojio::AddressFamily family) {
-    return dojio::create_socket(family, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
-                                dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
-  };
-  if (std::holds_alternative<dojio::Ipv4Endpoint>(endpoint)) {
-    return make(dojio::AddressFamily::Inet);
-  }
-  return make(dojio::AddressFamily::Inet6);
-}
-
-void set_tcp_nodelay(std::int32_t fd) {
-  const std::int32_t one = 1;
-  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
-}
-
-/// Origin identity of a pooled connection.
-struct Origin {
-  std::string key;
-  std::string host;
-  std::string host_header;
-  std::uint16_t port = 80;
-  bool tls = false;
-};
-
 [[nodiscard]] std::string origin_key(std::string_view host, std::uint16_t port, bool tls) {
   std::string key = tls ? "https://" : "http://";
   key.append(host.data(), host.size());
   key += ':';
-  append_uint(key, port);
+  detail::append_uint(key, port);
   return key;
 }
 
-void frame_chunk(std::string& out, std::string_view data) {
-  if (data.empty()) {
-    return;
+[[nodiscard]] bool is_peer_closed_error(const dojio::ErrorCode& error) noexcept {
+  if (kiwaii::detail::is_cancelled(error)) {
+    return false;
   }
-  char header[20];
-  const auto [end, ec] = std::to_chars(header, header + sizeof(header), static_cast<std::uint64_t>(data.size()), 16);
-  (void)ec;
-  out.append(header, static_cast<std::size_t>(end - header));
-  out += "\r\n";
-  out.append(data.data(), data.size());
-  out += "\r\n";
+  if (!std::holds_alternative<dojio::IoError>(error)) {
+    return false;
+  }
+  const std::int32_t value = std::get<dojio::IoError>(error).value;
+  return value == -ECONNRESET || value == -EPIPE || value == -ECONNABORTED || value == -ENOTCONN;
 }
 
 } // namespace
 
-/// One connection's implementation: socket, TLS pump, buffers and parser.
+/// One connection's implementation: Transport (TCP or TLS over TCP), buffers and parser.
 struct Connection::Impl {
-  Impl(const ClientOptions& opts, std::string host_name, std::uint16_t port_number, bool use_tls)
-      : options(opts), host(std::move(host_name)), port(port_number), tls(use_tls),
+  Impl(const ClientOptions& opts, std::string_view host_name, std::uint16_t port_number, bool use_tls,
+       detail::Transport conn_transport)
+      : options(opts), transport(std::move(conn_transport)),
         parser(std::make_unique<ResponseParser>(opts.max_header_size, opts.max_body_size, false, opts.resource,
-                                                opts.resource)),
-        rx(opts.read_buffer_size), tls_rx(opts.read_buffer_size) {
-    plain_buf.resize(static_cast<std::size_t>(std::max<std::uint32_t>(opts.read_buffer_size, 512U)));
-    host_header = host;
-    const std::uint16_t default_port = tls ? 443 : 80;
-    if (port != default_port) {
+                                                opts.resource)) {
+    host_header.assign(host_name.data(), host_name.size());
+    const std::uint16_t default_port = use_tls ? 443 : 80;
+    if (port_number != default_port) {
       host_header += ':';
-      append_uint(host_header, port);
+      detail::append_uint(host_header, port_number);
     }
   }
 
-  ~Impl() { kiwaii::detail::close_fd_safe(fd); }
+  ~Impl() = default;
 
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
 
-  [[nodiscard]] bool reusable() const noexcept { return fd && !broken && !server_close; }
+  [[nodiscard]] bool is_open() const noexcept { return detail::transport_is_open(transport); }
+
+  [[nodiscard]] bool reusable() const noexcept { return is_open() && !broken && !server_close; }
+
+  /// Non-blocking check that an idle transport has not already received EOF or
+  /// a socket error from the peer. Never suspends.
+  [[nodiscard]] bool peer_alive() const noexcept {
+    if (!reusable()) {
+      return false;
+    }
+    if (input_pos < input.size()) {
+      return true;
+    }
+    return detail::transport_peer_alive(transport);
+  }
 
   void serialize_into(std::string& out, const ClientRequestBuilder& request) {
     const ClientRequestDefaults defaults{host_header, options.user_agent, options.compression, true};
@@ -156,14 +124,18 @@ struct Connection::Impl {
 
   [[nodiscard]] dojio::Result<void> send_body_chunk(std::string_view data, bool chunked) {
     if (chunked) {
+      if (data.empty()) {
+        return {};
+      }
       wire.clear();
-      frame_chunk(wire, data);
+      detail::frame_chunk(wire, data);
       return send_bytes(wire);
     }
     return send_bytes(data);
   }
 
-  [[nodiscard]] dojio::Result<void> send_request_body(const ClientRequestBuilder::Body& body, bool chunked) {
+  [[nodiscard]] dojio::Result<void> send_request_body(const ClientRequestBuilder::Body& body, bool chunked,
+                                                      bool close_file_body, bool& body_consumed) {
     if (const auto* file = std::get_if<MessageFileBody>(&body)) {
       const dojio::FileDescriptor source = file->descriptor;
       if (!source) {
@@ -198,7 +170,9 @@ struct Connection::Impl {
         offset += read->size;
         remaining -= read->size;
       }
-      kiwaii::detail::close_fd(source);
+      if (close_file_body) {
+        kiwaii::detail::close_fd(source);
+      }
       if (!result.has_value()) {
         return result;
       }
@@ -217,6 +191,7 @@ struct Connection::Impl {
         }
         return {};
       }
+      body_consumed = true;
       const std::optional<std::uint64_t> announced = stream->size();
       std::uint64_t written = 0;
       dojio::Result<void> result{};
@@ -256,7 +231,9 @@ struct Connection::Impl {
     return {};
   }
 
-  [[nodiscard]] dojio::Result<void> send_request(const ClientRequestBuilder& request) {
+  [[nodiscard]] dojio::Result<void> send_request(const ClientRequestBuilder& request, bool close_file_body,
+                                                 bool& body_consumed) {
+    body_consumed = false;
     const ClientRequestDefaults defaults{host_header, options.user_agent, options.compression, true};
     if (std::holds_alternative<std::pmr::string>(request.body) ||
         std::holds_alternative<std::pmr::vector<std::byte>>(request.body)) {
@@ -271,204 +248,22 @@ struct Connection::Impl {
     if (!sent.has_value()) {
       return sent;
     }
-    return send_request_body(request.body, framing.chunked);
+    return send_request_body(request.body, framing.chunked, close_file_body, body_consumed);
   }
 
-  [[nodiscard]] dojio::Result<void> raw_tls_read() {
-    tls_rx.reset();
-    const auto timeout = options.request_timeout.count() > 0 ? options.request_timeout : options.connect_timeout;
-    auto received = kiwaii::detail::io_with_timeout(dojio::recv(fd, std::move(tls_rx)), timeout);
-    if (!received.has_value()) {
-      return tl::unexpected(received.error());
-    }
-    tls_rx = std::move(received->buffer);
-    if (received->size == 0) {
-      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ECONNRESET}});
-    }
-    tls_session->feed(std::span<const std::byte>{reinterpret_cast<const std::byte*>(tls_rx.data()),
-                                                 static_cast<std::size_t>(received->size)});
-    return {};
-  }
-
-  [[nodiscard]] dojio::Result<void> flush_tls_output() {
-    for (;;) {
-      const std::uint64_t pending = tls_session->pending_output();
-      if (pending == 0) {
-        return {};
-      }
-      tls_out.resize(static_cast<std::size_t>(pending));
-      const std::uint64_t drained =
-          tls_session->drain_output(std::span<std::byte>{reinterpret_cast<std::byte*>(tls_out.data()), tls_out.size()});
-      if (drained == 0) {
-        return {};
-      }
-      auto sent = kiwaii::detail::send_all(fd, std::string_view{tls_out.data(), static_cast<std::size_t>(drained)},
-                                           options.request_timeout);
-      if (!sent.has_value()) {
-        return tl::unexpected(sent.error());
-      }
-    }
-  }
-
-  [[nodiscard]] dojio::Result<void> tls_connect() {
-    tls_context = tls::Context::create(options.ca_file, options.verify_peer);
-    if (!tls_context) {
-      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
-    }
-    auto session = tls::Session::create(*tls_context, host);
-    if (!session.has_value()) {
-      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
-    }
-    tls_session = std::move(*session);
-    for (;;) {
-      const auto status = tls_session->handshake();
-      switch (status) {
-      case tls::Session::Status::Ok:
-        if (options.verify_peer && !tls_session->verify_ok()) {
-          return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EACCES}});
-        }
-        return {};
-      case tls::Session::Status::WantWrite: {
-        auto flushed = flush_tls_output();
-        if (!flushed.has_value()) {
-          return flushed;
-        }
-        break;
-      }
-      case tls::Session::Status::WantRead: {
-        if (tls_session->pending_output() > 0) {
-          auto flushed = flush_tls_output();
-          if (!flushed.has_value()) {
-            return flushed;
-          }
-          break;
-        }
-        auto raw = raw_tls_read();
-        if (!raw.has_value()) {
-          return tl::unexpected(raw.error());
-        }
-        break;
-      }
-      case tls::Session::Status::Closed:
-      case tls::Session::Status::Error:
-      default:
-        return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
-      }
-    }
+  [[nodiscard]] dojio::Result<void> send_request(const ClientRequestBuilder& request) {
+    bool body_consumed = false;
+    return send_request(request, /*close_file_body=*/true, body_consumed);
   }
 
   [[nodiscard]] dojio::Result<void> send_bytes(std::string_view data) {
-    if (!tls_session) {
-      return kiwaii::detail::send_all(fd, data, options.request_timeout);
-    }
-    std::uint64_t offset = 0;
-    const std::uint64_t size = static_cast<std::uint64_t>(data.size());
-    while (offset < size || tls_session->pending_output() > 0) {
-      if (tls_session->pending_output() > 0) {
-        auto flushed = flush_tls_output();
-        if (!flushed.has_value()) {
-          return flushed;
-        }
-        continue;
-      }
-      std::uint64_t written = 0;
-      const auto status =
-          tls_session->write(std::span<const std::byte>{reinterpret_cast<const std::byte*>(data.data()) + offset,
-                                                        static_cast<std::size_t>(size - offset)},
-                             written);
-      offset += written;
-      switch (status) {
-      case tls::Session::Status::Ok:
-        if (written == 0) {
-          return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
-        }
-        break;
-      case tls::Session::Status::WantWrite:
-        break;
-      case tls::Session::Status::WantRead: {
-        auto raw = raw_tls_read();
-        if (!raw.has_value()) {
-          return tl::unexpected(raw.error());
-        }
-        break;
-      }
-      case tls::Session::Status::Closed:
-      case tls::Session::Status::Error:
-      default:
-        return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
-      }
-    }
-    return {};
+    return detail::transport_send(transport, data, options.request_timeout);
   }
 
-  /// Appends more decrypted bytes to input_. Returns 1 on data, 0 on EOF,
+  /// Appends more decrypted/raw bytes to input. Returns 1 on data, 0 on EOF,
   /// and an error code on failure.
-  [[nodiscard]] dojio::Result<int> recv_more() {
-    if (!tls_session) {
-      rx.reset();
-      auto received = kiwaii::detail::io_with_timeout(dojio::recv(fd, std::move(rx)), options.request_timeout);
-      if (!received.has_value()) {
-        return tl::unexpected(received.error());
-      }
-      rx = std::move(received->buffer);
-      if (received->size == 0) {
-        return 0;
-      }
-      input.append(rx.data(), static_cast<std::size_t>(received->size));
-      return 1;
-    }
-    for (;;) {
-      if (tls_session->pending_output() > 0) {
-        auto flushed = flush_tls_output();
-        if (!flushed.has_value()) {
-          return tl::unexpected(flushed.error());
-        }
-      }
-      std::uint64_t produced = 0;
-      const auto status = tls_session->read(
-          std::span<std::byte>{reinterpret_cast<std::byte*>(plain_buf.data()), plain_buf.size()}, produced);
-      if (produced > 0) {
-        input.append(plain_buf.data(), static_cast<std::size_t>(produced));
-        return 1;
-      }
-      switch (status) {
-      case tls::Session::Status::Ok:
-        break;
-      case tls::Session::Status::WantWrite:
-        break;
-      case tls::Session::Status::WantRead: {
-        auto raw = raw_tls_read();
-        if (!raw.has_value()) {
-          if (kiwaii::detail::is_cancelled(raw.error()) || std::holds_alternative<dojio::Cancelled>(raw.error())) {
-            return tl::unexpected(raw.error());
-          }
-          if (std::holds_alternative<dojio::IoError>(raw.error()) &&
-              std::get<dojio::IoError>(raw.error()).value == -ECONNRESET) {
-            // raw_tls_read maps a zero-length read to ECONNRESET: treat peer
-            // close as EOF for read-until-close bodies.
-            return 0;
-          }
-          return tl::unexpected(raw.error());
-        }
-        break;
-      }
-      case tls::Session::Status::Closed:
-        return 0;
-      case tls::Session::Status::Error:
-      default:
-        return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EBADMSG}});
-      }
-    }
-  }
-
-  void compact_input() {
-    if (input_pos >= input.size()) {
-      input.clear();
-      input_pos = 0;
-    } else if (input_pos > 0) {
-      input.erase(0, input_pos);
-      input_pos = 0;
-    }
+  [[nodiscard]] dojio::Result<std::int32_t> recv_more() {
+    return detail::transport_recv_into(transport, input, options.request_timeout, options.request_timeout);
   }
 
   [[nodiscard]] dojio::Result<void> decode_response(Response& response) {
@@ -479,21 +274,8 @@ struct Connection::Impl {
           return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EBADMSG}});
         }
         response.body = std::pmr::string{*decoded, options.resource};
-        HeadersWriter rewritten{options.resource};
-        for (const auto& [name, header_value] : response.headers) {
-          if (!header_name_equals(name, header_names::content_encoding)) {
-            rewritten.append(name, header_value);
-          }
-        }
-        char len_buf[20];
-        rewritten.set(header_names::content_length, format_uint(len_buf, sizeof(len_buf), response.body.size()));
-        auto blob = rewritten.finalize();
-        if (blob.has_value()) {
-          auto reader = HeadersReader::create(std::move(*blob));
-          if (reader.has_value()) {
-            response.headers = std::move(*reader);
-          }
-        }
+        detail::rewrite_decompressed_headers(response.headers, static_cast<std::uint64_t>(response.body.size()),
+                                             options.resource);
       }
     }
     if (!response.keep_alive()) {
@@ -502,19 +284,37 @@ struct Connection::Impl {
     return {};
   }
 
-  [[nodiscard]] dojio::Result<Response> receive_response(Method method) {
-    if (!fd || broken) {
+  [[nodiscard]] dojio::Result<Response> finish_response(bool compact) {
+    Response response = parser->take_response();
+    parser->reset();
+    if (compact) {
+      detail::compact_buffer(input, input_pos);
+    }
+    auto decoded = decode_response(response);
+    if (!decoded.has_value()) {
+      broken = true;
+      return tl::unexpected(decoded.error());
+    }
+    return response;
+  }
+
+  [[nodiscard]] dojio::Result<Response> receive_response(Method method, bool& received_any_bytes) {
+    received_any_bytes = false;
+    if (!is_open() || broken) {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}});
     }
     parser->reset();
     parser->set_head_request(method == Method::Head);
     for (;;) {
       const std::string_view remaining = std::string_view{input}.substr(input_pos);
+      if (!remaining.empty()) {
+        received_any_bytes = true;
+      }
       auto fed = parser->feed(remaining);
       input_pos += remaining.size() - fed.rest.size();
       switch (fed.step) {
       case ResponseParser::Step::NeedMore: {
-        compact_input();
+        detail::compact_buffer(input, input_pos);
         auto more = recv_more();
         if (!more.has_value()) {
           broken = true;
@@ -523,14 +323,7 @@ struct Connection::Impl {
         if (*more == 0) {
           auto eof = parser->feed_eof();
           if (eof.step == ResponseParser::Step::Message) {
-            Response response = parser->take_response();
-            parser->reset();
-            auto decoded = decode_response(response);
-            if (!decoded.has_value()) {
-              broken = true;
-              return tl::unexpected(decoded.error());
-            }
-            return response;
+            return finish_response(/*compact=*/false);
           }
           broken = true;
           return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ECONNRESET}});
@@ -542,36 +335,116 @@ struct Connection::Impl {
       case ResponseParser::Step::Error:
         broken = true;
         return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EBADMSG}});
-      case ResponseParser::Step::Message: {
-        Response response = parser->take_response();
-        parser->reset();
-        compact_input();
-        auto decoded = decode_response(response);
-        if (!decoded.has_value()) {
-          broken = true;
-          return tl::unexpected(decoded.error());
-        }
-        return response;
-      }
+      case ResponseParser::Step::Message:
+        return finish_response(/*compact=*/true);
       }
     }
   }
 
+  [[nodiscard]] dojio::Result<Response> receive_response(Method method) {
+    bool received_any_bytes = false;
+    return receive_response(method, received_any_bytes);
+  }
+
+  struct ExchangeOutcome {
+    dojio::Result<Response> response{tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}})};
+    /// True when the peer closed the connection before sending any response
+    /// bytes and before a non-replayable streaming body was consumed.
+    bool retryable_closed = false;
+  };
+
+  [[nodiscard]] ExchangeOutcome exchange_pooled(const ClientRequestBuilder& request) {
+    ExchangeOutcome out;
+    if (!is_open() || broken) {
+      out.retryable_closed = true;
+      return out;
+    }
+    bool body_consumed = false;
+    auto sent = send_request(request, /*close_file_body=*/false, body_consumed);
+    if (!sent.has_value()) {
+      broken = true;
+      out.response = tl::unexpected(sent.error());
+      out.retryable_closed = !body_consumed && !dojio::effio::check_cancelled() && is_peer_closed_error(sent.error());
+      return out;
+    }
+    bool received_any_bytes = false;
+    auto resp = receive_response(request.method, received_any_bytes);
+    if (!resp.has_value()) {
+      out.response = tl::unexpected(resp.error());
+      out.retryable_closed = !body_consumed && !received_any_bytes && !dojio::effio::check_cancelled() &&
+                             is_peer_closed_error(resp.error());
+      return out;
+    }
+    out.response = std::move(*resp);
+    return out;
+  }
+
+  static dojio::Result<std::unique_ptr<Impl>> connect_impl(const ClientOptions& options, std::string host_name,
+                                                           std::uint16_t port_number, bool use_tls,
+                                                           const std::vector<dojio::IpEndpoint>& endpoints,
+                                                           dojio::SharedValue<tls::Context> shared_tls) {
+    dojio::ErrorCode last_error{dojio::IoError{-EINVAL}};
+    dojio::FileDescriptor connected_fd{-1};
+    for (const auto& endpoint : endpoints) {
+      auto sock = kiwaii::detail::create_socket_for(endpoint);
+      if (!sock.has_value()) {
+        last_error = sock.error();
+        continue;
+      }
+      const dojio::FileDescriptor candidate = *sock;
+      if (options.tcp_nodelay) {
+        kiwaii::detail::set_tcp_nodelay(candidate.value());
+      }
+      auto result = std::visit(
+          [&](const auto& ep) {
+            return kiwaii::detail::io_with_timeout(dojio::connect(candidate, ep), options.connect_timeout);
+          },
+          endpoint);
+      if (!result.has_value()) {
+        last_error = result.error();
+        kiwaii::detail::close_fd(candidate);
+        continue;
+      }
+      connected_fd = candidate;
+      break;
+    }
+    if (!connected_fd) {
+      return tl::unexpected(last_error);
+    }
+
+    detail::TcpTransport tcp{connected_fd, options.read_buffer_size};
+    if (!use_tls) {
+      return std::make_unique<Impl>(options, host_name, port_number, false,
+                                    detail::Transport{std::in_place_type<detail::TcpTransport>, std::move(tcp)});
+    }
+
+    if (!shared_tls) {
+      static_cast<void>(tcp.close());
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+    }
+    auto session = tls::Session::create(*shared_tls, host_name);
+    if (!session.has_value()) {
+      static_cast<void>(tcp.close());
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+    }
+    detail::Transport conn_transport{std::in_place_type<detail::TlsTransport>, std::move(tcp), std::move(shared_tls),
+                                     std::move(*session), options.read_buffer_size};
+    const auto hs_timeout = options.connect_timeout.count() > 0 ? options.connect_timeout : options.request_timeout;
+    auto handshake =
+        detail::transport_handshake(conn_transport, hs_timeout, options.request_timeout, options.verify_peer);
+    if (!handshake.has_value()) {
+      static_cast<void>(detail::transport_close(conn_transport));
+      return tl::unexpected(handshake.error());
+    }
+    return std::make_unique<Impl>(options, host_name, port_number, true, std::move(conn_transport));
+  }
+
   ClientOptions options;
-  std::string host;
   std::string host_header;
-  std::uint16_t port = 80;
-  bool tls = false;
   bool server_close = false;
   bool broken = false;
-  dojio::FileDescriptor fd{-1};
-  dojio::SharedValue<tls::Context> tls_context;
-  std::unique_ptr<tls::Session> tls_session;
+  detail::Transport transport;
   std::unique_ptr<ResponseParser> parser;
-  kiwaii::detail::IoBuffer rx;
-  kiwaii::detail::IoBuffer tls_rx;
-  std::string plain_buf;
-  std::string tls_out;
   std::string input;
   std::size_t input_pos = 0;
   std::string wire;
@@ -621,49 +494,6 @@ Connection::Connection(Connection&& other) noexcept = default;
 Connection& Connection::operator=(Connection&& other) noexcept = default;
 Connection::~Connection() = default;
 
-dojio::Result<Connection> Connection::connect_new(const ClientOptions& options, std::string host, std::uint16_t port,
-                                                  bool tls, const std::vector<dojio::IpEndpoint>& endpoints) {
-  auto impl = std::make_unique<Impl>(options, std::move(host), port, tls);
-  dojio::ErrorCode last_error{dojio::IoError{-EINVAL}};
-  bool connected = false;
-  for (const auto& endpoint : endpoints) {
-    auto sock = create_socket_for(endpoint);
-    if (!sock.has_value()) {
-      last_error = sock.error();
-      continue;
-    }
-    const dojio::FileDescriptor candidate = *sock;
-    if (options.tcp_nodelay) {
-      set_tcp_nodelay(candidate.value());
-    }
-    auto result = std::visit(
-        [&](const auto& ep) {
-          return kiwaii::detail::io_with_timeout(dojio::connect(candidate, ep), options.connect_timeout);
-        },
-        endpoint);
-    if (!result.has_value()) {
-      last_error = result.error();
-      kiwaii::detail::close_fd(candidate);
-      continue;
-    }
-    impl->fd = candidate;
-    connected = true;
-    break;
-  }
-  if (!connected) {
-    return tl::unexpected(last_error);
-  }
-  if (tls) {
-    auto handshake = impl->tls_connect();
-    if (!handshake.has_value()) {
-      kiwaii::detail::close_fd(impl->fd);
-      impl->fd = dojio::FileDescriptor{-1};
-      return tl::unexpected(handshake.error());
-    }
-  }
-  return Connection{std::move(impl)};
-}
-
 bool Connection::valid() const noexcept { return impl_ && impl_->reusable(); }
 
 dojio::Result<void> Connection::close() {
@@ -671,19 +501,11 @@ dojio::Result<void> Connection::close() {
     return {};
   }
   impl_->broken = true;
-  impl_->tls_session.reset();
-  if (impl_->fd) {
-    auto closed = dojio::effio::close(impl_->fd);
-    impl_->fd = dojio::FileDescriptor{-1};
-    if (!closed.has_value()) {
-      return tl::unexpected(closed.error());
-    }
-  }
-  return {};
+  return detail::transport_close(impl_->transport, impl_->options.request_timeout, /*graceful=*/false);
 }
 
 dojio::Result<void> Connection::send(ClientRequestBuilder request) {
-  if (!impl_ || !impl_->fd || impl_->broken) {
+  if (!impl_ || !impl_->is_open() || impl_->broken) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}});
   }
   if (auto valid = validate_request_for_send(request); !valid.has_value()) {
@@ -714,7 +536,7 @@ dojio::Result<Response> Connection::exchange(ClientRequestBuilder request) {
 }
 
 dojio::Result<std::vector<Response>> Connection::pipeline(const std::vector<ClientRequestBuilder>& requests) {
-  if (!impl_ || !impl_->fd || impl_->broken) {
+  if (!impl_ || !impl_->is_open() || impl_->broken) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTCONN}});
   }
   std::vector<Method> methods;
@@ -776,15 +598,30 @@ struct Client::Impl {
     if (auto ipv6 = dojio::Ipv6Endpoint::parse(url.host, url.port); ipv6.has_value()) {
       return std::vector<dojio::IpEndpoint>{*ipv6};
     }
-    auto guard = resolver_mutex.lock();
-    if (!resolver.has_value()) {
-      auto created = dns::Resolver::create(options.resolver);
-      if (!created.has_value()) {
-        return tl::unexpected(created.error());
+    {
+      auto guard = resolver_mutex.lock();
+      if (!guard.has_value()) {
+        return tl::unexpected(guard.error());
       }
-      resolver.emplace(std::move(*created));
+      if (!resolver.has_value()) {
+        auto created = dns::Resolver::create(options.resolver);
+        if (!created.has_value()) {
+          return tl::unexpected(created.error());
+        }
+        resolver.emplace(std::move(*created));
+      }
     }
     return resolver->lookup_host(url.host, url.port);
+  }
+
+  [[nodiscard]] dojio::Result<dojio::SharedValue<tls::Context>> shared_tls_context() {
+    if (!tls_context) {
+      tls_context = tls::Context::create(options.ca_file, options.verify_peer);
+      if (!tls_context) {
+        return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+      }
+    }
+    return tls_context;
   }
 
   [[nodiscard]] dojio::Result<Connection> open_connection(const Url& url) {
@@ -795,13 +632,80 @@ struct Client::Impl {
     if (!endpoints.has_value()) {
       return tl::unexpected(endpoints.error());
     }
-    return Connection::connect_new(options, std::string{url.host.data(), url.host.size()}, url.port, url.is_tls(),
-                                   *endpoints);
+    dojio::SharedValue<tls::Context> ctx;
+    if (url.is_tls()) {
+      auto shared = shared_tls_context();
+      if (!shared.has_value()) {
+        return tl::unexpected(shared.error());
+      }
+      ctx = std::move(*shared);
+    }
+    auto conn_impl = Connection::Impl::connect_impl(options, std::string{url.host.data(), url.host.size()}, url.port,
+                                                    url.is_tls(), *endpoints, std::move(ctx));
+    if (!conn_impl.has_value()) {
+      return tl::unexpected(conn_impl.error());
+    }
+    return Connection{std::move(*conn_impl)};
+  }
+
+  /// Pops an alive idle connection for `key` from the pool under `pool_mutex`.
+  /// Never suspends while holding `pool_mutex` or map iterators.
+  [[nodiscard]] dojio::Result<std::optional<Connection>> acquire_pooled(const std::string& key) {
+    std::optional<Connection> found;
+    std::vector<Connection> dead;
+    {
+      auto guard = pool_mutex.lock();
+      if (!guard.has_value()) {
+        return tl::unexpected(guard.error());
+      }
+      if (auto it = idle.find(key); it != idle.end()) {
+        while (!it->second.empty()) {
+          Connection candidate = std::move(it->second.back());
+          it->second.pop_back();
+          idle_count -= 1;
+          if (candidate.impl_ && candidate.impl_->peer_alive()) {
+            found.emplace(std::move(candidate));
+            break;
+          }
+          dead.push_back(std::move(candidate));
+        }
+        if (it->second.empty()) {
+          idle.erase(it);
+        }
+      }
+    }
+    for (Connection& stale : dead) {
+      static_cast<void>(stale.close());
+    }
+    return found;
+  }
+
+  /// Returns a healthy connection to the pool under `pool_mutex`, or closes it
+  /// outside the lock when full or cancelled.
+  void release_pooled(const std::string& key, Connection connection) {
+    if (!connection.valid() || dojio::effio::check_cancelled()) {
+      static_cast<void>(connection.close());
+      return;
+    }
+    bool stored = false;
+    {
+      auto guard = pool_mutex.lock();
+      if (guard.has_value() && idle_count < options.max_idle_connections) {
+        idle[key].push_back(std::move(connection));
+        idle_count += 1;
+        stored = true;
+      }
+    }
+    if (!stored) {
+      static_cast<void>(connection.close());
+    }
   }
 
   ClientOptions options;
   std::optional<dns::Resolver> resolver;
   dojio::effio::Mutex resolver_mutex;
+  dojio::SharedValue<tls::Context> tls_context;
+  dojio::effio::Mutex pool_mutex;
   std::unordered_map<std::string, std::vector<Connection>> idle;
   std::uint64_t idle_count = 0;
 };
@@ -831,30 +735,37 @@ dojio::Result<Connection> Client::open(const Url& url) {
 }
 
 dojio::Result<Response> Client::send(ClientRequestBuilder request) {
+  struct FileBodyGuard {
+    ClientRequestBuilder::Body& body;
+    ~FileBodyGuard() {
+      if (auto* file = std::get_if<MessageFileBody>(&body)) {
+        if (file->descriptor) {
+          kiwaii::detail::close_fd_safe(file->descriptor);
+          file->descriptor = dojio::FileDescriptor{-1};
+        }
+      }
+    }
+  } file_guard{request.body};
+  static_cast<void>(file_guard);
+
   if (!impl_) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
   }
   if (auto valid = validate_url_for_open(request.url); !valid.has_value()) {
     return tl::unexpected(valid.error());
   }
-  if (!valid_request_target(request.url.target)) {
-    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+  if (auto valid = validate_request_for_send(request); !valid.has_value()) {
+    return tl::unexpected(valid.error());
   }
   const std::string key = origin_key(std::string_view{request.url.host.data(), request.url.host.size()},
                                      request.url.port, request.url.is_tls());
-  std::optional<Connection> connection;
-  if (auto it = impl_->idle.find(key); it != impl_->idle.end()) {
-    while (!it->second.empty()) {
-      Connection candidate = std::move(it->second.back());
-      it->second.pop_back();
-      impl_->idle_count -= 1;
-      if (candidate.valid()) {
-        connection.emplace(std::move(candidate));
-        break;
-      }
-      static_cast<void>(candidate.close());
-    }
+
+  auto pooled = impl_->acquire_pooled(key);
+  if (!pooled.has_value()) {
+    return tl::unexpected(pooled.error());
   }
+  std::optional<Connection> connection = std::move(*pooled);
+  const bool reused = connection.has_value();
   if (!connection.has_value()) {
     auto opened = impl_->open_connection(request.url);
     if (!opened.has_value()) {
@@ -862,18 +773,26 @@ dojio::Result<Response> Client::send(ClientRequestBuilder request) {
     }
     connection.emplace(std::move(*opened));
   }
-  auto response = connection->exchange(std::move(request));
-  if (!response.has_value()) {
+
+  auto outcome = connection->impl_->exchange_pooled(request);
+  if (!outcome.response.has_value() && reused && outcome.retryable_closed && !dojio::effio::check_cancelled()) {
     static_cast<void>(connection->close());
-    return tl::unexpected(response.error());
+    connection.reset();
+    auto fresh = impl_->open_connection(request.url);
+    if (!fresh.has_value()) {
+      return tl::unexpected(fresh.error());
+    }
+    connection.emplace(std::move(*fresh));
+    outcome = connection->impl_->exchange_pooled(request);
   }
-  if (connection->valid() && impl_->idle_count < impl_->options.max_idle_connections) {
-    impl_->idle[key].push_back(std::move(*connection));
-    impl_->idle_count += 1;
-  } else {
+
+  if (!outcome.response.has_value()) {
     static_cast<void>(connection->close());
+    return tl::unexpected(outcome.response.error());
   }
-  return response;
+
+  impl_->release_pooled(key, std::move(*connection));
+  return std::move(outcome.response);
 }
 
 dojio::Result<Response> Client::request(Method method, const Url& url, RequestOptions options) {

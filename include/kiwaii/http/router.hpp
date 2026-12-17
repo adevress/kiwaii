@@ -118,31 +118,24 @@ template <class Function> struct RouteHandlerModel final : RouteHandlerBase {
   explicit RouteHandlerModel(Function function) : function_(std::move(function)) {}
 
   dojio::Result<ServerResponseBuilder> call(const Request& request, const RouteParams& params) override {
-    using Return = std::decay_t<std::invoke_result_t<Function&, const Request&, const RouteParams&>>;
-    if constexpr (std::is_same_v<Return, ServerResponseBuilder>) {
-      return dojio::Result<ServerResponseBuilder>{function_(request, params)};
+    if constexpr (std::is_invocable_v<Function&, const Request&, const RouteParams&>) {
+      using Return = std::decay_t<std::invoke_result_t<Function&, const Request&, const RouteParams&>>;
+      if constexpr (std::is_same_v<Return, ServerResponseBuilder>) {
+        return dojio::Result<ServerResponseBuilder>{function_(request, params)};
+      } else {
+        static_assert(std::is_same_v<Return, dojio::Result<ServerResponseBuilder>>,
+                      "route handler must return ServerResponseBuilder or Result<ServerResponseBuilder>");
+        return function_(request, params);
+      }
     } else {
-      static_assert(std::is_same_v<Return, dojio::Result<ServerResponseBuilder>>,
-                    "route handler must return ServerResponseBuilder or Result<ServerResponseBuilder>");
-      return function_(request, params);
-    }
-  }
-
-  Function function_;
-};
-
-/// One-argument route handler adapter (request only, no params).
-template <class Function> struct RouteHandlerOneArgModel final : RouteHandlerBase {
-  explicit RouteHandlerOneArgModel(Function function) : function_(std::move(function)) {}
-
-  dojio::Result<ServerResponseBuilder> call(const Request& request, const RouteParams&) override {
-    using Return = std::decay_t<std::invoke_result_t<Function&, const Request&>>;
-    if constexpr (std::is_same_v<Return, ServerResponseBuilder>) {
-      return dojio::Result<ServerResponseBuilder>{function_(request)};
-    } else {
-      static_assert(std::is_same_v<Return, dojio::Result<ServerResponseBuilder>>,
-                    "route handler must return ServerResponseBuilder or Result<ServerResponseBuilder>");
-      return function_(request);
+      using Return = std::decay_t<std::invoke_result_t<Function&, const Request&>>;
+      if constexpr (std::is_same_v<Return, ServerResponseBuilder>) {
+        return dojio::Result<ServerResponseBuilder>{function_(request)};
+      } else {
+        static_assert(std::is_same_v<Return, dojio::Result<ServerResponseBuilder>>,
+                      "route handler must return ServerResponseBuilder or Result<ServerResponseBuilder>");
+        return function_(request);
+      }
     }
   }
 
@@ -153,15 +146,11 @@ template <class Function> struct RouteHandlerOneArgModel final : RouteHandlerBas
 template <class Function>
 [[nodiscard]] dojio::BoxPtr<RouteHandlerBase> make_route_handler(std::pmr::memory_resource* resource,
                                                                  Function function) {
-  if constexpr (std::is_invocable_v<Function&, const Request&, const RouteParams&>) {
-    std::pmr::polymorphic_allocator<RouteHandlerModel<Function>> allocator{resource};
-    return dojio::BoxPtr<RouteHandlerModel<Function>>::make_with_allocator(allocator, std::move(function));
-  } else {
-    static_assert(std::is_invocable_v<Function&, const Request&>,
-                  "route handler must be invocable as (const Request&, const RouteParams&) or (const Request&)");
-    std::pmr::polymorphic_allocator<RouteHandlerOneArgModel<Function>> allocator{resource};
-    return dojio::BoxPtr<RouteHandlerOneArgModel<Function>>::make_with_allocator(allocator, std::move(function));
-  }
+  static_assert(std::is_invocable_v<Function&, const Request&, const RouteParams&> ||
+                    std::is_invocable_v<Function&, const Request&>,
+                "route handler must be invocable as (const Request&, const RouteParams&) or (const Request&)");
+  std::pmr::polymorphic_allocator<RouteHandlerModel<Function>> allocator{resource};
+  return dojio::BoxPtr<RouteHandlerModel<Function>>::make_with_allocator(allocator, std::move(function));
 }
 
 /// One node of the segment trie. Children are addressed by index so the nodes

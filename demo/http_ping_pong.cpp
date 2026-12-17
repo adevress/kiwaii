@@ -15,7 +15,6 @@
 
 #include <time.h>
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <memory_resource>
@@ -58,7 +57,7 @@ void print_usage() {
 
 bool parse_options(int argc, char** argv, Options& options) {
   for (int i = 1; i < argc; i += 1) {
-    const std::string arg = argv[i];
+    const std::string_view arg = argv[i];
     if (arg == "--sqpoll") {
       options.sqpoll = true;
     } else if (arg == "--help" || arg == "-h") {
@@ -156,7 +155,7 @@ void run_server(const Options& options) {
   }
 }
 
-void run_client(const Options& options, std::uint32_t client_index, std::uint16_t port, std::uint64_t request_count,
+void run_client(const Options& options, std::uint16_t port, std::uint64_t request_count,
                 std::atomic<std::uint64_t>& completed, std::atomic<double>& max_elapsed) {
   const dojio::effio::SchedulerOptions scheduler{.ring = {.entries = options.entries, .sqpoll = options.sqpoll}};
   std::array<std::byte, 512 * 1024> client_arena_storage{};
@@ -216,7 +215,6 @@ void run_client(const Options& options, std::uint32_t client_index, std::uint16_
   if (!run.has_value() || !*run) {
     g_failed.store(true);
   }
-  (void)client_index;
 }
 
 } // namespace
@@ -259,9 +257,7 @@ int main(int argc, char** argv) {
   std::vector<std::thread> clients;
   clients.reserve(options.clients);
   for (std::uint32_t i = 0; i < options.clients; i += 1) {
-    clients.emplace_back([&, i] {
-      run_client(options, i, port, client_counts[i], completed, max_elapsed);
-    });
+    clients.emplace_back([&, i] { run_client(options, port, client_counts[i], completed, max_elapsed); });
   }
   for (auto& client_thread : clients) {
     client_thread.join();

@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <new>
 
+#include "http_internal.hpp"
+
 namespace kiwaii::http {
 
 namespace {
@@ -36,17 +38,6 @@ constexpr std::array<bool, 256> make_token_table() noexcept {
 
 constexpr std::array<bool, 256> k_token = make_token_table();
 
-/// Removes the leading / trailing optional whitespace (SP / HTAB) of a value.
-[[nodiscard]] std::string_view trim_ows(std::string_view value) {
-  while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-    value.remove_prefix(1);
-  }
-  while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
-    value.remove_suffix(1);
-  }
-  return value;
-}
-
 /// Parses one field line of a received header section into a reader entry.
 /// Returns false when the line is malformed or injects a forbidden byte.
 [[nodiscard]] bool parse_reader_line(std::string_view line, HeadersReader::Container& entries) {
@@ -64,13 +55,34 @@ constexpr std::array<bool, 256> k_token = make_token_table();
   if (!is_valid_header_name(name)) {
     return false;
   }
-  const std::string_view value = trim_ows(line.substr(colon + 1));
+  const std::string_view value = detail::trim_ows(line.substr(colon + 1));
   if (!is_valid_header_value(value)) {
     return false; // CR / LF / NUL or a non field-value byte: header injection
   }
   std::pmr::memory_resource* resource = entries.get_allocator().resource();
   entries.emplace_back(std::pmr::string{name, resource}, std::pmr::string{value, resource});
   return true;
+}
+
+[[nodiscard]] std::optional<std::string_view> find_first_header(const HeadersReader::Container& entries,
+                                                                std::string_view name) {
+  for (const auto& entry : entries) {
+    if (header_name_equals(entry.first, name)) {
+      return std::string_view{entry.second};
+    }
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::pmr::vector<std::string_view>
+find_all_headers(const HeadersReader::Container& entries, std::string_view name, std::pmr::memory_resource* resource) {
+  std::pmr::vector<std::string_view> out{resource};
+  for (const auto& entry : entries) {
+    if (header_name_equals(entry.first, name)) {
+      out.emplace_back(entry.second);
+    }
+  }
+  return out;
 }
 
 } // namespace
@@ -127,18 +139,17 @@ HeadersReader::~HeadersReader() = default;
 
 HeadersReader::HeadersReader(std::pmr::memory_resource* resource) : entries_(resource) {}
 
-dojio::Result<HeadersReader> HeadersReader::create(std::pmr::string blob) {
-  HeadersReader reader{blob.get_allocator().resource()};
+dojio::Result<HeadersReader> HeadersReader::create(std::string_view text, std::pmr::memory_resource* resource) {
+  HeadersReader reader{resource};
   // a field line is at most one LF away: reserve once from the newline count
   std::uint64_t lines = 0;
-  for (const char c : blob) {
+  for (const char c : text) {
     if (c == '\n') {
       lines += 1;
     }
   }
   reader.entries_.reserve(static_cast<std::size_t>(lines));
 
-  const std::string_view text{blob};
   std::uint64_t pos = 0;
   while (pos < static_cast<std::uint64_t>(text.size())) {
     const auto nl = text.find('\n', static_cast<std::size_t>(pos));
@@ -159,8 +170,8 @@ dojio::Result<HeadersReader> HeadersReader::create(std::pmr::string blob) {
   return reader;
 }
 
-dojio::Result<HeadersReader> HeadersReader::create(std::string_view blob, std::pmr::memory_resource* resource) {
-  return create(std::pmr::string{blob, resource});
+dojio::Result<HeadersReader> HeadersReader::create(std::pmr::string blob) {
+  return create(std::string_view{blob}, blob.get_allocator().resource());
 }
 
 dojio::Result<HeadersReader> HeadersReader::create_from_writer(HeadersWriter&& writer) {
@@ -170,22 +181,11 @@ dojio::Result<HeadersReader> HeadersReader::create_from_writer(HeadersWriter&& w
 }
 
 std::optional<std::string_view> HeadersReader::get(std::string_view name) const {
-  for (const auto& entry : entries_) {
-    if (header_name_equals(entry.first, name)) {
-      return std::string_view{entry.second};
-    }
-  }
-  return std::nullopt;
+  return find_first_header(entries_, name);
 }
 
 std::pmr::vector<std::string_view> HeadersReader::get_all(std::string_view name) const {
-  std::pmr::vector<std::string_view> out{resource()};
-  for (const auto& entry : entries_) {
-    if (header_name_equals(entry.first, name)) {
-      out.emplace_back(entry.second);
-    }
-  }
-  return out;
+  return find_all_headers(entries_, name, resource());
 }
 
 // ---------------------------------------------------------------- HeadersWriter
@@ -201,22 +201,11 @@ void HeadersWriter::set(std::string_view name, std::string_view value) {
 }
 
 std::optional<std::string_view> HeadersWriter::get(std::string_view name) const {
-  for (const auto& entry : entries_) {
-    if (header_name_equals(entry.first, name)) {
-      return std::string_view{entry.second};
-    }
-  }
-  return std::nullopt;
+  return find_first_header(entries_, name);
 }
 
 std::pmr::vector<std::string_view> HeadersWriter::get_all(std::string_view name) const {
-  std::pmr::vector<std::string_view> out{resource()};
-  for (const auto& entry : entries_) {
-    if (header_name_equals(entry.first, name)) {
-      out.emplace_back(entry.second);
-    }
-  }
-  return out;
+  return find_all_headers(entries_, name, resource());
 }
 
 bool HeadersWriter::erase(std::string_view name) {

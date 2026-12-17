@@ -1,9 +1,9 @@
 #include <kiwaii/dns/client.hpp>
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <random>
@@ -15,9 +15,9 @@
 #include <dojio/dojio.hpp>
 
 #include <kiwaii/dns/name.hpp>
-#include <kiwaii/dns/resolv_conf.hpp>
 
 #include "../net_io.hpp"
+#include "dns_internal.hpp"
 
 namespace kiwaii::dns {
 
@@ -34,24 +34,6 @@ namespace {
     return false;
   }
   return normalize_name(question.name) == normalized_name;
-}
-
-/// Creates a non-blocking, close-on-exec socket matching the endpoint family.
-[[nodiscard]] dojio::Result<dojio::FileDescriptor>
-create_socket_for(const dojio::IpEndpoint& endpoint, dojio::SocketType type, dojio::SocketProtocol protocol) {
-  const auto make = [&](dojio::AddressFamily family) {
-    return dojio::create_socket(family, type, protocol, dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
-  };
-  if (std::holds_alternative<dojio::Ipv4Endpoint>(endpoint)) {
-    return make(dojio::AddressFamily::Inet);
-  }
-  return make(dojio::AddressFamily::Inet6);
-}
-
-/// Connects fd to endpoint through effio (both IPv4 and IPv6 supported).
-[[nodiscard]] dojio::Result<dojio::ConnectResult> connect_endpoint(dojio::FileDescriptor fd,
-                                                                   const dojio::IpEndpoint& endpoint) {
-  return std::visit([fd](const auto& ep) { return dojio::effio::connect(fd, ep); }, endpoint);
 }
 
 /// Reads exactly out.size() bytes from fd, looping on short reads.
@@ -94,34 +76,17 @@ struct Client::Impl {
     return static_cast<std::uint16_t>((value >> 48U) & 0xFFFFU);
   }
 
-  template <typename Fn>
-  [[nodiscard]] dojio::Result<Message> timed_attempt(std::chrono::milliseconds timeout, Fn&& fn) {
-    std::optional<dojio::Result<Message>> outcome;
-    auto outer = dojio::effio::with_timeout(timeout, [&]() -> int {
-      outcome.emplace(std::invoke(std::forward<Fn>(fn)));
-      return 0;
-    });
-    if (!outer.has_value()) {
-      if (dojio::effio::check_cancelled()) {
-        return tl::unexpected(dojio::ErrorCode{dojio::Cancelled{}});
-      }
-      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ETIMEDOUT}});
-    }
-    dojio::enforce_invariant(outcome.has_value());
-    return std::move(*outcome);
-  }
-
   [[nodiscard]] dojio::Result<Message> udp_attempt(const dojio::IpEndpoint& server,
                                                    const std::vector<std::uint8_t>& wire, std::uint16_t id,
                                                    std::string_view normalized_name, RecordType type,
                                                    RecordClass klass) {
-    auto sock = create_socket_for(server, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp);
+    auto sock = kiwaii::detail::create_socket_for(server, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp);
     if (!sock.has_value()) {
       return tl::unexpected(sock.error());
     }
     const dojio::FileDescriptor fd = *sock;
-    auto result = timed_attempt(options.timeout, [&]() -> dojio::Result<Message> {
-      auto connected = connect_endpoint(fd, server);
+    auto result = kiwaii::detail::run_with_timeout(options.timeout, [&]() -> dojio::Result<Message> {
+      auto connected = kiwaii::detail::connect_endpoint(fd, server);
       if (!connected.has_value()) {
         return tl::unexpected(connected.error());
       }
@@ -156,13 +121,13 @@ struct Client::Impl {
                                                    const std::vector<std::uint8_t>& wire, std::uint16_t id,
                                                    std::string_view normalized_name, RecordType type,
                                                    RecordClass klass) {
-    auto sock = create_socket_for(server, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp);
+    auto sock = kiwaii::detail::create_socket_for(server, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp);
     if (!sock.has_value()) {
       return tl::unexpected(sock.error());
     }
     const dojio::FileDescriptor fd = *sock;
-    auto result = timed_attempt(options.timeout, [&]() -> dojio::Result<Message> {
-      auto connected = connect_endpoint(fd, server);
+    auto result = kiwaii::detail::run_with_timeout(options.timeout, [&]() -> dojio::Result<Message> {
+      auto connected = kiwaii::detail::connect_endpoint(fd, server);
       if (!connected.has_value()) {
         return tl::unexpected(connected.error());
       }
@@ -176,8 +141,8 @@ struct Client::Impl {
       if (!sent.has_value()) {
         return tl::unexpected(sent.error());
       }
-      std::uint8_t length_bytes[2] = {0, 0};
-      auto length_read = recv_exact(fd, std::span<std::uint8_t>{length_bytes, 2U});
+      std::array<std::uint8_t, 2> length_bytes = {0, 0};
+      auto length_read = recv_exact(fd, length_bytes);
       if (!length_read.has_value()) {
         return tl::unexpected(length_read.error());
       }
@@ -218,25 +183,8 @@ dojio::Result<Client> Client::create(ClientOptions options) {
       options.max_udp_response > 65535 || options.max_tcp_response < 512 || options.max_tcp_response > 65535) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
   }
-  if (options.nameservers.empty()) {
-    auto conf = load_resolv_conf();
-    if (!conf.has_value()) {
-      return tl::unexpected(conf.error());
-    }
-    for (const auto& nameserver : conf->nameservers) {
-      if (auto ipv4 = dojio::Ipv4Endpoint::parse(nameserver.address, nameserver.port); ipv4.has_value()) {
-        options.nameservers.emplace_back(*ipv4);
-        continue;
-      }
-      if (auto ipv6 = dojio::Ipv6Endpoint::parse(nameserver.address, nameserver.port); ipv6.has_value()) {
-        options.nameservers.emplace_back(*ipv6);
-      }
-    }
-    options.timeout = std::chrono::milliseconds{conf->timeout_ms};
-    options.attempts = conf->attempts;
-  }
-  if (options.nameservers.empty()) {
-    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTSUP}});
+  if (auto hydrated = detail::hydrate_from_resolv_conf(options); !hydrated.has_value()) {
+    return tl::unexpected(hydrated.error());
   }
   return Client{std::make_unique<Impl>(std::move(options))};
 }

@@ -89,6 +89,12 @@ public:
   [[nodiscard]] Step feed_eof(ParseError& error);
 
   [[nodiscard]] const std::pmr::string& body() const { return body_; }
+  /// Moves the decoded body out in O(1) and leaves the reader's buffer empty.
+  [[nodiscard]] std::pmr::string take_body() {
+    std::pmr::string taken{resource_};
+    taken.swap(body_);
+    return taken;
+  }
   [[nodiscard]] Framing framing() const { return framing_; }
   /// Declared Content-Length that remains to be read (0 for other framings).
   [[nodiscard]] std::uint64_t remaining() const { return remaining_; }

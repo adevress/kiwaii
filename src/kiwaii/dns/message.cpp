@@ -1,10 +1,13 @@
 #include <kiwaii/dns/message.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 
 #include <fmt/format.h>
 
 #include <kiwaii/dns/name.hpp>
+#include <kiwaii/http/headers.hpp>
 
 namespace kiwaii::dns {
 
@@ -53,18 +56,13 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
     // store the IPv4 address in host byte order
-    record.ipv4 = (static_cast<std::uint32_t>(data[static_cast<std::size_t>(rdata_start)]) << 24) |
-                  (static_cast<std::uint32_t>(data[static_cast<std::size_t>(rdata_start + 1)]) << 16) |
-                  (static_cast<std::uint32_t>(data[static_cast<std::size_t>(rdata_start + 2)]) << 8) |
-                  static_cast<std::uint32_t>(data[static_cast<std::size_t>(rdata_start + 3)]);
+    record.ipv4 = read_u32(data, rdata_start);
     break;
   case RecordType::Aaaa:
     if (rdlength != 16) {
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
-    for (std::uint64_t i = 0; i < 16; i += 1) {
-      record.ipv6[static_cast<std::size_t>(i)] = data[static_cast<std::size_t>(rdata_start + i)];
-    }
+    std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(rdata_start), 16, record.ipv6.begin());
     break;
   case RecordType::Cname:
   case RecordType::Ns:
@@ -145,40 +143,26 @@ std::string_view to_string(RecordType type) {
 }
 
 std::optional<RecordType> parse_record_type(std::string_view token) {
-  std::string upper;
-  upper.reserve(token.size());
-  for (const char c : token) {
-    upper.push_back((c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c);
-  }
-  if (upper == "A") {
-    return RecordType::A;
-  }
-  if (upper == "NS") {
-    return RecordType::Ns;
-  }
-  if (upper == "CNAME") {
-    return RecordType::Cname;
-  }
-  if (upper == "SOA") {
-    return RecordType::Soa;
-  }
-  if (upper == "PTR") {
-    return RecordType::Ptr;
-  }
-  if (upper == "MX") {
-    return RecordType::Mx;
-  }
-  if (upper == "TXT") {
-    return RecordType::Txt;
-  }
-  if (upper == "AAAA") {
-    return RecordType::Aaaa;
-  }
-  if (upper == "SRV") {
-    return RecordType::Srv;
-  }
-  if (upper == "ANY") {
-    return RecordType::Any;
+  struct Entry {
+    std::string_view name;
+    RecordType type;
+  };
+  static constexpr std::array<Entry, 10> k_types = {{
+      {"A", RecordType::A},
+      {"NS", RecordType::Ns},
+      {"CNAME", RecordType::Cname},
+      {"SOA", RecordType::Soa},
+      {"PTR", RecordType::Ptr},
+      {"MX", RecordType::Mx},
+      {"TXT", RecordType::Txt},
+      {"AAAA", RecordType::Aaaa},
+      {"SRV", RecordType::Srv},
+      {"ANY", RecordType::Any},
+  }};
+  for (const auto& entry : k_types) {
+    if (http::header_name_equals(token, entry.name)) {
+      return entry.type;
+    }
   }
   return std::nullopt;
 }
@@ -285,9 +269,7 @@ std::string ipv6_to_string(const std::array<std::uint8_t, 16>& address) {
   // by "::", no leading zeros.
   std::array<std::uint16_t, 8> groups{};
   for (std::uint64_t i = 0; i < 8; i += 1) {
-    groups[static_cast<std::size_t>(i)] =
-        static_cast<std::uint16_t>((static_cast<std::uint16_t>(address[static_cast<std::size_t>(i * 2)]) << 8) |
-                                   static_cast<std::uint16_t>(address[static_cast<std::size_t>(i * 2 + 1)]));
+    groups[static_cast<std::size_t>(i)] = read_u16(address, i * 2);
   }
   std::uint64_t best_start = 8;
   std::uint64_t best_length = 0;
@@ -322,9 +304,6 @@ std::string ipv6_to_string(const std::array<std::uint8_t, 16>& address) {
       out += ':';
     }
     out += fmt::format("{:x}", groups[static_cast<std::size_t>(i)]);
-  }
-  if (out.empty()) {
-    out = "::";
   }
   return out;
 }

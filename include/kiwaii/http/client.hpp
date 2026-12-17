@@ -27,7 +27,6 @@
 #include <memory_resource>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <dojio/result.hpp>
@@ -81,8 +80,17 @@ struct ClientOptions {
 
 class Connection;
 
-/// Direct-style HTTP/1.1 client with a keep-alive connection pool.
-/// Move-only; intended to be used from one scheduler thread.
+/// Direct-style HTTP/1.1 client acting as a session manager with a keep-alive
+/// connection reuse pool keyed by (scheme, host, port).
+///
+/// Multi-fiber safe on a single scheduler thread: one Client may be shared
+/// across concurrent fibers calling send/request/get/post/open as long as the
+/// Client (and options.resource) outlives every active request. Not thread-safe:
+/// all fibers using a Client must run on the same scheduler thread.
+///
+/// Pooled connections are reused transparently; if a server arbitrarily closes
+/// an idle pooled connection before responding to the reused request, Client
+/// discards it and retries once on a fresh connection (for replayable bodies).
 class Client {
 public:
   /// Builds a client. No I/O is performed here; /etc/resolv.conf is read lazily
@@ -130,8 +138,9 @@ private:
 };
 
 /// A direct-style HTTP/1.1 connection (plain TCP or TLS over TCP).
-/// Move-only. Send and receive are ordered; pipeline() coalesces several
-/// requests in one write and reads the responses in order.
+/// Move-only and single-fiber (must not be shared concurrently across fibers).
+/// Send and receive are ordered; pipeline() coalesces several requests in one
+/// write and reads the responses in order.
 class Connection {
 public:
   Connection(Connection&& other) noexcept;
@@ -166,8 +175,6 @@ private:
   struct Impl;
   friend class Client;
   explicit Connection(std::unique_ptr<Impl> impl);
-  static dojio::Result<Connection> connect_new(const ClientOptions& options, std::string host, std::uint16_t port,
-                                               bool tls, const std::vector<dojio::IpEndpoint>& endpoints);
   std::unique_ptr<Impl> impl_;
 };
 

@@ -1,13 +1,11 @@
 #include <kiwaii/tls/tls.hpp>
 
 #include <openssl/err.h>
-#include <openssl/pem.h>
 #include <openssl/ssl.h>
-#include <openssl/x509v3.h>
 
 #include <array>
 #include <bitset>
-#include <cstring>
+#include <memory_resource>
 #include <utility>
 
 #include <dojio/contracts.hpp>
@@ -59,67 +57,6 @@ int to_openssl_version(ProtocolVersion version) noexcept {
   default:
     return TLS1_3_VERSION;
   }
-}
-
-tl::expected<void, std::string> load_pem_chain_from_memory(SSL_CTX* ctx, std::string_view cert_pem) {
-  if (cert_pem.empty()) {
-    return tl::unexpected(std::string{"empty certificate PEM"});
-  }
-  BIO* bio = BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size())); // C API boundary
-  if (bio == nullptr) {
-    return tl::unexpected(std::string{"BIO_new_mem_buf failed: "} + drain_error_queue());
-  }
-  X509* leaf = PEM_read_bio_X509_AUX(bio, nullptr, nullptr, nullptr); // C API boundary
-  if (leaf == nullptr) {
-    BIO_free(bio); // C API boundary
-    return tl::unexpected(std::string{"failed to parse certificate PEM: "} + drain_error_queue());
-  }
-  const int use_ok = SSL_CTX_use_certificate(ctx, leaf); // C API boundary
-  X509_free(leaf);                                       // C API boundary
-  if (use_ok != 1) {
-    BIO_free(bio); // C API boundary
-    return tl::unexpected(std::string{"SSL_CTX_use_certificate failed: "} + drain_error_queue());
-  }
-  for (;;) {
-    X509* extra = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr); // C API boundary
-    if (extra == nullptr) {
-      const unsigned long err = ERR_peek_last_error(); // C API boundary
-      if (ERR_GET_LIB(err) == ERR_LIB_PEM && ERR_GET_REASON(err) == PEM_R_NO_START_LINE) {
-        ERR_clear_error(); // C API boundary
-        break;
-      }
-      BIO_free(bio); // C API boundary
-      return tl::unexpected(std::string{"failed to parse chain certificate PEM: "} + drain_error_queue());
-    }
-    if (SSL_CTX_add_extra_chain_cert(ctx, extra) != 1) { // C API boundary
-      X509_free(extra);                                  // C API boundary
-      BIO_free(bio);                                     // C API boundary
-      return tl::unexpected(std::string{"SSL_CTX_add_extra_chain_cert failed: "} + drain_error_queue());
-    }
-  }
-  BIO_free(bio); // C API boundary
-  return {};
-}
-
-tl::expected<void, std::string> load_private_key_from_memory(SSL_CTX* ctx, std::string_view key_pem) {
-  if (key_pem.empty()) {
-    return tl::unexpected(std::string{"empty private key PEM"});
-  }
-  BIO* bio = BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size())); // C API boundary
-  if (bio == nullptr) {
-    return tl::unexpected(std::string{"BIO_new_mem_buf failed: "} + drain_error_queue());
-  }
-  EVP_PKEY* pkey = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr); // C API boundary
-  BIO_free(bio);                                                            // C API boundary
-  if (pkey == nullptr) {
-    return tl::unexpected(std::string{"failed to parse private key PEM: "} + drain_error_queue());
-  }
-  const int use_ok = SSL_CTX_use_PrivateKey(ctx, pkey); // C API boundary
-  EVP_PKEY_free(pkey);                                  // C API boundary
-  if (use_ok != 1) {
-    return tl::unexpected(std::string{"SSL_CTX_use_PrivateKey failed: "} + drain_error_queue());
-  }
-  return {};
 }
 
 tl::expected<SSL*, std::string> create_ssl_with_memory_bios(SSL_CTX* ctx) {
@@ -201,37 +138,26 @@ dojio::SharedValue<Context> Context::create(std::string_view ca_file, bool verif
   if (!verify_peer) {
     // accept any peer certificate, self-signed included (curl -k / --insecure)
     SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_NONE, nullptr); // C API boundary
-    return dojio::SharedValue<Context>::make_with_allocator(std::pmr::new_delete_resource(), std::move(impl));
-  }
-  SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_PEER, nullptr); // C API boundary
-  const bool trust_loaded = ca_file.empty()
-                                ? SSL_CTX_set_default_verify_paths(impl->ctx) == 1 // C API boundary
-                                : SSL_CTX_load_verify_locations(impl->ctx, std::string{ca_file}.c_str(), nullptr) == 1;
-  if (!trust_loaded) {
-    // no usable trust store: sessions would fail verification, which is safer
-    // than silently trusting anything, but the context itself is unusable
-    return {};
+  } else {
+    SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_PEER, nullptr); // C API boundary
+    const bool trust_loaded =
+        ca_file.empty() ? SSL_CTX_set_default_verify_paths(impl->ctx) == 1 // C API boundary
+                        : SSL_CTX_load_verify_locations(impl->ctx, std::string{ca_file}.c_str(), nullptr) == 1;
+    if (!trust_loaded) {
+      // no usable trust store: sessions would fail verification, which is safer
+      // than silently trusting anything, but the context itself is unusable
+      return {};
+    }
   }
   return dojio::SharedValue<Context>::make_with_allocator(std::pmr::new_delete_resource(), std::move(impl));
 }
 
 tl::expected<dojio::SharedValue<Context>, std::string> Context::create_server(const ServerConfig& config) {
-  const bool has_files = !config.cert_file.empty() || !config.key_file.empty();
-  const bool has_pem = !config.cert_pem.empty() || !config.key_pem.empty();
-  if (!has_files && !has_pem) {
-    return tl::unexpected(std::string{"server TLS config requires certificate and private key (file or PEM)"});
-  }
-  if (has_files && (config.cert_file.empty() || config.key_file.empty())) {
+  if (config.cert_file.empty() || config.key_file.empty()) {
     return tl::unexpected(std::string{"server TLS config requires both cert_file and key_file"});
-  }
-  if (!has_files && (config.cert_pem.empty() || config.key_pem.empty())) {
-    return tl::unexpected(std::string{"server TLS config requires both cert_pem and key_pem"});
   }
   if (static_cast<std::uint8_t>(config.min_version) > static_cast<std::uint8_t>(config.max_version)) {
     return tl::unexpected(std::string{"server TLS min_version must not exceed max_version"});
-  }
-  if (config.require_client_cert && config.client_ca_file.empty()) {
-    return tl::unexpected(std::string{"require_client_cert requires client_ca_file"});
   }
 
   ERR_clear_error(); // C API boundary
@@ -241,7 +167,7 @@ tl::expected<dojio::SharedValue<Context>, std::string> Context::create_server(co
     return tl::unexpected(std::string{"SSL_CTX_new failed: "} + drain_error_queue());
   }
   impl->flags.set(Impl::k_is_server, true);
-  impl->flags.set(Impl::k_verify_peer, config.require_client_cert);
+  impl->flags.set(Impl::k_verify_peer, false);
 
   const int min_proto = to_openssl_version(config.min_version);
   const int max_proto = to_openssl_version(config.max_version);
@@ -259,40 +185,20 @@ tl::expected<dojio::SharedValue<Context>, std::string> Context::create_server(co
     }
   }
 
-  if (has_files) {
-    if (SSL_CTX_use_certificate_chain_file(impl->ctx, config.cert_file.c_str()) != 1) { // C API boundary
-      return tl::unexpected(std::string{"failed to load certificate file '"} + config.cert_file +
-                            "': " + drain_error_queue());
-    }
-    if (SSL_CTX_use_PrivateKey_file(impl->ctx, config.key_file.c_str(), SSL_FILETYPE_PEM) != 1) { // C API boundary
-      return tl::unexpected(std::string{"failed to load private key file '"} + config.key_file +
-                            "': " + drain_error_queue());
-    }
-  } else {
-    auto cert_ok = load_pem_chain_from_memory(impl->ctx, config.cert_pem);
-    if (!cert_ok.has_value()) {
-      return tl::unexpected(cert_ok.error());
-    }
-    auto key_ok = load_private_key_from_memory(impl->ctx, config.key_pem);
-    if (!key_ok.has_value()) {
-      return tl::unexpected(key_ok.error());
-    }
+  if (SSL_CTX_use_certificate_chain_file(impl->ctx, config.cert_file.c_str()) != 1) { // C API boundary
+    return tl::unexpected(std::string{"failed to load certificate file '"} + config.cert_file +
+                          "': " + drain_error_queue());
+  }
+  if (SSL_CTX_use_PrivateKey_file(impl->ctx, config.key_file.c_str(), SSL_FILETYPE_PEM) != 1) { // C API boundary
+    return tl::unexpected(std::string{"failed to load private key file '"} + config.key_file +
+                          "': " + drain_error_queue());
   }
 
   if (SSL_CTX_check_private_key(impl->ctx) != 1) { // C API boundary
     return tl::unexpected(std::string{"private key does not match certificate: "} + drain_error_queue());
   }
 
-  if (!config.client_ca_file.empty()) {
-    if (SSL_CTX_load_verify_locations(impl->ctx, config.client_ca_file.c_str(), nullptr) != 1) { // C API boundary
-      return tl::unexpected(std::string{"failed to load client CA file '"} + config.client_ca_file +
-                            "': " + drain_error_queue());
-    }
-    const int mode = config.require_client_cert ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) : SSL_VERIFY_PEER;
-    SSL_CTX_set_verify(impl->ctx, mode, nullptr); // C API boundary
-  } else {
-    SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_NONE, nullptr); // C API boundary
-  }
+  SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_NONE, nullptr); // C API boundary
 
   return dojio::SharedValue<Context>::make_with_allocator(std::pmr::new_delete_resource(), std::move(impl));
 }

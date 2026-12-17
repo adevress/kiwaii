@@ -4,35 +4,20 @@
 
 #include <kiwaii/http/parser.hpp>
 
+#include "http_internal.hpp"
+
 namespace kiwaii::http {
 
 namespace {
-
-[[nodiscard]] char lower_char(char c) {
-  const auto u = static_cast<unsigned char>(c);
-  if (u >= 'A' && u <= 'Z') {
-    return static_cast<char>(u + ('a' - 'A'));
-  }
-  return c;
-}
 
 [[nodiscard]] std::string lower(std::string_view s) {
   std::string out;
   out.reserve(s.size());
   for (const char c : s) {
-    out.push_back(lower_char(c));
+    const auto u = static_cast<unsigned char>(c);
+    out.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u + ('a' - 'A')) : c);
   }
   return out;
-}
-
-[[nodiscard]] std::string_view trim(std::string_view s) {
-  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
-    s.remove_prefix(1);
-  }
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
-    s.remove_suffix(1);
-  }
-  return s;
 }
 
 /// Parses the parameters of a Content-Type / Content-Disposition value:
@@ -41,7 +26,7 @@ namespace {
                                                                             std::string& type_out) {
   std::vector<std::pair<std::string, std::string>> params;
   const auto semi = value.find(';');
-  type_out = lower(trim(semi == std::string_view::npos ? value : value.substr(0, semi)));
+  type_out = lower(detail::trim_ows(semi == std::string_view::npos ? value : value.substr(0, semi)));
   if (semi == std::string_view::npos) {
     return params;
   }
@@ -51,7 +36,7 @@ namespace {
     const auto next_semi = rest.find(';');
     std::string_view chunk = next_semi == std::string_view::npos ? rest : rest.substr(0, next_semi);
     rest = next_semi == std::string_view::npos ? std::string_view{} : rest.substr(next_semi + 1);
-    chunk = trim(chunk);
+    chunk = detail::trim_ows(chunk);
     if (chunk.empty()) {
       continue;
     }
@@ -59,8 +44,8 @@ namespace {
     if (eq == std::string_view::npos) {
       continue;
     }
-    const std::string name = lower(trim(chunk.substr(0, eq)));
-    std::string_view raw = trim(chunk.substr(eq + 1));
+    const std::string name = lower(detail::trim_ows(chunk.substr(0, eq)));
+    std::string_view raw = detail::trim_ows(chunk.substr(eq + 1));
     std::string value_str;
     if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
       // quoted-string with backslash escapes
@@ -106,7 +91,7 @@ namespace {
 
 std::optional<std::string_view> ContentType::param(std::string_view name) const {
   for (const auto& [n, v] : params) {
-    if (n == name) {
+    if (header_name_equals(n, name)) {
       return std::string_view{v};
     }
   }
@@ -145,7 +130,6 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
   }
   MultipartForm form;
   const std::string delimiter = "--" + std::string{boundary};
-  const std::string close_delimiter = delimiter + "--";
   const std::string part_sep = "\r\n" + delimiter;
 
   std::uint64_t pos = 0;
@@ -192,11 +176,7 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
         return tl::unexpected(dojio::IoError{-EBADMSG});
       }
     }
-    auto part_blob = part_headers.finalize();
-    if (!part_blob.has_value()) {
-      return tl::unexpected(dojio::IoError{-EBADMSG});
-    }
-    auto part_reader = HeadersReader::create(std::move(*part_blob));
+    auto part_reader = HeadersReader::create_from_writer(std::move(part_headers));
     if (!part_reader.has_value()) {
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }

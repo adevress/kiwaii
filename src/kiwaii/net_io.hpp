@@ -7,15 +7,21 @@
 /// there is no callback and no blocking syscall. Timeouts are zero-cost when
 /// disabled (timeout <= 0 bypasses effio::with_timeout entirely).
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 #include <dojio/dojio.hpp>
 
@@ -56,22 +62,21 @@ private:
   std::size_t size_ = 0;
 };
 
-/// Runs one dojio operation on the current fiber, bounding it with a timeout
-/// when timeout > 0. A timeout is reported as IoError{-ETIMEDOUT}; cancellation
-/// of the surrounding structured scope stays Cancelled.
-template <typename Op>
-auto io_with_timeout(Op op, std::chrono::milliseconds timeout) -> typename std::remove_cvref_t<Op>::result {
-  using ResultType = typename std::remove_cvref_t<Op>::result;
+/// Runs fn() on the current fiber bounded by timeout when timeout > 0.
+/// A timeout is reported as IoError{-ETIMEDOUT}; cancellation of the
+/// surrounding structured scope stays Cancelled.
+template <typename Fn> auto run_with_timeout(std::chrono::milliseconds timeout, Fn&& fn) -> std::invoke_result_t<Fn&> {
+  using ResultType = std::invoke_result_t<Fn&>;
   if (timeout.count() <= 0) {
-    return dojio::effio::submit(std::move(op));
+    return std::invoke(std::forward<Fn>(fn));
   }
   // effio::with_timeout cannot wrap a Fn that itself returns a Result (the
   // Promise<Result<T>> it builds would nest three expected levels). Return a
   // plain int from the raced fiber and carry the operation result in a local
   // outcome; the fiber is awaited by with_timeout before it returns.
   std::optional<ResultType> outcome;
-  auto pending = dojio::effio::with_timeout(timeout, [&op, &outcome]() -> int {
-    outcome.emplace(dojio::effio::submit(std::move(op)));
+  auto pending = dojio::effio::with_timeout(timeout, [&fn, &outcome]() -> int {
+    outcome.emplace(std::invoke(fn));
     return 0;
   });
   if (!pending.has_value()) {
@@ -84,13 +89,45 @@ auto io_with_timeout(Op op, std::chrono::milliseconds timeout) -> typename std::
   return std::move(*outcome);
 }
 
-/// Sends the whole view on fd, looping on short writes. No timer of its own.
-inline dojio::Result<void> send_all_raw(dojio::FileDescriptor fd, std::string_view data) {
+/// Runs one dojio operation on the current fiber, bounding it with a timeout
+/// when timeout > 0. A timeout is reported as IoError{-ETIMEDOUT}; cancellation
+/// of the surrounding structured scope stays Cancelled.
+template <typename Op>
+auto io_with_timeout(Op op, std::chrono::milliseconds timeout) -> typename std::remove_cvref_t<Op>::result {
+  return run_with_timeout(timeout, [&op]() { return dojio::effio::submit(std::move(op)); });
+}
+
+/// Creates a non-blocking, close-on-exec socket matching the endpoint family.
+[[nodiscard]] inline dojio::Result<dojio::FileDescriptor>
+create_socket_for(const dojio::IpEndpoint& endpoint, dojio::SocketType type = dojio::SocketType::Stream,
+                  dojio::SocketProtocol protocol = dojio::SocketProtocol::Tcp) {
+  const auto family =
+      std::holds_alternative<dojio::Ipv4Endpoint>(endpoint) ? dojio::AddressFamily::Inet : dojio::AddressFamily::Inet6;
+  return dojio::create_socket(family, type, protocol, dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+}
+
+/// Connects fd to endpoint through effio (both IPv4 and IPv6 supported).
+[[nodiscard]] inline dojio::Result<dojio::ConnectResult> connect_endpoint(dojio::FileDescriptor fd,
+                                                                          const dojio::IpEndpoint& endpoint) {
+  return std::visit([fd](const auto& ep) { return dojio::effio::connect(fd, ep); }, endpoint);
+}
+
+/// Sets (or clears) TCP_NODELAY on a TCP socket.
+inline void set_tcp_nodelay(std::int32_t fd, bool enabled = true) noexcept {
+  const std::int32_t value = enabled ? 1 : 0;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, static_cast<socklen_t>(sizeof(value))); // C API boundary
+}
+
+/// Sends the whole view on fd, optionally bounding each socket operation.
+inline dojio::Result<void> send_all(dojio::FileDescriptor fd, std::string_view data,
+                                    std::chrono::milliseconds timeout = std::chrono::milliseconds{0}) {
   std::uint64_t offset = 0;
   const std::uint64_t size = static_cast<std::uint64_t>(data.size());
   while (offset < size) {
-    auto sent =
-        dojio::effio::send(fd, data.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(size - offset)));
+    const std::string_view slice =
+        data.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(size - offset));
+    auto sent = timeout.count() <= 0 ? dojio::effio::send(fd, slice, MSG_NOSIGNAL) // C API boundary
+                                     : io_with_timeout(dojio::send(fd, slice, MSG_NOSIGNAL), timeout);
     if (!sent.has_value()) {
       return tl::unexpected(sent.error());
     }
@@ -102,27 +139,9 @@ inline dojio::Result<void> send_all_raw(dojio::FileDescriptor fd, std::string_vi
   return {};
 }
 
-/// Sends the whole view on fd, optionally bounding each socket operation.
-inline dojio::Result<void> send_all(dojio::FileDescriptor fd, std::string_view data,
-                                    std::chrono::milliseconds timeout = std::chrono::milliseconds{0}) {
-  if (timeout.count() <= 0) {
-    return send_all_raw(fd, data);
-  }
-  std::uint64_t offset = 0;
-  const std::uint64_t size = static_cast<std::uint64_t>(data.size());
-  while (offset < size) {
-    auto sent = io_with_timeout(
-        dojio::send(fd, data.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(size - offset))),
-        timeout);
-    if (!sent.has_value()) {
-      return tl::unexpected(sent.error());
-    }
-    if (sent->size == 0) {
-      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EPIPE}});
-    }
-    offset += sent->size;
-  }
-  return {};
+/// Sends the whole view on fd, looping on short writes with no timeout.
+inline dojio::Result<void> send_all_raw(dojio::FileDescriptor fd, std::string_view data) {
+  return send_all(fd, data, std::chrono::milliseconds{0});
 }
 
 /// Closes fd on the current fiber (suspends until the close completes). If the
@@ -141,13 +160,13 @@ inline void close_fd(dojio::FileDescriptor fd) {
 }
 
 /// Best-effort close used only from destructors: closes through effio when a
-/// scheduler is active on this thread, otherwise falls back to POSIX close(2)
-/// (a socket close never blocks).
+/// non-cancelled scheduler fiber is active on this thread, otherwise falls back
+/// to POSIX close(2) (a socket close never blocks).
 inline void close_fd_safe(dojio::FileDescriptor fd) {
   if (!fd) {
     return;
   }
-  if (dojio::effio::detail::current_scheduler() != nullptr) {
+  if (dojio::effio::detail::current_scheduler() != nullptr && !dojio::effio::check_cancelled()) {
     static_cast<void>(dojio::effio::close(fd));
   } else {
     ::close(fd.value());
@@ -157,6 +176,11 @@ inline void close_fd_safe(dojio::FileDescriptor fd) {
 /// True when an ErrorCode is the Cancelled tag.
 [[nodiscard]] inline bool is_cancelled(const dojio::ErrorCode& error) noexcept {
   return std::holds_alternative<dojio::Cancelled>(error);
+}
+
+/// True when an ErrorCode is an I/O timeout (-ETIMEDOUT).
+[[nodiscard]] inline bool is_io_timeout(const dojio::ErrorCode& error) noexcept {
+  return std::holds_alternative<dojio::IoError>(error) && std::get<dojio::IoError>(error).value == -ETIMEDOUT;
 }
 
 } // namespace kiwaii::detail

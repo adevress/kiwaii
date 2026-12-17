@@ -15,8 +15,8 @@ namespace {
 } // namespace
 
 void append_html_escaped(std::pmr::string& out, std::string_view text) {
-  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(text.size()); i += 1) {
-    switch (text[static_cast<std::uint64_t>(i)]) {
+  for (const char c : text) {
+    switch (c) {
     case '&':
       out += "&amp;";
       break;
@@ -33,7 +33,7 @@ void append_html_escaped(std::pmr::string& out, std::string_view text) {
       out += "&#39;";
       break;
     default:
-      out += text[static_cast<std::uint64_t>(i)];
+      out += c;
       break;
     }
   }
@@ -48,14 +48,14 @@ std::pmr::string html_escape(std::string_view text, std::pmr::memory_resource* r
 
 void append_percent_encoded(std::pmr::string& out, std::string_view text) {
   static constexpr std::string_view hex = "0123456789ABCDEF";
-  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(text.size()); i += 1) {
-    const auto value = static_cast<std::uint32_t>(static_cast<unsigned char>(text[static_cast<std::uint64_t>(i)]));
+  for (const char c : text) {
+    const auto value = static_cast<std::uint32_t>(static_cast<unsigned char>(c));
     if (is_url_unreserved(value)) {
-      out += static_cast<char>(value);
+      out += c;
     } else {
       out += '%';
-      out += hex[static_cast<std::uint64_t>(value >> 4)];
-      out += hex[static_cast<std::uint64_t>(value & 0x0FU)];
+      out += hex[static_cast<std::size_t>(value >> 4)];
+      out += hex[static_cast<std::size_t>(value & 0x0FU)];
     }
   }
 }

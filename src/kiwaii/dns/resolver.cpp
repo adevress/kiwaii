@@ -14,7 +14,8 @@
 #include <dojio/dojio.hpp>
 
 #include <kiwaii/dns/name.hpp>
-#include <kiwaii/dns/resolv_conf.hpp>
+
+#include "dns_internal.hpp"
 
 namespace kiwaii::dns {
 
@@ -49,7 +50,7 @@ struct CacheEntry {
 } // namespace
 
 struct Resolver::Impl {
-  explicit Impl(ResolverOptions opts) : options(std::move(opts)) {}
+  Impl(ResolverOptions opts, Client dns_client) : options(std::move(opts)), client(std::move(dns_client)) {}
 
   [[nodiscard]] std::optional<std::vector<ResourceRecord>> lookup(const std::string& name, RecordType type) {
     const CacheKey key{name, type};
@@ -70,17 +71,13 @@ struct Resolver::Impl {
     }
     std::uint32_t ttl = records.front().ttl;
     for (const auto& record : records) {
-      if (record.ttl < ttl) {
-        ttl = record.ttl;
-      }
+      ttl = std::min(ttl, record.ttl);
     }
     if (ttl == 0) {
       return; // do not retain an answer past its authoritative lifetime
     }
     const auto max_seconds = static_cast<std::uint64_t>(options.max_ttl.count());
-    if (static_cast<std::uint64_t>(ttl) > max_seconds) {
-      ttl = static_cast<std::uint32_t>(max_seconds);
-    }
+    ttl = static_cast<std::uint32_t>(std::min<std::uint64_t>(ttl, max_seconds));
     evict_if_full();
     const CacheKey key{name, type};
     cache.insert_or_assign(key, CacheEntry{records, std::chrono::steady_clock::now() + std::chrono::seconds{ttl}});
@@ -91,27 +88,17 @@ struct Resolver::Impl {
       return;
     }
     const auto now = std::chrono::steady_clock::now();
-    for (auto it = cache.begin(); it != cache.end();) {
-      if (it->second.expiry <= now) {
-        it = cache.erase(it);
-      } else {
-        ++it;
-      }
-    }
+    std::erase_if(cache, [now](const auto& item) { return item.second.expiry <= now; });
     if (cache.size() < options.max_entries) {
       return;
     }
-    auto victim = cache.begin();
-    for (auto it = cache.begin(); it != cache.end(); ++it) {
-      if (it->second.expiry < victim->second.expiry) {
-        victim = it;
-      }
-    }
+    const auto victim = std::min_element(
+        cache.begin(), cache.end(), [](const auto& a, const auto& b) { return a.second.expiry < b.second.expiry; });
     cache.erase(victim);
   }
 
   ResolverOptions options;
-  std::unique_ptr<Client> client;
+  Client client;
   std::unordered_map<CacheKey, CacheEntry, CacheKeyHash> cache;
 };
 
@@ -121,28 +108,8 @@ Resolver& Resolver::operator=(Resolver&& other) noexcept = default;
 Resolver::~Resolver() = default;
 
 dojio::Result<Resolver> Resolver::create(ResolverOptions options) {
-  if (options.client.nameservers.empty()) {
-    auto conf = load_resolv_conf();
-    if (!conf.has_value()) {
-      return tl::unexpected(conf.error());
-    }
-    for (const auto& nameserver : conf->nameservers) {
-      if (auto ipv4 = dojio::Ipv4Endpoint::parse(nameserver.address, nameserver.port); ipv4.has_value()) {
-        options.client.nameservers.emplace_back(*ipv4);
-        continue;
-      }
-      if (auto ipv6 = dojio::Ipv6Endpoint::parse(nameserver.address, nameserver.port); ipv6.has_value()) {
-        options.client.nameservers.emplace_back(*ipv6);
-      }
-    }
-    if (options.search.empty()) {
-      options.search = conf->search;
-    }
-    options.client.timeout = std::chrono::milliseconds{conf->timeout_ms};
-    options.client.attempts = conf->attempts;
-  }
-  if (options.client.nameservers.empty()) {
-    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOTSUP}});
+  if (auto hydrated = detail::hydrate_from_resolv_conf(options.client, &options.search); !hydrated.has_value()) {
+    return tl::unexpected(hydrated.error());
   }
   for (const auto& domain : options.search) {
     if (!is_valid_name(normalize_name(domain))) {
@@ -153,9 +120,7 @@ dojio::Result<Resolver> Resolver::create(ResolverOptions options) {
   if (!client.has_value()) {
     return tl::unexpected(client.error());
   }
-  auto impl = std::make_unique<Impl>(std::move(options));
-  impl->client = std::make_unique<Client>(std::move(*client));
-  return Resolver{std::move(impl)};
+  return Resolver{std::make_unique<Impl>(std::move(options), std::move(*client))};
 }
 
 bool Resolver::valid() const noexcept { return static_cast<bool>(impl_); }
@@ -166,7 +131,7 @@ const ResolverOptions& Resolver::options() const noexcept {
 }
 
 dojio::Result<std::vector<ResourceRecord>> Resolver::resolve(std::string_view name, RecordType type) {
-  if (!impl_ || !impl_->client) {
+  if (!impl_) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
   }
   const std::string normalized = normalize_name(name);
@@ -185,9 +150,7 @@ dojio::Result<std::vector<ResourceRecord>> Resolver::resolve(std::string_view na
       candidates.push_back(normalized);
     }
     for (const auto& domain : impl_->options.search) {
-      if (!domain.empty()) {
-        candidates.push_back(normalized + "." + domain);
-      }
+      candidates.push_back(normalized + "." + domain);
     }
     if (!absolute_first) {
       candidates.push_back(normalized);
@@ -202,7 +165,7 @@ dojio::Result<std::vector<ResourceRecord>> Resolver::resolve(std::string_view na
 
   for (std::uint64_t index = 0; index < static_cast<std::uint64_t>(candidates.size()); index += 1) {
     const std::string& candidate = candidates[static_cast<std::size_t>(index)];
-    auto message = impl_->client->query(candidate, type);
+    auto message = impl_->client.query(candidate, type);
     if (!message.has_value()) {
       if (dojio::effio::check_cancelled()) {
         return tl::unexpected(dojio::ErrorCode{dojio::Cancelled{}});

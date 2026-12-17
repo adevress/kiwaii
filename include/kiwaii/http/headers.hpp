@@ -14,7 +14,6 @@
 /// header allocations to its own arena.
 
 #include <cstdint>
-#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <string>

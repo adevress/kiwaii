@@ -3,7 +3,6 @@
 /// Multipart message bodies (RFC 2046 section 5.1, RFC 7578): parsing of
 /// multipart/form-data request bodies and serialization of upload bodies.
 
-#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>

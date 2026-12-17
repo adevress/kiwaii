@@ -32,7 +32,6 @@
 #include <utility>
 
 #include <dojio/dojio_memory.hpp>
-#include <dojio/fd.hpp>
 #include <dojio/result.hpp>
 #include <dojio/socket.hpp>
 
@@ -126,12 +125,6 @@ struct TlsServerOptions : ServerOptions {
   std::string cert_file;
   /// Path to the matching PEM private key file.
   std::string key_file;
-  /// In-memory PEM certificate (or full chain), used when cert_file is empty.
-  std::string cert_pem;
-  /// In-memory PEM private key, used when key_file is empty.
-  std::string key_pem;
-  /// Optional PEM CA file for verifying client certificates (mTLS).
-  std::string client_ca_file;
   /// Optional OpenSSL TLS 1.3 cipher suites list.
   std::string cipher_suites;
   /// Minimum TLS protocol version accepted by the server (default: TLS 1.3).
@@ -140,8 +133,6 @@ struct TlsServerOptions : ServerOptions {
   tls::ProtocolVersion max_version = tls::ProtocolVersion::Tls1_3;
   /// Total time allowed for the TLS handshake to complete; 0 disables it.
   std::chrono::milliseconds handshake_timeout{10000};
-  /// Require and verify a client certificate against client_ca_file.
-  bool require_client_cert = false;
 };
 
 namespace detail {
