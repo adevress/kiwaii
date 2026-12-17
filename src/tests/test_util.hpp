@@ -12,6 +12,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -22,11 +23,31 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 #include <dojio/dojio.hpp>
 #include <kiwaii/kiwaii.hpp>
 
 namespace kiwaii::test {
+
+/// ASCII-only lowercase used when inspecting case-insensitive HTTP fields.
+inline std::string lower(std::string_view text) {
+  std::string out{text};
+  for (auto& c : out) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c + ('a' - 'A'));
+    }
+  }
+  return out;
+}
+
+inline std::vector<std::byte> bytes_of(std::string_view text) {
+  std::vector<std::byte> out(text.size());
+  for (std::size_t i = 0; i < text.size(); i += 1) {
+    out[i] = static_cast<std::byte>(static_cast<unsigned char>(text[i]));
+  }
+  return out;
+}
 
 inline kiwaii::http::ServerResponseBuilder text_response(kiwaii::http::Status status, std::string_view body,
                                                          std::string_view content_type = "text/plain; charset=utf-8") {
@@ -164,12 +185,7 @@ struct RawConn {
     const auto head_end = out.find("\r\n\r\n");
     const std::string head = out.substr(0, head_end);
     // lowercased head for header search
-    std::string lower_head = head;
-    for (auto& c : lower_head) {
-      if (c >= 'A' && c <= 'Z') {
-        c = static_cast<char>(c + ('a' - 'A'));
-      }
-    }
+    std::string lower_head = lower(head);
     const auto cl_pos = lower_head.find("content-length:");
     const bool chunked =
         lower_head.find("transfer-encoding:") != std::string::npos && lower_head.find("chunked") != std::string::npos;
@@ -182,14 +198,12 @@ struct RawConn {
       return out;
     }
     if (cl_pos != std::string::npos) {
-      const auto eol = lower_head.find("\r\n", cl_pos);
       const std::uint64_t cl = std::strtoull(lower_head.c_str() + cl_pos + 15, nullptr, 10); // C API boundary
       while (out.size() < head_end + 4 + cl) {
         if (!more()) {
           return out;
         }
       }
-      (void)eol;
       return out;
     }
     // no framing: read until close
@@ -379,12 +393,7 @@ struct RawRequestReader {
         }
         continue;
       }
-      std::string lower_head = pending.substr(0, head_end);
-      for (auto& c : lower_head) {
-        if (c >= 'A' && c <= 'Z') {
-          c = static_cast<char>(c + ('a' - 'A'));
-        }
-      }
+      std::string lower_head = lower(pending.substr(0, head_end));
       const auto cl_pos = lower_head.find("content-length:");
       std::uint64_t cl = 0;
       if (cl_pos != std::string::npos) {

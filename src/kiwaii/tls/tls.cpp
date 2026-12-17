@@ -135,7 +135,9 @@ tl::expected<dojio::SharedValue<Context>, std::string> Context::create(std::stri
   impl->flags.set(Impl::k_is_server, false);
   // modern protocol floor
   SSL_CTX_set_min_proto_version(impl->ctx, TLS1_2_VERSION); // C API boundary
-  SSL_CTX_set_options(impl->ctx, SSL_OP_NO_COMPRESSION);    // C API boundary
+  // no renegotiation: TLS 1.3 does not renegotiate and a TLS 1.2 fallback must
+  // not let a peer trigger renegotiation (RFC 9110 / CVE-2011-1473 class)
+  SSL_CTX_set_options(impl->ctx, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION); // C API boundary
   if (!verify_peer) {
     // accept any peer certificate, self-signed included (curl -k / --insecure)
     SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_NONE, nullptr); // C API boundary
@@ -179,7 +181,7 @@ tl::expected<dojio::SharedValue<Context>, std::string> Context::create_server(co
     return tl::unexpected(std::string{"failed to set TLS protocol version bounds: "} + drain_error_queue());
   }
   SSL_CTX_set_options(impl->ctx,
-                      SSL_OP_NO_COMPRESSION | SSL_OP_SINGLE_DH_USE | SSL_OP_SINGLE_ECDH_USE |
+                      SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION | SSL_OP_SINGLE_DH_USE | SSL_OP_SINGLE_ECDH_USE |
                           SSL_OP_CIPHER_SERVER_PREFERENCE); // C API boundary
 
   if (!config.cipher_suites.empty()) {

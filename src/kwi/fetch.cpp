@@ -142,8 +142,63 @@ private:
   bool finished_ = false;
 };
 
+/// Removes "." and ".." segments from an absolute path (RFC 3986 section 5.2.4).
+std::string remove_dot_segments(std::string_view input) {
+  std::string output;
+  while (!input.empty()) {
+    if (input.starts_with("../")) {
+      input.remove_prefix(3);
+    } else if (input.starts_with("./")) {
+      input.remove_prefix(2);
+    } else if (input.starts_with("/./")) {
+      input.remove_prefix(2);
+    } else if (input == "/.") {
+      input = "/";
+    } else if (input.starts_with("/../")) {
+      input.remove_prefix(4);
+      const auto slash = output.rfind('/');
+      if (slash == std::string::npos) {
+        output.clear();
+      } else {
+        output.erase(slash);
+      }
+    } else if (input == "/..") {
+      input = "/";
+      const auto slash = output.rfind('/');
+      if (slash == std::string::npos) {
+        output.clear();
+      } else {
+        output.erase(slash);
+      }
+    } else if (input == "." || input == "..") {
+      input = {};
+    } else {
+      const auto next = input.find('/', 1);
+      const std::string_view segment = next == std::string_view::npos ? input : input.substr(0, next);
+      output.append(segment.data(), segment.size());
+      input.remove_prefix(segment.size());
+    }
+  }
+  return output;
+}
+
+/// True when a and b share scheme, host and port (same origin).
+bool same_origin(const http::Url& a, const http::Url& b) {
+  return a.scheme == b.scheme && a.host == b.host && a.port == b.port;
+}
+
+/// Resolves a Location header value against the current URL (RFC 3986 section
+/// 5.2): absolute, network-path ("//host"), root-relative, query-only and
+/// relative references are all supported, and dot segments are removed.
 std::optional<http::Url> resolve_location(const http::Url& current, std::string_view location,
                                           std::pmr::memory_resource* resource) {
+  if (location.empty()) {
+    return std::nullopt;
+  }
+  const auto hash = location.find('#');
+  if (hash != std::string_view::npos) {
+    location = location.substr(0, hash);
+  }
   if (location.starts_with("http://") || location.starts_with("https://")) {
     auto parsed = http::parse_url(location, resource);
     if (parsed.has_value()) {
@@ -151,15 +206,77 @@ std::optional<http::Url> resolve_location(const http::Url& current, std::string_
     }
     return std::nullopt;
   }
-  if (!location.empty() && location.front() == '/') {
-    http::Url url{resource};
-    url.scheme = current.scheme;
-    url.host = current.host;
-    url.port = current.port;
-    url.target.assign(location.data(), location.size());
-    return url;
+  if (location.starts_with("//")) {
+    std::string absolute{std::string_view{current.scheme}};
+    absolute += ':';
+    absolute.append(location.data(), location.size());
+    auto parsed = http::parse_url(absolute, resource);
+    if (parsed.has_value()) {
+      return *parsed;
+    }
+    return std::nullopt;
   }
-  return std::nullopt;
+  const auto question = location.find('?');
+  const std::string_view location_path = question == std::string_view::npos ? location : location.substr(0, question);
+  const std::string_view location_query =
+      question == std::string_view::npos ? std::string_view{} : location.substr(question + 1);
+  const auto current_question = std::string_view{current.target}.find('?');
+  const std::string_view current_path = current_question == std::string_view::npos
+                                            ? std::string_view{current.target}
+                                            : std::string_view{current.target}.substr(0, current_question);
+  std::string target;
+  if (location_path.empty()) {
+    // query-only reference: keep the current path, replace the query
+    target.assign(current_path.data(), current_path.size());
+    target += '?';
+    target.append(location_query.data(), location_query.size());
+  } else if (location_path.front() == '/') {
+    target = remove_dot_segments(location_path);
+    if (question != std::string_view::npos) {
+      target += '?';
+      target.append(location_query.data(), location_query.size());
+    }
+  } else {
+    // relative reference: merge with the current path's directory
+    const auto last_slash = current_path.rfind('/');
+    std::string merged;
+    if (last_slash != std::string_view::npos) {
+      merged.append(current_path.data(), last_slash + 1);
+    } else {
+      merged += '/';
+    }
+    merged.append(location_path.data(), location_path.size());
+    target = remove_dot_segments(merged);
+    if (question != std::string_view::npos) {
+      target += '?';
+      target.append(location_query.data(), location_query.size());
+    }
+  }
+  if (target.empty()) {
+    target = "/";
+  }
+  // the target is concatenated verbatim into the request line: reject control
+  // bytes so a malicious Location cannot inject another header or request line
+  for (const char c : target) {
+    const auto u = static_cast<unsigned char>(c);
+    if (u <= 0x20 || u == 0x7F) {
+      return std::nullopt;
+    }
+  }
+  http::Url url{resource};
+  url.scheme = current.scheme;
+  url.host = current.host;
+  url.port = current.port;
+  url.target.assign(target.data(), target.size());
+  return url;
+}
+
+/// True for headers that authenticate the caller and must not be forwarded to a
+/// different origin on a redirect.
+bool is_sensitive_header(std::string_view name) {
+  return http::header_name_equals(name, http::header_names::authorization) ||
+         http::header_name_equals(name, http::header_names::proxy_authorization) ||
+         http::header_name_equals(name, http::header_names::cookie);
 }
 
 } // namespace
@@ -254,6 +371,7 @@ int run_fetch(int argc, char** argv) {
         failed = true;
         continue;
       }
+      const http::Url initial_origin = *parsed;
       http::Url current = std::move(*parsed);
       std::uint32_t redirect_count = 0;
       for (;;) {
@@ -278,10 +396,14 @@ int run_fetch(int argc, char** argv) {
         if (fetch_options.has_body()) {
           request.headers.set(http::header_names::content_type, "application/x-www-form-urlencoded");
         }
+        const bool same_origin_as_initial = same_origin(current, initial_origin);
         for (const auto& header : fetch_options.headers) {
           std::string name;
           std::string value;
           if (parse_header_argument(header, name, value)) {
+            if (!same_origin_as_initial && is_sensitive_header(name)) {
+              continue; // do not forward credentials to a different origin
+            }
             request.headers.set(name, value);
           } else if (!fetch_options.silent()) {
             fmt::print(stderr, "kwi: ignoring malformed header '{}'\n", header);

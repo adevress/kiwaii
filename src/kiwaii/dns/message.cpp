@@ -195,8 +195,8 @@ std::string_view to_string(ResponseCode rcode) {
   return "RCODE?";
 }
 
-std::vector<std::uint8_t> build_query(std::uint16_t id, std::string_view name, RecordType type, RecordClass klass,
-                                      bool recursion_desired) {
+dojio::Result<std::vector<std::uint8_t>> build_query(std::uint16_t id, std::string_view name, RecordType type,
+                                                     RecordClass klass, bool recursion_desired) {
   std::vector<std::uint8_t> out;
   out.reserve(512);
   append_u16(out, id);
@@ -206,11 +206,10 @@ std::vector<std::uint8_t> build_query(std::uint16_t id, std::string_view name, R
   append_u16(out, 0);                                   // NSCOUNT
   append_u16(out, 0);                                   // ARCOUNT
   auto wire_name = encode_name(name);
-  if (wire_name.has_value()) {
-    out.insert(out.end(), wire_name->begin(), wire_name->end());
-  } else {
-    out.push_back(0); // malformed name: query the root rather than fail here
+  if (!wire_name.has_value()) {
+    return tl::unexpected(dojio::IoError{-EINVAL});
   }
+  out.insert(out.end(), wire_name->begin(), wire_name->end());
   append_u16(out, static_cast<std::uint16_t>(type));
   append_u16(out, static_cast<std::uint16_t>(klass));
   return out;

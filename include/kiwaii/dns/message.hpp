@@ -133,9 +133,13 @@ struct Message {
   void set_recursion_available(bool value) noexcept { flags.set(k_recursion_available, value); }
 };
 
-/// Builds a standard recursive query for one name and record type.
-[[nodiscard]] std::vector<std::uint8_t> build_query(std::uint16_t id, std::string_view name, RecordType type,
-                                                    RecordClass klass = RecordClass::In, bool recursion_desired = true);
+/// Builds a standard recursive query for one name and record type. The name is
+/// encoded as given (its letter case is preserved, which lets the caller apply
+/// RFC 5452 0x20 capitalization). Fails with IoError{-EINVAL} when name is not
+/// a valid domain name; a malformed name is never silently replaced by another.
+[[nodiscard]] dojio::Result<std::vector<std::uint8_t>> build_query(std::uint16_t id, std::string_view name,
+                                                                   RecordType type, RecordClass klass = RecordClass::In,
+                                                                   bool recursion_desired = true);
 
 /// Parses a complete DNS message. Fails with IoError{-EBADMSG} on malformed input.
 [[nodiscard]] dojio::Result<Message> parse_message(std::span<const std::uint8_t> data);

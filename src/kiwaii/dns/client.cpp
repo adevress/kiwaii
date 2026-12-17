@@ -1,5 +1,6 @@
 #include <kiwaii/dns/client.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -23,8 +24,11 @@ namespace kiwaii::dns {
 
 namespace {
 
-/// True when the response echoes the exact question that was asked.
-[[nodiscard]] bool question_matches(const Message& message, std::uint16_t id, std::string_view normalized_name,
+/// True when the response echoes the exact question that was asked. The name
+/// comparison is case-sensitive: the query name carries randomized
+/// capitalization (RFC 5452 section 9.2), so a spoofer that has not seen the
+/// query cannot reproduce it.
+[[nodiscard]] bool question_matches(const Message& message, std::uint16_t id, std::string_view expected_name,
                                     RecordType type, RecordClass klass) {
   if (!message.is_response() || message.id != id || message.questions.size() != 1) {
     return false;
@@ -33,24 +37,28 @@ namespace {
   if (question.type != type || question.klass != klass) {
     return false;
   }
-  return normalize_name(question.name) == normalized_name;
+  return question.name == expected_name;
 }
 
-/// Reads exactly out.size() bytes from fd, looping on short reads.
+/// Reads exactly out.size() bytes from fd, looping on short reads. One buffer
+/// is allocated for the whole read and reused across iterations (a resolver
+/// sending one byte at a time must not cause a fresh allocation per byte).
 [[nodiscard]] dojio::Result<void> recv_exact(dojio::FileDescriptor fd, std::span<std::uint8_t> out) {
   std::uint64_t offset = 0;
   const std::uint64_t n = static_cast<std::uint64_t>(out.size());
+  std::vector<std::uint8_t> work(static_cast<std::size_t>(n), 0);
   while (offset < n) {
-    std::vector<std::uint8_t> chunk(static_cast<std::size_t>(n - offset), 0);
-    auto received = dojio::effio::recv(fd, std::move(chunk));
+    auto received = dojio::effio::recv(fd, std::move(work));
     if (!received.has_value()) {
       return tl::unexpected(received.error());
     }
+    work = std::move(received->buffer);
     if (received->size == 0) {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ECONNRESET}});
     }
-    std::memcpy(out.data() + offset, received->buffer.data(), static_cast<std::size_t>(received->size));
-    offset += received->size;
+    const std::uint64_t count = std::min<std::uint64_t>(received->size, n - offset);
+    std::memcpy(out.data() + offset, work.data(), static_cast<std::size_t>(count));
+    offset += count;
   }
   return {};
 }
@@ -66,20 +74,45 @@ struct Client::Impl {
     }
   }
 
-  [[nodiscard]] std::uint16_t next_id() noexcept {
-    // xorshift64* keeps the query id unpredictable enough when combined with the
-    // ephemeral UDP source port, while avoiding any syscall on the query path.
+  [[nodiscard]] std::uint64_t next_random() noexcept {
+    // xorshift64* keeps the query id, case bits and ephemeral port unpredictable
+    // enough while avoiding any syscall on the query path.
     rng_state ^= rng_state >> 12U;
     rng_state ^= rng_state << 25U;
     rng_state ^= rng_state >> 27U;
-    const std::uint64_t value = rng_state * 0x2545F4914F6CDD1DULL;
-    return static_cast<std::uint16_t>((value >> 48U) & 0xFFFFU);
+    return rng_state * 0x2545F4914F6CDD1DULL;
+  }
+
+  [[nodiscard]] std::uint16_t next_id() noexcept {
+    return static_cast<std::uint16_t>((next_random() >> 48U) & 0xFFFFU);
+  }
+
+  /// Applies RFC 5452 section 9.2 ("0x20") case randomization: each ASCII
+  /// letter of the (already lowercased) name is uppercased from fresh random
+  /// bits, so the exact wire spelling of the query name is secret entropy.
+  [[nodiscard]] std::string randomize_query_name(std::string_view normalized) {
+    std::string out{normalized};
+    std::uint64_t bits = next_random();
+    std::uint32_t available = 64;
+    for (char& c : out) {
+      if (c >= 'a' && c <= 'z') {
+        if (available == 0) {
+          bits = next_random();
+          available = 64;
+        }
+        if ((bits & 1U) != 0U) {
+          c = static_cast<char>(c - ('a' - 'A'));
+        }
+        bits >>= 1U;
+        available -= 1;
+      }
+    }
+    return out;
   }
 
   [[nodiscard]] dojio::Result<Message> udp_attempt(const dojio::IpEndpoint& server,
                                                    const std::vector<std::uint8_t>& wire, std::uint16_t id,
-                                                   std::string_view normalized_name, RecordType type,
-                                                   RecordClass klass) {
+                                                   std::string_view expected_name, RecordType type, RecordClass klass) {
     auto sock = kiwaii::detail::create_socket_for(server, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp);
     if (!sock.has_value()) {
       return tl::unexpected(sock.error());
@@ -108,7 +141,7 @@ struct Client::Impl {
       if (!message.has_value()) {
         return tl::unexpected(message.error());
       }
-      if (!question_matches(*message, id, normalized_name, type, klass)) {
+      if (!question_matches(*message, id, expected_name, type, klass)) {
         return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EBADMSG}});
       }
       return message;
@@ -119,8 +152,7 @@ struct Client::Impl {
 
   [[nodiscard]] dojio::Result<Message> tcp_attempt(const dojio::IpEndpoint& server,
                                                    const std::vector<std::uint8_t>& wire, std::uint16_t id,
-                                                   std::string_view normalized_name, RecordType type,
-                                                   RecordClass klass) {
+                                                   std::string_view expected_name, RecordType type, RecordClass klass) {
     auto sock = kiwaii::detail::create_socket_for(server, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp);
     if (!sock.has_value()) {
       return tl::unexpected(sock.error());
@@ -160,7 +192,7 @@ struct Client::Impl {
       if (!message.has_value()) {
         return tl::unexpected(message.error());
       }
-      if (!question_matches(*message, id, normalized_name, type, klass)) {
+      if (!question_matches(*message, id, expected_name, type, klass)) {
         return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EBADMSG}});
       }
       return message;
@@ -205,11 +237,17 @@ dojio::Result<Message> Client::query(std::string_view name, RecordType type, Rec
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
   }
   const std::uint16_t id = impl_->next_id();
-  const std::vector<std::uint8_t> wire = build_query(id, normalized, type, klass, impl_->options.recursion_desired);
+  const std::string query_name =
+      impl_->options.case_randomization ? impl_->randomize_query_name(normalized) : normalized;
+  auto wire_result = build_query(id, query_name, type, klass, impl_->options.recursion_desired);
+  if (!wire_result.has_value()) {
+    return tl::unexpected(wire_result.error());
+  }
+  const std::vector<std::uint8_t>& wire = *wire_result;
   dojio::ErrorCode last_error{dojio::IoError{-ETIMEDOUT}};
   for (const auto& server : impl_->options.nameservers) {
     for (std::uint32_t attempt = 0; attempt < impl_->options.attempts; attempt += 1) {
-      auto udp = impl_->udp_attempt(server, wire, id, normalized, type, klass);
+      auto udp = impl_->udp_attempt(server, wire, id, query_name, type, klass);
       if (!udp.has_value()) {
         if (kiwaii::detail::is_cancelled(udp.error()) || dojio::effio::check_cancelled()) {
           return tl::unexpected(dojio::ErrorCode{dojio::Cancelled{}});
@@ -220,7 +258,7 @@ dojio::Result<Message> Client::query(std::string_view name, RecordType type, Rec
       if (!udp->truncated()) {
         return udp;
       }
-      auto tcp = impl_->tcp_attempt(server, wire, id, normalized, type, klass);
+      auto tcp = impl_->tcp_attempt(server, wire, id, query_name, type, klass);
       if (tcp.has_value()) {
         return tcp;
       }

@@ -22,6 +22,11 @@
 
 namespace kiwaii::http {
 
+/// Maximum number of header fields accepted in one header section (a head with
+/// more fields fails with HeaderTooLarge). Bounds the per-field scans of the
+/// framing logic against CPU amplification with thousands of tiny fields.
+inline constexpr std::uint64_t max_header_fields = 128;
+
 /// Why parsing failed. status_for_error maps each value to the HTTP status a
 /// server must answer with (RFC 9112 sections 2.3, 6, 15).
 enum class ParseError : std::uint8_t {

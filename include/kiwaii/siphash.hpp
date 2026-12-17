@@ -108,7 +108,10 @@ struct SipHashKey {
   std::uint64_t low = 0;
   std::uint64_t high = 0;
 
-  /// Generates a fresh 128-bit random key from std::random_device.
+  /// Generates a fresh 128-bit random key from std::random_device. On Linux
+  /// std::random_device draws from getrandom(2), so the key is unpredictable;
+  /// a platform whose std::random_device is deterministic must supply its own
+  /// key instead of relying on this factory.
   [[nodiscard]] static SipHashKey random() {
     std::random_device rd;
     const auto next_word = [&rd]() -> std::uint64_t {

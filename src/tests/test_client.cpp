@@ -17,6 +17,8 @@
 #include "test_util.hpp"
 
 namespace http = kiwaii::http;
+using kiwaii::test::bytes_of;
+using kiwaii::test::lower;
 using kiwaii::test::RawConn;
 using kiwaii::test::RawRequestReader;
 using kiwaii::test::RawServer;
@@ -32,24 +34,6 @@ http::Url loopback_url(std::uint16_t port, std::string target) {
   url.port = port;
   url.target = std::move(target);
   return url;
-}
-
-std::string lower(std::string_view s) {
-  std::string out{s};
-  for (auto& c : out) {
-    if (c >= 'A' && c <= 'Z') {
-      c = static_cast<char>(c + ('a' - 'A'));
-    }
-  }
-  return out;
-}
-
-std::vector<std::byte> bytes_of(std::string_view text) {
-  std::vector<std::byte> out(text.size());
-  for (std::size_t i = 0; i < text.size(); i += 1) {
-    out[i] = static_cast<std::byte>(static_cast<unsigned char>(text[i]));
-  }
-  return out;
 }
 
 class RequestChunkSource final : public http::BodySource {

@@ -72,6 +72,9 @@ struct HttpServer::Impl {
   std::unique_ptr<dojio::effio::Promise<void>> stop_signal;
   std::uint32_t active_connections = 0;
 
+  /// Cached Date header value. The cache is deliberately unsynchronized: it is
+  /// only mutated from connection fibers, which the documented single
+  /// scheduler-thread contract of HttpServer puts on one thread.
   [[nodiscard]] std::string_view current_date() {
     const std::time_t now = std::time(nullptr);
     if (now != date_time || date_cache.empty()) {

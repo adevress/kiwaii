@@ -297,7 +297,10 @@ inline constexpr std::string_view service_worker_allowed = "Service-Worker-Allow
 /// matching value and get_all() every one of them.
 ///
 /// create() rejects a field that is malformed or carries a forbidden character
-/// (CR, LF, NUL or any non field-value byte: header injection).
+/// (CR, LF, NUL or any non field-value byte: header injection). A field name or
+/// value has no separate per-field length cap: its length is bounded by the
+/// header section size limit the caller enforces (max_header_size in the
+/// parser) and by the per-section field count cap (max_header_fields).
 class HeadersReader {
 public:
   /// One parsed field: the owned name and value.

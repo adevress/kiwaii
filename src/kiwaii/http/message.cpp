@@ -32,110 +32,30 @@ void append_body_end(std::string& out, bool chunked) {
   }
 }
 
+/// Single source of truth for the closed Method enum's wire tokens, in enum
+/// declaration order.
+constexpr std::array<std::string_view, 19> k_method_names{
+    "GET",       "HEAD",  "POST", "PUT",  "DELETE", "CONNECT", "OPTIONS", "TRACE",      "PATCH",  "PROPFIND",
+    "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK",   "UNLOCK",  "ACL",     "MKCALENDAR", "SEARCH",
+};
+static_assert(static_cast<std::size_t>(Method::Search) + 1 == k_method_names.size());
+
 } // namespace
 
 std::string_view to_string(Method method) {
-  switch (method) {
-  case Method::Get:
-    return "GET";
-  case Method::Head:
-    return "HEAD";
-  case Method::Post:
-    return "POST";
-  case Method::Put:
-    return "PUT";
-  case Method::Delete:
-    return "DELETE";
-  case Method::Connect:
-    return "CONNECT";
-  case Method::Options:
-    return "OPTIONS";
-  case Method::Trace:
-    return "TRACE";
-  case Method::Patch:
-    return "PATCH";
-  case Method::Propfind:
-    return "PROPFIND";
-  case Method::Proppatch:
-    return "PROPPATCH";
-  case Method::Mkcol:
-    return "MKCOL";
-  case Method::Copy:
-    return "COPY";
-  case Method::Move:
-    return "MOVE";
-  case Method::Lock:
-    return "LOCK";
-  case Method::Unlock:
-    return "UNLOCK";
-  case Method::Acl:
-    return "ACL";
-  case Method::Mkcalendar:
-    return "MKCALENDAR";
-  case Method::Search:
-    return "SEARCH";
+  const auto index = static_cast<std::uint8_t>(method);
+  if (static_cast<std::size_t>(index) >= k_method_names.size()) {
+    return "UNKNOWN";
   }
-  return "UNKNOWN"; // unreachable: Method is a closed enum
+  return k_method_names[static_cast<std::size_t>(index)];
 }
 
 std::optional<Method> parse_method(std::string_view token) {
   // HTTP methods are case-sensitive (RFC 9110 section 9.1)
-  if (token == "GET") {
-    return Method::Get;
-  }
-  if (token == "HEAD") {
-    return Method::Head;
-  }
-  if (token == "POST") {
-    return Method::Post;
-  }
-  if (token == "PUT") {
-    return Method::Put;
-  }
-  if (token == "DELETE") {
-    return Method::Delete;
-  }
-  if (token == "CONNECT") {
-    return Method::Connect;
-  }
-  if (token == "OPTIONS") {
-    return Method::Options;
-  }
-  if (token == "TRACE") {
-    return Method::Trace;
-  }
-  if (token == "PATCH") {
-    return Method::Patch;
-  }
-  if (token == "PROPFIND") {
-    return Method::Propfind;
-  }
-  if (token == "PROPPATCH") {
-    return Method::Proppatch;
-  }
-  if (token == "MKCOL") {
-    return Method::Mkcol;
-  }
-  if (token == "COPY") {
-    return Method::Copy;
-  }
-  if (token == "MOVE") {
-    return Method::Move;
-  }
-  if (token == "LOCK") {
-    return Method::Lock;
-  }
-  if (token == "UNLOCK") {
-    return Method::Unlock;
-  }
-  if (token == "ACL") {
-    return Method::Acl;
-  }
-  if (token == "MKCALENDAR") {
-    return Method::Mkcalendar;
-  }
-  if (token == "SEARCH") {
-    return Method::Search;
+  for (std::size_t i = 0; i < k_method_names.size(); i += 1) {
+    if (token == k_method_names[i]) {
+      return static_cast<Method>(static_cast<std::uint8_t>(i));
+    }
   }
   return std::nullopt;
 }
@@ -295,15 +215,18 @@ bool Request::chunked() const {
   return te.has_value() && detail::header_has_token(*te, "chunked");
 }
 
-bool Request::expect_continue() const {
-  const auto expect = header(header_names::expect);
+namespace {
+
+template <typename Headers> [[nodiscard]] bool expects_continue(const Headers& headers) {
+  const auto expect = headers.get(header_names::expect);
   return expect.has_value() && detail::header_has_token(*expect, "100-continue");
 }
 
-bool ClientRequestBuilder::expect_continue() const {
-  const auto expect = header(header_names::expect);
-  return expect.has_value() && detail::header_has_token(*expect, "100-continue");
-}
+} // namespace
+
+bool Request::expect_continue() const { return expects_continue(headers); }
+
+bool ClientRequestBuilder::expect_continue() const { return expects_continue(headers); }
 
 namespace detail {
 
@@ -449,13 +372,7 @@ void serialize_request_into(std::string& out, const ClientRequestBuilder& reques
 
 std::string serialize_request(const ClientRequestBuilder& request, const ClientRequestDefaults& defaults) {
   std::string out;
-  if (const auto* text = std::get_if<std::pmr::string>(&request.body)) {
-    out.reserve(text->size() + 256);
-  } else if (const auto* bytes = std::get_if<std::pmr::vector<std::byte>>(&request.body)) {
-    out.reserve(bytes->size() + 256);
-  } else {
-    out.reserve(256);
-  }
+  out.reserve(detail::memory_body_view(request.body).size() + 256);
   serialize_request_into(out, request, defaults);
   return out;
 }

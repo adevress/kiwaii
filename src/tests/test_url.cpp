@@ -65,6 +65,22 @@ TEST_CASE("parse_url: IPv6 literals") {
   CHECK(tls_v6->target == "/status");
 }
 
+TEST_CASE("parse_url: the scheme is case-insensitive and normalized to lowercase") {
+  auto upper = http::parse_url("HTTP://example.com/path");
+  REQUIRE(upper.has_value());
+  CHECK(upper->scheme == "http");
+  CHECK(upper->host == "example.com");
+  CHECK(upper->port == 80);
+  CHECK(upper->target == "/path");
+  CHECK_FALSE(upper->is_tls());
+
+  auto mixed = http::parse_url("HtTpS://example.com/secure");
+  REQUIRE(mixed.has_value());
+  CHECK(mixed->scheme == "https");
+  CHECK(mixed->port == 443);
+  CHECK(mixed->is_tls());
+}
+
 TEST_CASE("parse_url: rejects unsupported schemes and malformed input") {
   CHECK_FALSE(http::parse_url("ftp://example.com").has_value());
   CHECK_FALSE(http::parse_url("example.com").has_value());

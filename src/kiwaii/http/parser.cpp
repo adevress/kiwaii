@@ -1,6 +1,5 @@
 #include <kiwaii/http/parser.hpp>
 
-#include <array>
 #include <charconv>
 #include <vector>
 
@@ -84,37 +83,11 @@ void reset_pmr_string(std::pmr::string& value, std::pmr::memory_resource* resour
 /// Longest accepted chunk-size / trailer line; longer is a BadChunk error.
 inline constexpr std::uint64_t k_max_chunk_line = 16 * 1024;
 
-constexpr std::array<bool, 256> make_token_table() noexcept {
-  std::array<bool, 256> table{};
-  for (std::size_t i = 0; i < table.size(); i += 1) {
-    const char c = static_cast<char>(static_cast<unsigned char>(i));
-    table[i] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' || c == '#' ||
-               c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
-               c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
-  }
-  return table;
-}
+bool is_token_char(char c) { return is_valid_header_name(std::string_view{&c, 1}); }
 
-constexpr std::array<bool, 256> k_token_table = make_token_table();
+bool is_token(std::string_view s) { return is_valid_header_name(s); }
 
-bool is_token_char(char c) { return k_token_table[static_cast<unsigned char>(c)]; }
-
-bool is_token(std::string_view s) {
-  if (s.empty()) {
-    return false;
-  }
-  for (const char c : s) {
-    if (!is_token_char(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool is_field_value_char(char c) {
-  const auto u = static_cast<unsigned char>(c);
-  return c == '\t' || c == ' ' || (u >= 0x21 && u <= 0x7E) || u >= 0x80;
-}
+bool is_field_value_char(char c) { return is_valid_header_value(std::string_view{&c, 1}); }
 
 ParseError parse_header_line(std::string_view line, HeadersWriter& headers) {
   // obs-fold (line starting with SP/HTAB) is rejected, as RFC 9112 section 5.2 allows
@@ -126,7 +99,7 @@ ParseError parse_header_line(std::string_view line, HeadersWriter& headers) {
     return ParseError::BadHeader;
   }
   const std::string_view name = line.substr(0, colon);
-  if (!is_token(name)) {
+  if (!is_valid_header_name(name)) {
     return ParseError::BadHeader;
   }
   const std::string_view value = trim_ows(line.substr(colon + 1));
@@ -343,6 +316,10 @@ struct HeadReader {
           start_line_parsed = true;
         }
       } else {
+        if (head_writer.size() >= max_header_fields) {
+          error_out = ParseError::HeaderTooLarge;
+          return Step::Error;
+        }
         e = parse_header_line(line, head_writer);
       }
       line_buf.clear();
@@ -570,7 +547,7 @@ ParseError RequestParser::parse_request_line(std::string_view line) {
   const std::string_view method = line.substr(0, sp1);
   const std::string_view target = line.substr(sp1 + 1, sp2 - sp1 - 1);
   const std::string_view version_token = line.substr(sp2 + 1);
-  if (!detail::is_token(method) || target.empty()) {
+  if (!is_valid_header_name(method) || target.empty()) {
     return ParseError::BadRequestLine;
   }
   for (const char c : target) {
@@ -763,10 +740,8 @@ ParseError ResponseParser::parse_status_line(std::string_view line) {
   if (ec != std::errc{} || ptr != end || code < 100 || code > 599) {
     return ParseError::BadStatusLine;
   }
-  for (const char c : reason) {
-    if (!detail::is_field_value_char(c)) {
-      return ParseError::BadStatusLine;
-    }
+  if (!is_valid_header_value(reason)) {
+    return ParseError::BadStatusLine;
   }
   response_.version = *version;
   response_.status = static_cast<Status>(static_cast<std::uint16_t>(code));

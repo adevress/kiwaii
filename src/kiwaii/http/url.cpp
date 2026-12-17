@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <charconv>
 #include <optional>
+#include <string>
 
 #include <dojio/socket.hpp>
 
@@ -39,8 +40,14 @@ dojio::Result<Url> parse_url(std::string_view text, std::pmr::memory_resource* r
     return tl::unexpected(dojio::IoError{-EINVAL});
   }
   const std::string_view scheme = text.substr(0, sep);
-  const bool tls = scheme == "https";
-  if (scheme != "http" && !tls) {
+  // the scheme is case-insensitive and normalized to lowercase (RFC 3986 3.1)
+  std::string scheme_lower;
+  scheme_lower.reserve(scheme.size());
+  for (const char c : scheme) {
+    scheme_lower.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c);
+  }
+  const bool tls = scheme_lower == "https";
+  if (scheme_lower != "http" && !tls) {
     return tl::unexpected(dojio::IoError{-EPROTONOSUPPORT});
   }
   const std::string_view rest = text.substr(sep + scheme_sep.size());

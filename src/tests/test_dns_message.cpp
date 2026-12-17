@@ -2,7 +2,9 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <kiwaii/dns/message.hpp>
@@ -48,7 +50,9 @@ std::vector<std::uint8_t> response_header(std::uint16_t id, std::uint16_t answer
 } // namespace
 
 TEST_CASE("dns message: build_query layout") {
-  const auto query = dns::build_query(0x1234, "example.com", dns::RecordType::A);
+  const auto built = dns::build_query(0x1234, "example.com", dns::RecordType::A);
+  REQUIRE(built.has_value());
+  const auto& query = *built;
   REQUIRE(query.size() >= 12);
   CHECK(query[0] == 0x12);
   CHECK(query[1] == 0x34);
@@ -60,6 +64,23 @@ TEST_CASE("dns message: build_query layout") {
   CHECK(query[query.size() - 3] == 0x01); // QTYPE A
   CHECK(query[query.size() - 2] == 0x00);
   CHECK(query[query.size() - 1] == 0x01); // QCLASS IN
+}
+
+TEST_CASE("dns message: build_query rejects a malformed name") {
+  const auto built = dns::build_query(0x1234, "bad..name", dns::RecordType::A);
+  REQUIRE_FALSE(built.has_value());
+  REQUIRE(std::holds_alternative<dojio::IoError>(built.error()));
+  CHECK(std::get<dojio::IoError>(built.error()).value == -EINVAL);
+}
+
+TEST_CASE("dns message: build_query preserves the name's letter case") {
+  const auto built = dns::build_query(0x1234, "ExAmPlE.CoM", dns::RecordType::A);
+  REQUIRE(built.has_value());
+  std::uint64_t offset = 12;
+  const std::span<const std::uint8_t> wire{built->data(), built->size()};
+  const auto decoded = dns::decode_name(wire, offset);
+  REQUIRE(decoded.has_value());
+  CHECK(*decoded == "ExAmPlE.CoM");
 }
 
 TEST_CASE("dns message: parse an A response") {

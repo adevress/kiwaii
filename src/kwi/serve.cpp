@@ -32,6 +32,7 @@ namespace kwi {
 namespace {
 
 namespace http = kiwaii::http;
+namespace fs = kiwaii::fs;
 
 struct ServeOptions {
   std::uint16_t port = 8080;
@@ -51,41 +52,6 @@ struct ServeOptions {
 
 std::atomic<bool> g_stop_requested{false};
 void handle_sigint(int) { g_stop_requested.store(true); }
-
-std::optional<std::string> safe_relative_path(std::string_view target) {
-  std::string relative;
-  std::uint64_t i = 0;
-  const std::uint64_t size = static_cast<std::uint64_t>(target.size());
-  while (i < size) {
-    while (i < size && target[static_cast<std::size_t>(i)] == '/') {
-      i += 1;
-    }
-    const std::uint64_t start = i;
-    while (i < size && target[static_cast<std::size_t>(i)] != '/') {
-      i += 1;
-    }
-    const std::string_view raw = target.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(i - start));
-    if (raw.empty()) {
-      continue;
-    }
-    const std::optional<std::pmr::string> segment = http::percent_decode(raw);
-    if (!segment.has_value()) {
-      return std::nullopt;
-    }
-    if (*segment == ".") {
-      continue;
-    }
-    if (segment->find('/') != std::pmr::string::npos || segment->find('\0') != std::pmr::string::npos ||
-        segment->find('\\') != std::pmr::string::npos || segment->front() == '.') {
-      return std::nullopt;
-    }
-    if (!relative.empty()) {
-      relative += '/';
-    }
-    relative.append(segment->data(), segment->size());
-  }
-  return relative;
-}
 
 http::Status status_for_open_error(const dojio::ErrorCode& error) {
   if (std::holds_alternative<dojio::IoError>(error)) {
@@ -121,17 +87,16 @@ http::ServerResponseBuilder serve_request(const ServeOptions& options, const htt
     response.headers.set(http::header_names::allow, "GET, HEAD");
     return response;
   }
-  const auto relative = safe_relative_path(request.path());
+  const auto relative = fs::safe_relative_path(request.path());
   if (!relative.has_value()) {
     return text_response(http::Status::Forbidden, "forbidden\n");
   }
   const std::string path = relative->empty() ? "." : *relative;
-  auto opened =
-      dojio::effio::open_at(root, path, static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  auto opened = fs::open_beneath(root, *relative);
   if (!opened.has_value()) {
     return text_response(status_for_open_error(opened.error()), "not found\n");
   }
-  dojio::FileDescriptor fd = opened->fd;
+  dojio::FileDescriptor fd = *opened;
   auto info = dojio::effio::fstat(fd);
   if (!info.has_value()) {
     static_cast<void>(dojio::effio::close(fd));
@@ -139,13 +104,12 @@ http::ServerResponseBuilder serve_request(const ServeOptions& options, const htt
   }
   if (S_ISDIR(info->st_mode)) {
     static_cast<void>(dojio::effio::close(fd));
-    const std::string index_path = path == "." ? "index.html" : path + "/index.html";
-    auto index = dojio::effio::open_at(root, index_path,
-                                       static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    const std::string index_path = relative->empty() ? "index.html" : *relative + "/index.html";
+    auto index = fs::open_beneath(root, index_path);
     if (!index.has_value()) {
       return text_response(http::Status::NotFound, "not found\n");
     }
-    fd = index->fd;
+    fd = *index;
     info = dojio::effio::fstat(fd);
     if (!info.has_value() || !S_ISREG(info->st_mode)) {
       static_cast<void>(dojio::effio::close(fd));

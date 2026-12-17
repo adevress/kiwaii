@@ -124,43 +124,6 @@ http::Status status_for_open_error(const dojio::ErrorCode& error) {
   return http::Status::InternalServerError;
 }
 
-/// Resolves a request target against the document root, rejecting traversal.
-std::optional<std::string> safe_relative_path(std::string_view target) {
-  std::string relative;
-  std::uint64_t i = 0;
-  const std::uint64_t size = static_cast<std::uint64_t>(target.size());
-  while (i < size) {
-    while (i < size && target[static_cast<std::uint64_t>(i)] == '/') {
-      i += 1;
-    }
-    const std::uint64_t start = i;
-    while (i < size && target[static_cast<std::uint64_t>(i)] != '/') {
-      i += 1;
-    }
-    const std::string_view raw =
-        target.substr(static_cast<std::uint64_t>(start), static_cast<std::uint64_t>(i - start));
-    if (raw.empty()) {
-      continue;
-    }
-    const std::optional<std::pmr::string> segment = http::percent_decode(raw);
-    if (!segment.has_value()) {
-      return std::nullopt;
-    }
-    if (*segment == ".") {
-      continue;
-    }
-    if (segment->find('/') != std::pmr::string::npos || segment->find('\0') != std::pmr::string::npos ||
-        segment->find('\\') != std::pmr::string::npos || segment->front() == '.') {
-      return std::nullopt;
-    }
-    if (!relative.empty()) {
-      relative += '/';
-    }
-    relative.append(segment->data(), segment->size());
-  }
-  return relative;
-}
-
 std::string url_parent(std::string_view path) {
   std::string trimmed{path};
   while (trimmed.size() > 1 && trimmed.back() == '/') {
@@ -186,9 +149,8 @@ http::ServerResponseBuilder reply_text(http::Status status, std::string_view bod
   return response;
 }
 
-http::ServerResponseBuilder list_directory(dojio::FileDescriptor root, const std::string& relative,
-                                           std::string_view url_path) {
-  auto generator = dojio::effio::opendir_generator(root, relative);
+http::ServerResponseBuilder list_directory(dojio::FileDescriptor directory, std::string_view url_path) {
+  auto generator = dojio::effio::opendir_generator(directory, ".");
   if (!generator.has_value()) {
     return reply_text(http::Status::InternalServerError, "listing error\n");
   }
@@ -263,25 +225,25 @@ http::ServerResponseBuilder handle_request(const http::Request& request, dojio::
   if (target_path.empty() || target_path.front() != '/' || (target_path.size() >= 2 && target_path[1] == '/')) {
     return reply_text(http::Status::BadRequest, "bad request\n");
   }
-  const std::optional<std::string> relative = safe_relative_path(target_path);
+  const std::optional<std::string> relative = kiwaii::fs::safe_relative_path(target_path);
   if (!relative.has_value()) {
     return reply_text(http::Status::Forbidden, "forbidden\n");
   }
-  const std::string path = relative->empty() ? "." : *relative;
-  auto opened =
-      dojio::effio::open_at(root, path, static_cast<std::int32_t>(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  auto opened = kiwaii::fs::open_beneath(root, *relative);
   if (!opened.has_value()) {
     return reply_text(status_for_open_error(opened.error()), "not found\n");
   }
-  const dojio::FileDescriptor fd = opened->fd;
+  const dojio::FileDescriptor fd = *opened;
   auto info = dojio::effio::fstat(fd);
   if (!info.has_value()) {
     static_cast<void>(dojio::effio::close(fd));
     return reply_text(http::Status::InternalServerError, "stat error\n");
   }
   if (S_ISDIR(info->st_mode)) {
+    // list through the already-confined descriptor: no path re-resolution
+    http::ServerResponseBuilder listing = list_directory(fd, target_path);
     static_cast<void>(dojio::effio::close(fd));
-    return list_directory(root, path, target_path);
+    return listing;
   }
   if (!S_ISREG(info->st_mode)) {
     static_cast<void>(dojio::effio::close(fd));

@@ -653,7 +653,6 @@ dojio::Result<Response> Client::send(ClientRequestBuilder request) {
       }
     }
   } file_guard{request.body};
-  static_cast<void>(file_guard);
 
   if (!impl_) {
     return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});

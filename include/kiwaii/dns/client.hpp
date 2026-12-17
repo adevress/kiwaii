@@ -38,6 +38,12 @@ struct ClientOptions {
   std::uint32_t max_tcp_response = 65535;
   /// Set the RD (recursion desired) bit on the queries.
   bool recursion_desired = true;
+  /// Randomize the letter case of the query name (RFC 5452 section 9.2, "0x20"
+  /// encoding) and require the response to echo that exact capitalization.
+  /// Adds 0x20 case entropy to the 16-bit id and ephemeral source port against
+  /// off-path spoofing. Disable only if a server is known to normalize the
+  /// case of the echoed question (some do), which would make queries fail.
+  bool case_randomization = true;
 };
 
 /// Direct-style DNS transport client. Move-only, single-fiber (one instance
@@ -64,7 +70,8 @@ public:
 
   /// Queries the configured nameservers for name / type / class. Tries each
   /// attempt on each nameserver, falls back to TCP on a truncated UDP answer,
-  /// and validates the response id and echoed question.
+  /// and validates the response id and echoed question (including its
+  /// randomized capitalization when options.case_randomization is set).
   [[nodiscard]] dojio::Result<Message> query(std::string_view name, RecordType type,
                                              RecordClass klass = RecordClass::In);
 

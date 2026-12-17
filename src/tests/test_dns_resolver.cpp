@@ -315,6 +315,55 @@ TEST_CASE("dns client: rejects a spoofed response id/question") {
   server.stop();
 }
 
+/// Builds an A response that echoes the question with its name lowercased, as
+/// a server (or spoofer) that has not seen the randomized query capitalization
+/// would.
+std::vector<std::uint8_t> lowercased_question_a_response(const std::vector<std::uint8_t>& query, std::uint32_t ip) {
+  std::vector<std::uint8_t> response = a_response(query, ip);
+  std::uint64_t pos = 12;
+  while (pos < response.size()) {
+    const std::uint8_t len = response[static_cast<std::size_t>(pos)];
+    if (len == 0) {
+      break;
+    }
+    for (std::uint64_t i = 1; i <= len && pos + i < response.size(); i += 1) {
+      char& c = reinterpret_cast<char&>(response[static_cast<std::size_t>(pos + i)]);
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c + ('a' - 'A'));
+      }
+    }
+    pos += 1U + len;
+  }
+  return response;
+}
+
+TEST_CASE("dns client: randomized query case is echoed and enforced (0x20)") {
+  const std::string name = "abcdefghijklmnopqrstuvwxyz.example.com";
+  RawUdpDnsServer server{
+      [](const std::vector<std::uint8_t>& query) { return lowercased_question_a_response(query, 0x01020304u); }};
+  server.start();
+  const auto result =
+      run_resolve(loopback_options(server.port, std::chrono::milliseconds{150}), name, dns::RecordType::A);
+  REQUIRE(result.has_value());
+  CHECK_FALSE(result->has_value());
+  REQUIRE(std::holds_alternative<dojio::IoError>(result->error()));
+  CHECK(std::get<dojio::IoError>(result->error()).value == -EBADMSG);
+  server.stop();
+}
+
+TEST_CASE("dns client: case randomization can be disabled for case-normalizing servers") {
+  const std::string name = "abcdefghijklmnopqrstuvwxyz.example.com";
+  RawUdpDnsServer server{
+      [](const std::vector<std::uint8_t>& query) { return lowercased_question_a_response(query, 0x01020304u); }};
+  server.start();
+  auto options = loopback_options(server.port, std::chrono::milliseconds{500});
+  options.client.case_randomization = false;
+  const auto result = run_resolve(options, name, dns::RecordType::A);
+  REQUIRE(result.has_value());
+  CHECK(result->has_value());
+  server.stop();
+}
+
 TEST_CASE("dns resolver: resolves an A record over UDP") {
   RawUdpDnsServer server{[](const std::vector<std::uint8_t>& query) { return a_response(query, 0x5DB8D822u); }};
   server.start();
@@ -367,13 +416,14 @@ TEST_CASE("dns resolver: an absolute multi-label name is tried before search dom
   std::vector<std::string> asked;
   RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
     const auto name = query_name(query);
+    const auto normalized = name.has_value() ? dns::normalize_name(*name) : std::string{};
     if (name.has_value()) {
       const std::lock_guard<std::mutex> lock(asked_mutex);
-      asked.push_back(*name);
+      asked.push_back(normalized);
     }
     // The absolute name answers 1.2.3.4; any search-domain candidate answers
     // 10.10.10.10 so a wrong order shows up in the result as well as `asked`.
-    return name.has_value() && *name == "example.com" ? a_response(query, 0x01020304u) : a_response(query, 0x0A0A0A0Au);
+    return normalized == "example.com" ? a_response(query, 0x01020304u) : a_response(query, 0x0A0A0A0Au);
   }};
   server.start();
 
@@ -400,12 +450,12 @@ TEST_CASE("dns resolver: ndots defers the absolute name behind the search list")
   std::vector<std::string> asked;
   RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
     const auto name = query_name(query);
+    const auto normalized = name.has_value() ? dns::normalize_name(*name) : std::string{};
     if (name.has_value()) {
       const std::lock_guard<std::mutex> lock(asked_mutex);
-      asked.push_back(*name);
+      asked.push_back(normalized);
     }
-    return name.has_value() && *name == "example.com.corp.example" ? a_response(query, 0x05060708u)
-                                                                   : a_response(query, 0x01020304u);
+    return normalized == "example.com.corp.example" ? a_response(query, 0x05060708u) : a_response(query, 0x01020304u);
   }};
   server.start();
 
@@ -434,7 +484,7 @@ TEST_CASE("dns resolver: a trailing dot disables search domains") {
     const auto name = query_name(query);
     if (name.has_value()) {
       const std::lock_guard<std::mutex> lock(asked_mutex);
-      asked.push_back(*name);
+      asked.push_back(dns::normalize_name(*name));
     }
     return a_response(query, 0x090A0B0Cu);
   }};

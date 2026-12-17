@@ -154,6 +154,7 @@ TEST_CASE("method: known verbs map to the enum and back") {
   CHECK_FALSE(http::parse_method("BIND").has_value());
   CHECK(http::to_string(http::Method::Propfind) == "PROPFIND");
   CHECK(http::to_string(http::Method::Mkcalendar) == "MKCALENDAR");
+  CHECK(http::to_string(static_cast<http::Method>(255)) == "UNKNOWN");
 }
 
 TEST_CASE("http_date_now produces an IMF-fixdate") {
