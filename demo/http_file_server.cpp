@@ -1,0 +1,298 @@
+// kiwaii direct-style asynchronous file server demo.
+//
+// A single process runs an HTTP/1.1 server on one thread and one effio
+// scheduler. Every request is handled by a plain direct-style handler that
+// suspends its connection fiber on dojio::effio file I/O (openat, fstat,
+// directory streaming, pread) and returns a ServerResponseBuilder value. There is no
+// callback and no blocking read/write/open on the server thread.
+//
+// Files are streamed by the server through ServerResponseBuilder::FileBody: the handler
+// only opens/stats the file, the connection fiber reads and sends chunks with
+// effio::pread. Directory listings use effio::opendir_generator (an effect
+// generator) and escape every name with the public kiwaii helpers.
+//
+// Usage: demo_http_file_server [options]
+
+#include <fcntl.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory_resource>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <fmt/format.h>
+
+#include <dojio/dojio.hpp>
+
+#include <kiwaii/kiwaii.hpp>
+
+#include "demo_common.hpp"
+
+namespace http = kiwaii::http;
+namespace demo = kiwaii::demo;
+
+namespace {
+
+inline constexpr std::uint64_t k_stream_chunk_size = 256 * 1024;
+inline constexpr std::uint64_t k_max_listing_entries = 10000;
+
+struct Options {
+  std::string directory = ".";
+  std::string bind = "0.0.0.0";
+  std::uint16_t port = 8080;
+  std::uint32_t buffer_size = 64 * 1024;
+  std::uint32_t max_connections = 256;
+  std::uint32_t entries = 4096;
+};
+
+void print_usage() {
+  fmt::print("usage: demo_http_file_server [options]\n"
+             "  -d, --dir DIR            directory to serve (default \".\")\n"
+             "  -p, --port PORT          port to listen on (default 8080)\n"
+             "  -b, --bind ADDR          address to bind (default \"0.0.0.0\")\n"
+             "      --buffer-size N      per-connection read buffer size in bytes (default 65536)\n"
+             "      --max-connections N  maximum concurrent connections (default 256)\n"
+             "      --entries N          io_uring ring entries (default 4096)\n"
+             "  -h, --help               print this help and exit\n");
+}
+
+bool parse_options(int argc, char** argv, Options& options) {
+  for (int i = 1; i < argc; i += 1) {
+    const std::string_view arg = argv[i];
+    const bool has_value = (i + 1) < argc;
+    if (arg == "-h" || arg == "--help") {
+      print_usage();
+      std::exit(0);
+    }
+    if ((arg == "-d" || arg == "--dir") && has_value) {
+      i += 1;
+      options.directory = argv[i];
+    } else if ((arg == "-b" || arg == "--bind") && has_value) {
+      i += 1;
+      options.bind = argv[i];
+    } else if ((arg == "-p" || arg == "--port") && has_value) {
+      i += 1;
+      options.port = static_cast<std::uint16_t>(std::strtoul(argv[i], nullptr, 10)); // C API boundary
+    } else if (arg == "--buffer-size" && has_value) {
+      i += 1;
+      options.buffer_size = static_cast<std::uint32_t>(std::strtoul(argv[i], nullptr, 10)); // C API boundary
+    } else if (arg == "--max-connections" && has_value) {
+      i += 1;
+      options.max_connections = static_cast<std::uint32_t>(std::strtoul(argv[i], nullptr, 10)); // C API boundary
+    } else if (arg == "--entries" && has_value) {
+      i += 1;
+      options.entries = static_cast<std::uint32_t>(std::strtoul(argv[i], nullptr, 10)); // C API boundary
+    } else {
+      fmt::print(stderr, "file server: unknown or incomplete argument '{}'\n", arg);
+      print_usage();
+      return false;
+    }
+  }
+  return options.buffer_size > 0 && options.max_connections > 0 && options.entries > 0;
+}
+
+http::Status status_for_open_error(const dojio::ErrorCode& error) {
+  if (std::holds_alternative<dojio::IoError>(error)) {
+    switch (std::get<dojio::IoError>(error).value) {
+    case -ENOENT:
+    case -ENOTDIR:
+      return http::Status::NotFound;
+    case -EACCES:
+    case -EPERM:
+    case -ELOOP:
+      return http::Status::Forbidden;
+    case -ENAMETOOLONG:
+      return http::Status::UriTooLong;
+    case -EMFILE:
+    case -ENFILE:
+      return http::Status::ServiceUnavailable;
+    default:
+      return http::Status::InternalServerError;
+    }
+  }
+  return http::Status::InternalServerError;
+}
+
+std::string url_parent(std::string_view path) {
+  std::string trimmed{path};
+  while (trimmed.size() > 1 && trimmed.back() == '/') {
+    trimmed.pop_back();
+  }
+  const std::uint64_t slash = static_cast<std::uint64_t>(trimmed.rfind('/'));
+  if (slash == static_cast<std::uint64_t>(std::string::npos) || slash == 0) {
+    return "/";
+  }
+  return trimmed.substr(0, static_cast<std::uint64_t>(slash + 1));
+}
+
+struct ListingEntry {
+  std::string name;
+  bool is_directory = false;
+};
+
+http::ServerResponseBuilder list_directory(dojio::FileDescriptor directory, std::string_view url_path) {
+  auto generator = dojio::effio::opendir_generator(directory, ".");
+  if (!generator.has_value()) {
+    return http::ServerResponseBuilder::text(http::Status::InternalServerError, "listing error\n");
+  }
+  std::vector<ListingEntry> entries;
+  bool truncated = false;
+  for (const auto& item : *generator) {
+    if (!item.entry.has_value()) {
+      return http::ServerResponseBuilder::text(http::Status::InternalServerError, "listing error\n");
+    }
+    const dojio::DirEntry& entry = *item.entry;
+    if (entry.name.empty() || entry.name.front() == '.') {
+      continue;
+    }
+    if (static_cast<std::uint64_t>(entries.size()) >= k_max_listing_entries) {
+      truncated = true;
+      break;
+    }
+    entries.push_back(ListingEntry{std::string{entry.name}, entry.type == dojio::DirEntryType::Directory});
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const ListingEntry& left, const ListingEntry& right) { return left.name < right.name; });
+
+  std::pmr::string base;
+  base.assign(url_path.data(), url_path.size());
+  if (base.empty() || base.back() != '/') {
+    base += '/';
+  }
+  std::pmr::string html;
+  html += "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Index of ";
+  http::append_html_escaped(html, url_path);
+  html += "</title>\n</head>\n<body>\n<h1>Index of ";
+  http::append_html_escaped(html, url_path);
+  html += "</h1>\n<hr>\n<ul>\n";
+  if (truncated) {
+    html += "<li><em>listing truncated</em></li>\n";
+  }
+  if (!url_path.empty() && url_path != "/") {
+    html += "<li><a href=\"";
+    http::append_html_escaped(html, url_parent(url_path));
+    html += "\">../</a></li>\n";
+  }
+  for (const ListingEntry& entry : entries) {
+    html += "<li><a href=\"";
+    http::append_html_escaped(html, base);
+    http::append_percent_encoded(html, entry.name);
+    if (entry.is_directory) {
+      html += '/';
+    }
+    html += "\">";
+    http::append_html_escaped(html, entry.name);
+    if (entry.is_directory) {
+      html += '/';
+    }
+    html += "</a></li>\n";
+  }
+  html += "</ul>\n<hr>\n</body>\n</html>\n";
+  http::ServerResponseBuilder response;
+  response.status = http::Status::Ok;
+  response.headers.set(http::header_names::content_type, "text/html; charset=utf-8");
+  response.headers.set(http::header_names::x_content_type_options, "nosniff");
+  response.body = std::move(html);
+  return response;
+}
+
+http::ServerResponseBuilder handle_request(const http::Request& request, dojio::FileDescriptor root) {
+  if (request.method != http::Method::Get) {
+    http::ServerResponseBuilder response =
+        http::ServerResponseBuilder::text(http::Status::MethodNotAllowed, "method not allowed\n");
+    response.headers.set(http::header_names::allow, "GET");
+    return response;
+  }
+  const std::string_view target_path = request.path();
+  if (target_path.empty() || target_path.front() != '/' || (target_path.size() >= 2 && target_path[1] == '/')) {
+    return http::ServerResponseBuilder::text(http::Status::BadRequest, "bad request\n");
+  }
+  const std::optional<std::string> relative = kiwaii::fs::safe_relative_path(target_path);
+  if (!relative.has_value()) {
+    return http::ServerResponseBuilder::text(http::Status::Forbidden, "forbidden\n");
+  }
+  auto opened = kiwaii::fs::open_beneath(root, *relative);
+  if (!opened.has_value()) {
+    return http::ServerResponseBuilder::text(status_for_open_error(opened.error()), "not found\n");
+  }
+  const dojio::FileDescriptor fd = *opened;
+  auto info = dojio::effio::fstat(fd);
+  if (!info.has_value()) {
+    static_cast<void>(dojio::effio::close(fd));
+    return http::ServerResponseBuilder::text(http::Status::InternalServerError, "stat error\n");
+  }
+  if (S_ISDIR(info->st_mode)) {
+    // list through the already-confined descriptor: no path re-resolution
+    http::ServerResponseBuilder listing = list_directory(fd, target_path);
+    static_cast<void>(dojio::effio::close(fd));
+    return listing;
+  }
+  if (!S_ISREG(info->st_mode)) {
+    static_cast<void>(dojio::effio::close(fd));
+    return http::ServerResponseBuilder::text(http::Status::Forbidden, "forbidden\n");
+  }
+  const std::uint64_t size = static_cast<std::uint64_t>(info->st_size);
+  http::ServerResponseBuilder response;
+  response.headers.set(http::header_names::content_type, http::mime_type(fd));
+  response.body.emplace<http::ServerResponseBuilder::FileBody>(http::ServerResponseBuilder::FileBody{fd, 0, size});
+  response.headers.set(http::header_names::x_content_type_options, "nosniff");
+  return response;
+}
+
+} // namespace
+
+int main(int argc, char** argv) { // main() signature is the C runtime ABI
+  Options options;
+  if (!parse_options(argc, argv, options)) {
+    return 2;
+  }
+  std::string root_display = options.directory;
+  while (root_display.size() > 1 && root_display.back() == '/') {
+    root_display.pop_back();
+  }
+  auto endpoint = dojio::Ipv4Endpoint::parse(options.bind, options.port);
+  if (!endpoint.has_value()) {
+    fmt::print(stderr, "file server: invalid bind address '{}'\n", options.bind);
+    return 2;
+  }
+
+  demo::install_stop_handlers();
+
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = options.entries}}, [&]() -> int {
+    auto root_opened = dojio::effio::open(root_display, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (!root_opened.has_value()) {
+      fmt::print(stderr, "file server: cannot open '{}'\n", root_display);
+      return 2;
+    }
+    const dojio::FileDescriptor root = root_opened->fd;
+    http::ServerOptions server_options;
+    server_options.read_buffer_size = options.buffer_size;
+    server_options.max_connections = options.max_connections;
+    server_options.stream_chunk_size = k_stream_chunk_size;
+    server_options.server_name = "kiwaii-file-demo";
+    auto server = http::HttpServer::listen(*endpoint, std::move(server_options));
+    if (!server.has_value()) {
+      fmt::print(stderr, "file server: listen failed\n");
+      static_cast<void>(dojio::effio::close(root));
+      return 1;
+    }
+    fmt::print(stderr, "file server: serving '{}' on {}:{}\n", root_display, options.bind, server->port());
+    static_cast<void>(demo::serve_until_stopped(
+        *server, [root](const http::Request& request) { return handle_request(request, root); }));
+    static_cast<void>(dojio::effio::close(root));
+    return 0;
+  });
+  if (!run.has_value()) {
+    fmt::print(stderr, "file server: {}\n", run.error().message);
+    return 1;
+  }
+  return *run;
+}

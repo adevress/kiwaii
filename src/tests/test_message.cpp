@@ -5,6 +5,16 @@
 
 namespace http = kiwaii::http;
 
+namespace {
+
+/// Parses a header blob into a reader (the received-message header type).
+http::HeadersReader reader_from(std::string_view blob) {
+  auto reader = http::HeadersReader::create(std::pmr::string{blob});
+  return std::move(*reader);
+}
+
+} // namespace
+
 TEST_CASE("version to_string") {
   CHECK(http::to_string(http::Version::Http11) == "HTTP/1.1");
   CHECK(http::to_string(http::Version::Http10) == "HTTP/1.0");
@@ -46,61 +56,79 @@ TEST_CASE("request path/query/content_length helpers") {
   req.target = "/only-path";
   CHECK(req.path() == "/only-path");
   CHECK(req.query().empty());
-  req.headers.set("Content-Length", "42");
+  req.headers = reader_from("Content-Length: 42\r\n");
   CHECK(req.content_length() == 42);
-  req.headers.set("content-length", "abc");
+  req.headers = reader_from("content-length: abc\r\n");
   CHECK_FALSE(req.content_length().has_value());
-  req.headers.erase("content-length");
+  req.headers = reader_from("");
   CHECK_FALSE(req.content_length().has_value());
 }
 
 TEST_CASE("request chunked/expect_continue detection") {
   http::Request req;
   CHECK_FALSE(req.chunked());
-  req.headers.set("Transfer-Encoding", "chunked");
+  req.headers = reader_from("Transfer-Encoding: chunked\r\n");
   CHECK(req.chunked());
   CHECK_FALSE(req.expect_continue());
-  req.headers.set("Expect", "100-Continue");
+  req.headers = reader_from("Transfer-Encoding: chunked\r\nExpect: 100-Continue\r\n");
   CHECK(req.expect_continue());
 }
 
 TEST_CASE("serialize_request adds Content-Length when no framing header is set") {
-  http::Request req;
+  http::ClientRequestBuilder req;
   req.method = http::Method::Post;
-  req.target = "/submit";
+  req.url.target = "/submit";
   req.body = "hello";
   const std::string wire = http::serialize_request(req);
-  CHECK(wire == "POST /submit HTTP/1.1\r\ncontent-length: 5\r\n\r\nhello");
+  CHECK(wire == "POST /submit HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello");
 }
 
 TEST_CASE("serialize_request keeps an explicit Content-Length and headers") {
-  http::Request req;
+  http::ClientRequestBuilder req;
   req.method = http::Method::Get;
-  req.target = "/";
+  req.url.target = "/";
   req.headers.set("Host", "example.com");
   req.headers.set("Content-Length", "0");
   const std::string wire = http::serialize_request(req);
   CHECK(wire.find("Host: example.com\r\n") != std::string::npos);
   CHECK(wire.find("Content-Length: 0\r\n") != std::string::npos);
-  CHECK(wire.find("content-length:") == std::string::npos); // not duplicated
+  // a framing field set by the caller is not duplicated (and keeps its spelling)
+  const auto first = wire.find("Content-Length:");
+  REQUIRE(first != std::string::npos);
+  CHECK(wire.find("Content-Length:", first + 1) == std::string::npos);
   CHECK(wire.substr(wire.size() - 2) == "\r\n");
 }
 
 TEST_CASE("serialize_request with chunked transfer encoding") {
-  http::Request req;
+  http::ClientRequestBuilder req;
   req.method = http::Method::Post;
-  req.target = "/chunked";
+  req.url.target = "/chunked";
   req.headers.set("Transfer-Encoding", "chunked");
   req.body = "hello world";
   const std::string wire = http::serialize_request(req);
   CHECK(wire == "POST /chunked HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n");
 }
 
-TEST_CASE("Response::make sets status, body and content type") {
-  auto res = http::Response::make(http::Status::NotFound, "nope", "text/plain");
+TEST_CASE("ServerResponseBuilder stores its body in a variant") {
+  http::ServerResponseBuilder res;
+  res.status = http::Status::NotFound;
+  res.headers.set(http::header_names::content_type, "text/plain");
+  res.body.emplace<std::pmr::string>().assign("nope");
   CHECK(http::value(res.status) == 404);
-  CHECK(res.body == "nope");
+  CHECK(std::get<std::pmr::string>(res.body) == "nope");
   CHECK(*res.header("content-type") == "text/plain");
+
+  http::ServerResponseBuilder file_response;
+  file_response.body.emplace<http::ServerResponseBuilder::FileBody>(
+      http::ServerResponseBuilder::FileBody{dojio::FileDescriptor{3}, 7, 11});
+  const auto& file_body = std::get<http::ServerResponseBuilder::FileBody>(file_response.body);
+  CHECK(file_body.descriptor.value() == 3);
+  CHECK(file_body.offset == 7);
+  CHECK(file_body.size == 11);
+
+  http::ServerResponseBuilder bytes_response;
+  bytes_response.body.emplace<std::pmr::vector<std::byte>>().push_back(std::byte{0x42});
+  CHECK(std::get<std::pmr::vector<std::byte>>(bytes_response.body).size() == 1);
 }
 
 TEST_CASE("method: known verbs map to the enum and back") {
@@ -126,6 +154,7 @@ TEST_CASE("method: known verbs map to the enum and back") {
   CHECK_FALSE(http::parse_method("BIND").has_value());
   CHECK(http::to_string(http::Method::Propfind) == "PROPFIND");
   CHECK(http::to_string(http::Method::Mkcalendar) == "MKCALENDAR");
+  CHECK(http::to_string(static_cast<http::Method>(255)) == "UNKNOWN");
 }
 
 TEST_CASE("http_date_now produces an IMF-fixdate") {

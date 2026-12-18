@@ -21,9 +21,21 @@ cxx="$2"
 build_type="${3:-RelWithDebInfo}"
 build_dir="build/ci-${cc}"
 
+# Inside the Nix dev shell both gcc-built and clang-built dojio packages are
+# available; dojio's effect type tags require linking the one built with the
+# same compiler as kiwaii.
+dojio_pc_var="KIWAII_DOJIO_GCC_PKG_CONFIG"
+case "$cxx" in
+  *clang*) dojio_pc_var="KIWAII_DOJIO_CLANG_PKG_CONFIG" ;;
+esac
+if [[ -n "${!dojio_pc_var:-}" ]]; then
+  export PKG_CONFIG_PATH="${!dojio_pc_var}:${PKG_CONFIG_PATH:-}"
+fi
+
 cmake -G Ninja -S . -B "$build_dir" \
   -DCMAKE_BUILD_TYPE="$build_type" \
   -DKIWAII_LTO_OPT=OFF \
+  -DKIWAII_ENABLE_JSON_RPC=ON \
   -DCMAKE_C_COMPILER="$cc" \
   -DCMAKE_CXX_COMPILER="$cxx"
 cmake --build "$build_dir"

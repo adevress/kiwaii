@@ -36,13 +36,13 @@ constexpr std::string_view k_response = "HTTP/1.1 200 OK\r\n"
                                         "\r\n"
                                         "hello world\r\n";
 
-std::string make_big_body(std::size_t size) {
+std::string make_big_body(std::uint64_t size) {
   std::string body;
-  body.reserve(size);
-  while (body.size() < size) {
+  body.reserve(static_cast<std::size_t>(size));
+  while (static_cast<std::uint64_t>(body.size()) < size) {
     body += "kiwaii http/1.1 over io_uring line of compressible text\n";
   }
-  body.resize(size);
+  body.resize(static_cast<std::size_t>(size));
   return body;
 }
 
@@ -64,17 +64,26 @@ int main() {
     ankerl::nanobench::doNotOptimizeAway(result.step);
   });
 
-  http::Headers headers;
-  bench.run("headers set + get", [&] {
+  http::HeadersWriter headers;
+  bench.run("headers write set + get + finalize", [&] {
     headers.clear();
-    headers.set("content-type", "text/html; charset=utf-8");
-    headers.set("content-length", "13");
-    headers.set("server", "kiwaii/0.1");
-    const auto value = headers.get("Content-Type");
+    headers.set(http::header_names::content_type, "text/html; charset=utf-8");
+    headers.set(http::header_names::content_length, "13");
+    headers.set(http::header_names::server, "kiwaii/0.1");
+    const auto value = headers.get(http::header_names::content_type);
+    ankerl::nanobench::doNotOptimizeAway(value);
+    const auto blob = headers.finalize();
+    ankerl::nanobench::doNotOptimizeAway(blob->size());
+  });
+
+  bench.run("headers read parse + get", [&] {
+    auto reader = http::HeadersReader::create("content-type: text/html; charset=utf-8\r\ncontent-length: 13\r\n"
+                                              "server: kiwaii/0.1\r\n");
+    const auto value = reader->get(http::header_names::content_type);
     ankerl::nanobench::doNotOptimizeAway(value);
   });
 
-  const std::string big_body = make_big_body(64 * 1024);
+  const std::string big_body = make_big_body(64ULL * 1024);
   bench.run("gzip compress 64 KiB", [&] {
     const auto compressed = http::gzip_compress(big_body, 6);
     ankerl::nanobench::doNotOptimizeAway(compressed->size());
@@ -96,7 +105,7 @@ int main() {
   });
 
   // a minimal response built from the query: header + question + one A answer
-  std::vector<std::uint8_t> dns_response = dns::build_query(0x1234, "www.example.com", dns::RecordType::A);
+  std::vector<std::uint8_t> dns_response = dns::build_query(0x1234, "www.example.com", dns::RecordType::A).value();
   dns_response[2] = 0x81;
   dns_response[3] = 0x80;
   dns_response[6] = 0x00;

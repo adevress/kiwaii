@@ -1,29 +1,32 @@
-// kiwaii ping/pong throughput demo.
+// kiwaii direct-style HTTP ping/pong throughput demo.
 //
-// A single process runs an HTTP/1.1 server and an HTTP/1.1 client on two
-// separate threads (each with its own dojio::RingEngine) and measures the
-// request/response throughput of a trivial exchange:
+// A single-threaded direct-style HTTP/1.1 server runs on one core and one or
+// more client threads drive pipelined GET /ping requests over dedicated
+// keep-alive connections. Every request is a valid HTTP/1.1 exchange: the
+// client serializes and parses the protocol, the server parses requests and
+// returns 200 "pong" responses. Both sides are written as plain sequential code
+// inside dojio::effio fibers (no callbacks) and suspend directly on socket I/O.
 //
-//   client: GET /ping  ->  server: 200 "pong"
+// The demo reports both wall-clock throughput and throughput attributable to
+// one server CPU second (the target is >= 2,000,000 HTTP ping/pong requests per
+// second on a single server core).
 //
-// The client keeps --pipeline requests in flight at all times (HTTP/1.1
-// pipelining on a single keep-alive connection) so both engines stay busy and
-// the round-trip latency is hidden behind the pipeline depth. Everything is
-// asynchronous and single threaded per side: no blocking I/O, no per-request
-// syscall beyond the batched io_uring submissions.
-//
-// Usage: demo_http_ping_pong [--requests N] [--pipeline D] [--entries E] [--sqpoll]
+// Usage: demo_http_ping_pong [options]
 
+#include <time.h>
+
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <memory>
 #include <memory_resource>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -36,45 +39,41 @@ namespace http = kiwaii::http;
 namespace {
 
 struct Options {
-  std::uint64_t requests = 1'000'000;
-  std::uint64_t pipeline = 256;
+  std::uint64_t requests = 4'000'000;
+  std::uint64_t pipeline = 512;
+  std::uint32_t clients = 8;
   std::uint32_t entries = 4096;
   bool sqpoll = false;
 };
 
-/// The ping URL for a given port (the client rewrites the target to /quit).
-http::Url ping_url(std::uint16_t port) {
-  http::Url url;
-  url.scheme = "http";
-  url.host = "127.0.0.1";
-  url.port = port;
-  url.target = "/ping";
-  return url;
-}
-
 void print_usage() {
-  fmt::print("usage: demo_http_ping_pong [--requests N] [--pipeline D] [--entries E] [--sqpoll]\n"
-             "  --requests N   number of ping requests to send (default 1000000)\n"
-             "  --pipeline D   requests kept in flight (default 256)\n"
-             "  --entries E    io_uring ring entries (default 8192)\n"
+  fmt::print("usage: demo_http_ping_pong [--requests N] [--pipeline P] [--clients C] [--entries E] [--sqpoll]\n"
+             "  --requests N   total ping requests to send (default 4000000)\n"
+             "  --pipeline P   requests kept in flight per batch (default 512)\n"
+             "  --clients C    client threads / connections (default 8)\n"
+             "  --entries E    io_uring ring entries (default 4096)\n"
              "  --sqpoll       enable io_uring SQPOLL on both engines\n");
 }
 
 bool parse_options(int argc, char** argv, Options& options) {
   for (int i = 1; i < argc; i += 1) {
-    const std::string arg = argv[i];
+    const std::string_view arg = argv[i];
     if (arg == "--sqpoll") {
       options.sqpoll = true;
     } else if (arg == "--help" || arg == "-h") {
       print_usage();
       std::exit(0);
-    } else if ((arg == "--requests" || arg == "--pipeline" || arg == "--entries") && i + 1 < argc) {
+    } else if ((arg == "--requests" || arg == "--pipeline" || arg == "--batch" || arg == "--clients" ||
+                arg == "--entries") &&
+               i + 1 < argc) {
       i += 1;
       const auto value = std::strtoull(argv[i], nullptr, 10); // C API boundary
       if (arg == "--requests") {
         options.requests = value;
-      } else if (arg == "--pipeline") {
+      } else if (arg == "--pipeline" || arg == "--batch") {
         options.pipeline = value;
+      } else if (arg == "--clients") {
+        options.clients = static_cast<std::uint32_t>(value);
       } else {
         options.entries = static_cast<std::uint32_t>(value);
       }
@@ -84,28 +83,139 @@ bool parse_options(int argc, char** argv, Options& options) {
       return false;
     }
   }
-  return options.requests > 0 && options.pipeline > 0 && options.entries > 0;
+  return options.requests > 0 && options.pipeline > 0 && options.clients > 0 && options.entries > 0;
 }
 
-dojio::RingEngineOptions engine_options(const Options& options) {
-  dojio::RingEngineOptions engine_options;
-  engine_options.entries = options.entries;
-  engine_options.sqpoll = options.sqpoll;
-  return engine_options;
+double thread_cpu_seconds() {
+  struct timespec ts{};
+  ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); // C API boundary
+  return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
 
-/// Re-arms the watchdog timer until stop is requested, then stops the server.
-/// A free function keeps the recursive dojio timer callback a plain lambda.
-void arm_watchdog(dojio::RingEngine& engine, http::HttpServer& server, std::atomic<bool>& stop_flag) {
-  engine.submit(
-      dojio::Timer{std::chrono::milliseconds{50}},
-      [server_ptr = &server, stop = &stop_flag](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
-        if (stop->load()) {
-          server_ptr->stop();
-          return;
+std::atomic<std::uint16_t> g_server_port{0};
+std::atomic<bool> g_server_ready{false};
+std::atomic<bool> g_failed{false};
+std::atomic<double> g_server_cpu{0.0};
+
+http::Url ping_url(std::uint16_t port, std::string_view target) {
+  http::Url url;
+  url.scheme = "http";
+  url.host = "127.0.0.1";
+  url.port = port;
+  url.target.assign(target.data(), target.size());
+  return url;
+}
+
+void run_server(const Options& options) {
+  const dojio::effio::SchedulerOptions scheduler{.ring = {.entries = options.entries, .sqpoll = options.sqpoll}};
+  auto run = dojio::effio::run(scheduler, [&] {
+    http::ServerOptions server_options;
+    server_options.keep_alive_timeout = std::chrono::milliseconds{0};
+    server_options.header_read_timeout = std::chrono::milliseconds{0};
+    server_options.body_read_timeout = std::chrono::milliseconds{0};
+    server_options.write_timeout = std::chrono::milliseconds{0};
+    server_options.set_compression(false);
+    server_options.set_auto_date(false);
+    server_options.max_connections = options.clients + 4U;
+    server_options.read_buffer_size = 64 * 1024;
+    server_options.max_output_buffer_size = 8 * 1024 * 1024;
+    server_options.server_name = "";
+    auto server = http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0), std::move(server_options));
+    if (!server.has_value()) {
+      g_failed.store(true);
+      g_server_ready.store(true);
+      return;
+    }
+    g_server_port.store(server->port());
+    g_server_ready.store(true);
+    auto* server_ptr = &*server;
+    const double cpu_start = thread_cpu_seconds();
+    auto served = server->serve([server_ptr](const http::Request& request) -> http::ServerResponseBuilder {
+      if (request.path() == "/quit") {
+        server_ptr->stop();
+        http::ServerResponseBuilder response;
+        response.status = http::Status::Ok;
+        response.headers.set(http::header_names::content_type, "text/plain; charset=utf-8");
+        response.body = "bye";
+        return response;
+      }
+      http::ServerResponseBuilder response;
+      response.status = http::Status::Ok;
+      response.body = "pong";
+      return response;
+    });
+    g_server_cpu.store(thread_cpu_seconds() - cpu_start);
+    if (!served.has_value()) {
+      g_failed.store(true);
+    }
+  });
+  if (!run.has_value()) {
+    g_failed.store(true);
+    g_server_ready.store(true);
+  }
+}
+
+void run_client(const Options& options, std::uint16_t port, std::uint64_t request_count,
+                std::atomic<std::uint64_t>& completed, std::atomic<double>& max_elapsed) {
+  const dojio::effio::SchedulerOptions scheduler{.ring = {.entries = options.entries, .sqpoll = options.sqpoll}};
+  std::array<std::byte, 512 * 1024> client_arena_storage{};
+  std::pmr::monotonic_buffer_resource client_arena{client_arena_storage.data(), client_arena_storage.size(),
+                                                   std::pmr::get_default_resource()};
+  const auto start = std::chrono::steady_clock::now();
+  auto run = dojio::effio::run(scheduler, [&]() -> bool {
+    http::ClientOptions client_options;
+    client_options.resource = &client_arena;
+    client_options.request_timeout = std::chrono::milliseconds{0};
+    client_options.connect_timeout = std::chrono::milliseconds{0};
+    client_options.total_request_timeout = std::chrono::milliseconds{0};
+    client_options.compression = false;
+    client_options.user_agent = "kiwaii-demo";
+    client_options.max_idle_connections = 1;
+    auto client = http::Client::create(client_options);
+    if (!client.has_value()) {
+      return false;
+    }
+    auto connection = client->open(ping_url(port, "/"));
+    if (!connection.has_value()) {
+      return false;
+    }
+    std::vector<http::ClientRequestBuilder> batch;
+    batch.reserve(static_cast<std::size_t>(options.pipeline));
+    for (std::uint64_t i = 0; i < options.pipeline; i += 1) {
+      http::ClientRequestBuilder request;
+      request.method = http::Method::Get;
+      request.url.target = "/ping";
+      batch.push_back(std::move(request));
+    }
+    std::uint64_t remaining = request_count;
+    std::uint64_t local_completed = 0;
+    while (remaining > 0) {
+      {
+        auto responses = connection->pipeline(batch);
+        if (!responses.has_value()) {
+          return false;
         }
-        arm_watchdog(ring, *server_ptr, *stop);
-      });
+        for (const auto& response : *responses) {
+          if (http::value(response.status) != 200 || response.body != "pong") {
+            return false;
+          }
+          local_completed += 1;
+        }
+      }
+      client_arena.release();
+      remaining -= options.pipeline;
+    }
+    completed.fetch_add(local_completed);
+    auto closed = connection->close();
+    return closed.has_value();
+  });
+  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  double current = max_elapsed.load();
+  while (elapsed > current && !max_elapsed.compare_exchange_weak(current, elapsed)) {
+  }
+  if (!run.has_value() || !*run) {
+    g_failed.store(true);
+  }
 }
 
 } // namespace
@@ -116,179 +226,71 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  // One RingEngine per thread (share-nothing): the two engines never share an
-  // engine object and only communicate through these atomics (dojio rule #3).
-  std::atomic<std::uint16_t> server_port{0};
-  std::atomic<bool> server_ready{false};
-  std::atomic<bool> stop_server{false};
-  std::atomic<bool> client_ok{false};
+  std::thread server_thread([&options] { run_server(options); });
+  while (!g_server_ready.load()) {
+    std::this_thread::yield();
+  }
+  const std::uint16_t port = g_server_port.load();
+  if (port == 0) {
+    fmt::print(stderr, "server failed to start\n");
+    server_thread.join();
+    return 1;
+  }
 
-  // ---- server thread: one engine, one HttpServer, a registered-buffer pool ----
-  std::thread server_thread([&] {
-    auto engine = dojio::RingEngine::create(engine_options(options));
-    if (!engine.has_value()) {
-      fmt::print(stderr, "server: {}\n", engine.error().message);
-      server_ready.store(true);
-      return;
+  // Split the requested count across clients, rounding each share up to a full
+  // pipeline batch so every connection always sends full batches.
+  const std::uint64_t per_client_base = options.requests / options.clients;
+  const std::uint64_t remainder = options.requests % options.clients;
+  std::vector<std::uint64_t> client_counts(options.clients, 0);
+  std::uint64_t total_requests = 0;
+  for (std::uint32_t i = 0; i < options.clients; i += 1) {
+    std::uint64_t count = per_client_base + (i < remainder ? 1U : 0U);
+    if (count == 0) {
+      count = options.pipeline;
     }
+    count = ((count + options.pipeline - 1) / options.pipeline) * options.pipeline;
+    client_counts[i] = count;
+    total_requests += count;
+  }
 
-    // recycle every per-request allocation (request fields, response headers and
-    // body) in a pool owned by this thread
-    std::pmr::unsynchronized_pool_resource pool;
+  std::atomic<std::uint64_t> completed{0};
+  std::atomic<double> max_elapsed{0.0};
+  std::vector<std::thread> clients;
+  clients.reserve(options.clients);
+  for (std::uint32_t i = 0; i < options.clients; i += 1) {
+    clients.emplace_back([&, i] { run_client(options, port, client_counts[i], completed, max_elapsed); });
+  }
+  for (auto& client_thread : clients) {
+    client_thread.join();
+  }
 
-    http::ServerOptions server_options;
-    server_options.keep_alive_timeout = std::chrono::milliseconds{0}; // no idle timer on the hot path
-    server_options.compression = false;                               // no Accept-Encoding work
-    server_options.max_connections = 8;                               // one client, a few spare chunks
-    server_options.read_buffer_size = 8 * 1024;                       // registered chunk size
-    server_options.server_name = "kiwaii-demo";
-    server_options.resource = &pool;
-
-    // a fixed Date header: the handler sets it, so the server does not format a
-    // fresh IMF-fixdate on every response
-    const std::string date = http::http_date_now();
-
-    http::HttpServer* server_ptr = nullptr;
-    http::HttpServer server{
-        **engine, dojio::Ipv4Endpoint::loopback(0),
-        [date, pool_ptr = &pool, server_ptr_ptr = &server_ptr](const http::Request& request, http::Response& response) {
-          if (request.path() == "/quit") {
-            response = http::Response::make(http::Status::Ok, "bye", "text/plain; charset=utf-8", pool_ptr);
-            if (*server_ptr_ptr != nullptr) {
-              (*server_ptr_ptr)->stop();
-            }
-            return;
-          }
-          response = http::Response::make(http::Status::Ok, "pong", "text/plain; charset=utf-8", pool_ptr);
-          response.headers.set("date", date);
-        },
-        server_options};
-    if (!server.start()) {
-      server_ready.store(true);
-      return;
-    }
-    server_ptr = &server;
-    server_port.store(server.port());
-    server_ready.store(true);
-
-    // watchdog: lets the main thread ask the server to stop from another thread
-    arm_watchdog(**engine, server, stop_server);
-    (**engine).process(dojio::RingEngine::ProcessMode::Forever);
-  });
-
-  // ---- client thread: one engine, one pipelined connection ----
-  std::thread client_thread([&] {
-    while (!server_ready.load()) {
-      std::this_thread::yield();
-    }
-    const std::uint16_t port = server_port.load();
-    if (port == 0) {
-      return; // the server failed to start
-    }
-
-    auto engine = dojio::RingEngine::create(engine_options(options));
-    if (!engine.has_value()) {
-      fmt::print(stderr, "client: {}\n", engine.error().message);
-      return;
-    }
-
-    // recycle the request fields and the parsed response fields of this thread
-    std::pmr::unsynchronized_pool_resource pool;
-
+  // Ask the server to stop through the same direct-style client API.
+  auto stop_run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&]() -> bool {
     http::ClientOptions client_options;
-    client_options.timeout = std::chrono::milliseconds{0}; // no per-request timer
     client_options.compression = false;
-    client_options.user_agent = "kiwaii-demo";
-    client_options.resource = &pool;
-
-    http::HttpClient client{**engine, client_options};
-
-    // Client-side driver: keep `pipeline` requests in flight until `target`
-    // responses have been received, then stop the engine.
-    struct State {
-      using Ptr = dojio::SharedValue<State>;
-      dojio::RingEngine* engine = nullptr;
-      http::HttpClient* client = nullptr;
-      std::pmr::memory_resource* resource = nullptr;
-      http::Url ping;
-      std::uint64_t target = 0;
-      std::uint64_t pipeline = 0;
-      std::uint64_t sent = 0;
-      std::uint64_t received = 0;
-      bool done = false;
-      std::chrono::steady_clock::time_point start;
-      std::chrono::steady_clock::time_point end;
-
-      void fill(const Ptr& self) {
-        while (!self->done && self->sent < self->target && self->sent - self->received < self->pipeline) {
-          self->sent += 1;
-          self->client->request(
-              http::make_request(http::Method::Get, self->ping, {}, "text/plain; charset=utf-8", self->resource),
-              [self](dojio::Result<http::Response> response) {
-                if (self->done) {
-                  return;
-                }
-                self->received += 1;
-                if (!response.has_value()) {
-                  self->done = true;
-                  self->engine->request_stop();
-                  return;
-                }
-                if (self->received >= self->target) {
-                  self->done = true;
-                  self->end = std::chrono::steady_clock::now();
-                  self->engine->request_stop();
-                  return;
-                }
-                self->fill(self);
-              });
-        }
-      }
-    };
-
-    dojio::SharedValue<State> state = dojio::SharedValue<State>::make(std::pmr::new_delete_resource());
-    state->engine = &**engine;
-    state->client = &client;
-    state->resource = &pool;
-    state->ping = ping_url(port);
-    state->target = options.requests;
-    state->pipeline = options.pipeline;
-
-    client.connect(dojio::Ipv4Endpoint::loopback(port), [state](dojio::Result<void> connected) {
-      if (!connected.has_value()) {
-        fmt::print(stderr, "client: connect failed: {}\n",
-                   std::holds_alternative<dojio::IoError>(connected.error())
-                       ? std::get<dojio::IoError>(connected.error()).message()
-                       : std::string{"cancelled"});
-        state->engine->request_stop();
-        return;
-      }
-      state->start = std::chrono::steady_clock::now();
-      state->fill(state);
-    });
-    (**engine).process(dojio::RingEngine::ProcessMode::Forever);
-
-    if (state->received != options.requests) {
-      fmt::print(stderr, "client: only {} of {} responses received\n", state->received, options.requests);
-      return;
+    auto client = http::Client::create(client_options);
+    if (!client.has_value()) {
+      return false;
     }
-    client_ok.store(true);
-    const double seconds = std::chrono::duration<double>(state->end - state->start).count();
-    if (seconds <= 0.0) {
-      return;
-    }
-    const double requests_per_second = static_cast<double>(state->received) / seconds;
-    constexpr double pong_bytes = 4.0; // "pong"
-    fmt::print("kiwaii HTTP ping/pong (1 client thread, pipeline {}{})\n", options.pipeline,
-               options.sqpoll ? ", sqpoll" : "");
-    fmt::print("  server: 1 thread, registered-buffer pool, keep-alive, 1 connection\n");
-    fmt::print("  requests: {} in {:.3f} s\n", state->received, seconds);
-    fmt::print("  throughput: {:.0f} requests/s ({:.1f} MiB/s of \"pong\")\n", requests_per_second,
-               requests_per_second * pong_bytes / (1024.0 * 1024.0));
+    auto response = client->get(ping_url(port, "/quit"));
+    return response.has_value();
   });
-
-  client_thread.join();
-  stop_server.store(true);
+  (void)stop_run;
   server_thread.join();
-  return client_ok.load() ? 0 : 1;
+
+  const double cpu = g_server_cpu.load();
+  const double wall = max_elapsed.load();
+  const bool ok = !g_failed.load() && completed.load() == total_requests && total_requests > 0;
+  const double wall_rps = wall > 0.0 ? static_cast<double>(completed.load()) / wall : 0.0;
+  const double cpu_rps = cpu > 0.0 ? static_cast<double>(completed.load()) / cpu : 0.0;
+  fmt::print("kiwaii HTTP ping/pong: {} server thread + {} client thread(s), pipeline {} (entries {}{})\n", 1,
+             options.clients, options.pipeline, options.entries, options.sqpoll ? ", sqpoll" : "");
+  fmt::print("  completed: {} / {} requests\n", completed.load(), total_requests);
+  fmt::print("  wall time: {:.3f} s, throughput: {:.0f} requests/s\n", wall, wall_rps);
+  fmt::print("  server CPU: {:.3f} s, server throughput per CPU second: {:.0f} requests/s\n", cpu, cpu_rps);
+  if (!ok) {
+    fmt::print(stderr, "ping/pong demo failed\n");
+    return 1;
+  }
+  return 0;
 }

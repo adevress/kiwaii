@@ -2,395 +2,313 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cstddef>
-#include <memory_resource>
-#include <span>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include <dojio/contracts.hpp>
-#include <dojio/dojio_memory.hpp>
-#include <dojio/fd.hpp>
-#include <dojio/operations.hpp>
-#include <dojio/result.hpp>
+#include <dojio/dojio.hpp>
 
 #include <kiwaii/dns/name.hpp>
-#include <kiwaii/dns/resolv_conf.hpp>
+#include <kiwaii/siphash.hpp>
+
+#include "../net_io.hpp"
+#include "dns_internal.hpp"
 
 namespace kiwaii::dns {
 
 namespace {
 
-/// Maximum size of one TCP read chunk.
-constexpr std::uint64_t tcp_chunk_size = 4096;
+/// Key of a cached answer: a normalized (lowercase, no trailing dot) name and
+/// the queried record type.
+struct CacheKey {
+  std::string name;
+  RecordType type = RecordType::A;
 
-/// One in-flight resolution: a UDP query with retransmissions and a TCP
-/// fallback when the response is truncated. Every reactor callback captures a
-/// dojio::SharedValue to the query by value.
-class Query {
-public:
-  /// Shared owner of a Query, captured by every reactor callback.
-  using Ptr = dojio::SharedValue<Query>;
-
-  Query(dojio::RingEngine& engine, const ResolverOptions& options, std::vector<dojio::Ipv4Endpoint> servers,
-        std::vector<std::string> candidates, RecordType type, ResolveCallback callback, std::uint16_t id)
-      : engine_(engine), options_(options), servers_(std::move(servers)), candidates_(std::move(candidates)),
-        type_(type), callback_(std::move(callback)), id_(id) {}
-
-  void start(const Ptr& self) { start_candidate(self); }
-
-private:
-  enum class TcpStage : std::uint8_t { Length, Body };
-
-  // ---- candidate / server progression ------------------------------------
-
-  void start_candidate(const Ptr& self) {
-    if (done_) {
-      return;
-    }
-    wire_query_ = build_query(id_, candidates_[candidate_index_], type_, RecordClass::In, options_.recursion_desired);
-    attempt_ = 0;
-    server_index_ = 0;
-    start_udp(self);
-  }
-
-  void retry_or_fail(const Ptr& self, dojio::ErrorCode error) {
-    if (done_) {
-      return;
-    }
-    close_fd();
-    attempt_ += 1;
-    if (attempt_ < options_.attempts) {
-      start_udp(self);
-      return;
-    }
-    attempt_ = 0;
-    server_index_ += 1;
-    if (server_index_ < servers_.size()) {
-      start_udp(self);
-      return;
-    }
-    complete(tl::unexpected(error));
-  }
-
-  // ---- UDP ---------------------------------------------------------------
-
-  void start_udp(const Ptr& self) {
-    if (done_) {
-      return;
-    }
-    close_fd();
-    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
-    if (!sock.has_value()) {
-      complete(tl::unexpected(sock.error()));
-      return;
-    }
-    fd_ = *sock;
-    engine_.submit(
-        dojio::connect(fd_, servers_[server_index_]),
-        [self](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) { self->udp_connected(self, std::move(r)); });
-  }
-
-  void udp_connected(const Ptr& self, dojio::Result<dojio::ConnectResult> r) {
-    if (done_) {
-      return;
-    }
-    if (!r.has_value()) {
-      retry_or_fail(self, r.error());
-      return;
-    }
-    arm_timer(self);
-    engine_.submit(dojio::send(fd_, wire_query_),
-                   [self](dojio::RingEngine&, dojio::Result<dojio::SendResult<std::vector<std::uint8_t>>> sr) {
-                     self->udp_sent(self, std::move(sr));
-                   });
-  }
-
-  void udp_sent(const Ptr& self, dojio::Result<dojio::SendResult<std::vector<std::uint8_t>>> r) {
-    if (done_) {
-      return;
-    }
-    if (!r.has_value()) {
-      retry_or_fail(self, r.error());
-      return;
-    }
-    std::vector<std::uint8_t> buffer(static_cast<std::size_t>(options_.max_udp_response), 0);
-    engine_.submit(dojio::recv(fd_, std::move(buffer)),
-                   [self](dojio::RingEngine&, dojio::Result<dojio::RecvResult<std::vector<std::uint8_t>>> rr) {
-                     self->udp_received(self, std::move(rr));
-                   });
-  }
-
-  void udp_received(const Ptr& self, dojio::Result<dojio::RecvResult<std::vector<std::uint8_t>>> r) {
-    if (done_) {
-      return;
-    }
-    cancel_timer();
-    if (!r.has_value() || r->size == 0) {
-      retry_or_fail(self, r.has_value() ? dojio::ErrorCode{dojio::IoError{-ECONNRESET}} : r.error());
-      return;
-    }
-    auto message = parse_message(std::span<const std::uint8_t>(r->buffer.data(), static_cast<std::size_t>(r->size)));
-    if (!message.has_value()) {
-      retry_or_fail(self, message.error());
-      return;
-    }
-    if (message->id != id_) {
-      retry_or_fail(self, dojio::IoError{-EBADMSG});
-      return;
-    }
-    if (message->truncated) {
-      start_tcp(self); // retry over TCP (RFC 1035 section 4.2.2)
-      return;
-    }
-    handle_response(self, std::move(*message));
-  }
-
-  // ---- TCP fallback ------------------------------------------------------
-
-  void start_tcp(const Ptr& self) {
-    if (done_) {
-      return;
-    }
-    close_fd();
-    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
-                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
-    if (!sock.has_value()) {
-      complete(tl::unexpected(sock.error()));
-      return;
-    }
-    fd_ = *sock;
-    tcp_accum_.clear();
-    tcp_send_offset_ = 0;
-    tcp_stage_ = TcpStage::Length;
-    engine_.submit(
-        dojio::connect(fd_, servers_[server_index_]),
-        [self](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) { self->tcp_connected(self, std::move(r)); });
-  }
-
-  void tcp_connected(const Ptr& self, dojio::Result<dojio::ConnectResult> r) {
-    if (done_) {
-      return;
-    }
-    if (!r.has_value()) {
-      retry_or_fail(self, r.error());
-      return;
-    }
-    arm_timer(self);
-    // DNS over TCP frames the message with a two-byte length prefix (RFC 1035 4.2.2)
-    tcp_send_buf_.clear();
-    tcp_send_buf_.push_back(static_cast<std::uint8_t>((wire_query_.size() >> 8) & 0xFF));
-    tcp_send_buf_.push_back(static_cast<std::uint8_t>(wire_query_.size() & 0xFF));
-    tcp_send_buf_.insert(tcp_send_buf_.end(), wire_query_.begin(), wire_query_.end());
-    tcp_send_offset_ = 0;
-    submit_tcp_send(self);
-  }
-
-  void submit_tcp_send(const Ptr& self) {
-    const std::string_view view{reinterpret_cast<const char*>(tcp_send_buf_.data()) + tcp_send_offset_,
-                                tcp_send_buf_.size() - tcp_send_offset_};
-    engine_.submit(dojio::send(fd_, view),
-                   [self](dojio::RingEngine&, dojio::Result<dojio::SendResult<std::string_view>> r) {
-                     self->tcp_sent(self, std::move(r));
-                   });
-  }
-
-  void tcp_sent(const Ptr& self, dojio::Result<dojio::SendResult<std::string_view>> r) {
-    if (done_) {
-      return;
-    }
-    if (!r.has_value() || r->size == 0) {
-      retry_or_fail(self, r.has_value() ? dojio::ErrorCode{dojio::IoError{-EIO}} : r.error());
-      return;
-    }
-    tcp_send_offset_ += r->size;
-    if (tcp_send_offset_ < tcp_send_buf_.size()) {
-      submit_tcp_send(self);
-      return;
-    }
-    submit_tcp_recv(self);
-  }
-
-  void submit_tcp_recv(const Ptr& self) {
-    std::vector<std::uint8_t> chunk(static_cast<std::size_t>(tcp_chunk_size), 0);
-    engine_.submit(dojio::recv(fd_, std::move(chunk)),
-                   [self](dojio::RingEngine&, dojio::Result<dojio::RecvResult<std::vector<std::uint8_t>>> r) {
-                     self->tcp_received(self, std::move(r));
-                   });
-  }
-
-  void tcp_received(const Ptr& self, dojio::Result<dojio::RecvResult<std::vector<std::uint8_t>>> r) {
-    if (done_) {
-      return;
-    }
-    if (!r.has_value() || r->size == 0) {
-      retry_or_fail(self, r.has_value() ? dojio::ErrorCode{dojio::IoError{-ECONNRESET}} : r.error());
-      return;
-    }
-    tcp_accum_.insert(tcp_accum_.end(), r->buffer.begin(), r->buffer.begin() + static_cast<std::ptrdiff_t>(r->size));
-    if (tcp_stage_ == TcpStage::Length) {
-      if (tcp_accum_.size() < 2) {
-        submit_tcp_recv(self);
-        return;
-      }
-      tcp_body_length_ = (static_cast<std::uint64_t>(tcp_accum_[0]) << 8) | static_cast<std::uint64_t>(tcp_accum_[1]);
-      tcp_stage_ = TcpStage::Body;
-    }
-    if (tcp_accum_.size() < 2 + tcp_body_length_) {
-      submit_tcp_recv(self);
-      return;
-    }
-    cancel_timer();
-    auto message =
-        parse_message(std::span<const std::uint8_t>(tcp_accum_.data() + 2, static_cast<std::size_t>(tcp_body_length_)));
-    if (!message.has_value()) {
-      retry_or_fail(self, message.error());
-      return;
-    }
-    if (message->id != id_) {
-      retry_or_fail(self, dojio::IoError{-EBADMSG});
-      return;
-    }
-    handle_response(self, std::move(*message));
-  }
-
-  // ---- shared helpers ----------------------------------------------------
-
-  void arm_timer(const Ptr& self) {
-    timer_generation_ += 1;
-    const std::uint64_t generation = timer_generation_;
-    timer_id_ = engine_.submit(dojio::Timer{options_.timeout},
-                               [self, generation](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> r) {
-                                 if (self->timer_generation_ != generation) {
-                                   return;
-                                 }
-                                 self->timer_id_ = dojio::k_invalid_operation_id;
-                                 if (!r.has_value() || self->done_) {
-                                   return;
-                                 }
-                                 self->retry_or_fail(self, dojio::IoError{-ETIMEDOUT});
-                               });
-  }
-
-  void cancel_timer() {
-    if (timer_id_.value != 0) {
-      engine_.cancel(timer_id_);
-      timer_id_ = dojio::k_invalid_operation_id;
-    }
-  }
-
-  void close_fd() {
-    if (fd_) {
-      engine_.submit(dojio::close(fd_), [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
-      fd_ = dojio::FileDescriptor{-1};
-    }
-  }
-
-  void handle_response(const Ptr& self, Message message) {
-    if (message.rcode == ResponseCode::NameError) {
-      // NXDOMAIN: try the next search-domain candidate, if any
-      if (candidate_index_ + 1 < candidates_.size()) {
-        candidate_index_ += 1;
-        start_candidate(self);
-        return;
-      }
-      complete(tl::unexpected(dojio::IoError{-ENOENT}));
-      return;
-    }
-    if (message.rcode != ResponseCode::NoError) {
-      complete(tl::unexpected(dojio::IoError{-EIO}));
-      return;
-    }
-    complete(std::move(message.answers));
-  }
-
-  void complete(dojio::Result<std::vector<ResourceRecord>> result) {
-    if (done_) {
-      return;
-    }
-    done_ = true;
-    cancel_timer();
-    close_fd();
-    ResolveCallback callback = std::move(callback_);
-    callback(std::move(result));
-  }
-
-  dojio::RingEngine& engine_;
-  ResolverOptions options_;
-  std::vector<dojio::Ipv4Endpoint> servers_;
-  std::vector<std::string> candidates_;
-  RecordType type_;
-  ResolveCallback callback_;
-  std::uint16_t id_;
-  std::uint64_t candidate_index_ = 0;
-  std::uint64_t server_index_ = 0;
-  std::uint32_t attempt_ = 0;
-  std::vector<std::uint8_t> wire_query_;
-  dojio::FileDescriptor fd_;
-  dojio::OperationId timer_id_{dojio::k_invalid_operation_id};
-  std::uint64_t timer_generation_ = 0;
-  bool done_ = false;
-  // TCP state
-  TcpStage tcp_stage_ = TcpStage::Length;
-  std::vector<std::uint8_t> tcp_send_buf_;
-  std::uint64_t tcp_send_offset_ = 0;
-  std::vector<std::uint8_t> tcp_accum_;
-  std::uint64_t tcp_body_length_ = 0;
+  bool operator==(const CacheKey& other) const noexcept { return type == other.type && name == other.name; }
 };
+
+/// Keyed SipHash-2-4 hash for DNS cache keys (defends against offline hash-flooding DoS).
+struct CacheKeyHash {
+  std::uint64_t key_low = 0;
+  std::uint64_t key_high = 0;
+
+  [[nodiscard]] std::size_t operator()(const CacheKey& cache_key) const noexcept {
+    const std::uint64_t name_len = static_cast<std::uint64_t>(cache_key.name.size());
+    const std::uint16_t type_value = static_cast<std::uint16_t>(cache_key.type);
+    const std::uint64_t h = kiwaii::siphash_detail::siphash24_with(
+        name_len + 2U,
+        [&cache_key, name_len, type_value](std::uint64_t i) -> unsigned char {
+          if (i < name_len) {
+            return static_cast<unsigned char>(cache_key.name[static_cast<std::size_t>(i)]);
+          }
+          if (i == name_len) {
+            return static_cast<unsigned char>(type_value & 0xFFU);
+          }
+          return static_cast<unsigned char>((type_value >> 8U) & 0xFFU);
+        },
+        key_low, key_high);
+    return static_cast<std::size_t>(h);
+  }
+};
+
+/// Filters answer records to those whose owner name matches query_name or a
+/// verified CNAME chain starting at query_name (all in RecordClass::In),
+/// preventing off-owner DNS cache poisoning.
+std::vector<ResourceRecord> filter_valid_answers(const std::string& query_name,
+                                                 const std::vector<ResourceRecord>& answers) {
+  constexpr std::uint32_t k_max_cname_depth = 8;
+  std::unordered_set<std::string> allowed_owners;
+  allowed_owners.insert(query_name);
+
+  std::string current = query_name;
+  for (std::uint32_t depth = 0; depth < k_max_cname_depth; depth += 1) {
+    bool advanced = false;
+    for (const auto& record : answers) {
+      if (record.klass != RecordClass::In || record.type != RecordType::Cname) {
+        continue;
+      }
+      const auto* target = std::get_if<NameRecord>(&record.data);
+      if (target == nullptr || !is_valid_name(target->target)) {
+        continue;
+      }
+      if (normalize_name(record.name) == current) {
+        const std::string next = normalize_name(target->target);
+        if (allowed_owners.insert(next).second) {
+          current = next;
+          advanced = true;
+        }
+        break;
+      }
+    }
+    if (!advanced) {
+      break;
+    }
+  }
+
+  std::vector<ResourceRecord> filtered;
+  filtered.reserve(answers.size());
+  for (const auto& record : answers) {
+    if (record.klass == RecordClass::In && allowed_owners.find(normalize_name(record.name)) != allowed_owners.end()) {
+      filtered.push_back(record);
+    }
+  }
+  return filtered;
+}
+
+struct CacheEntry {
+  std::vector<ResourceRecord> records;
+  std::chrono::steady_clock::time_point expiry;
+  std::uint64_t bytes = 0;
+};
+
+/// Adds two sizes without allowing an overflow to bypass the cache budget.
+[[nodiscard]] std::uint64_t saturated_add(std::uint64_t a, std::uint64_t b) noexcept {
+  return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
+
+[[nodiscard]] std::uint64_t saturated_multiply(std::uint64_t a, std::uint64_t b) noexcept {
+  return a != 0 && b > UINT64_MAX / a ? UINT64_MAX : a * b;
+}
+
+/// Estimates owned storage conservatively. Capacity is used instead of size so
+/// spare vector/string capacity cannot sit outside the accounting. The fixed
+/// object sizes are included once per entry/record; allocator metadata is not
+/// included, so this is a budget estimate rather than an RSS measurement.
+[[nodiscard]] std::uint64_t record_payload_bytes(const ResourceRecord& record) {
+  std::uint64_t bytes = record.name.capacity();
+  std::visit(
+      [&bytes](const auto& data) {
+        using Data = std::decay_t<decltype(data)>;
+        if constexpr (std::is_same_v<Data, NameRecord>) {
+          bytes = saturated_add(bytes, data.target.capacity());
+        } else if constexpr (std::is_same_v<Data, TxtRecord>) {
+          bytes = saturated_add(bytes, saturated_multiply(data.strings.capacity(), sizeof(std::string)));
+          for (const auto& value : data.strings) {
+            bytes = saturated_add(bytes, value.capacity());
+          }
+        } else if constexpr (std::is_same_v<Data, RawRecord>) {
+          bytes = saturated_add(bytes, data.data.capacity());
+        }
+      },
+      record.data);
+  return bytes;
+}
+
+[[nodiscard]] std::uint64_t entry_bytes(const CacheKey& key, const CacheEntry& entry) {
+  std::uint64_t bytes = saturated_add(sizeof(CacheKey) + sizeof(CacheEntry), key.name.capacity());
+  bytes = saturated_add(bytes, saturated_multiply(entry.records.capacity(), sizeof(ResourceRecord)));
+  for (const auto& record : entry.records) {
+    bytes = saturated_add(bytes, record_payload_bytes(record));
+  }
+  return bytes;
+}
 
 } // namespace
 
-Resolver::Resolver(dojio::RingEngine& engine, ResolverOptions options, std::vector<dojio::Ipv4Endpoint> nameservers)
-    : engine_(&engine), options_(std::move(options)), nameservers_(std::move(nameservers)) {}
+struct Resolver::Impl {
+  Impl(ResolverOptions opts, Client dns_client)
+      : options(std::move(opts)), client(std::move(dns_client)), cache(0, make_hasher()) {}
 
-tl::expected<Resolver, dojio::DojioError> Resolver::create(dojio::RingEngine& engine, ResolverOptions options) {
-  std::vector<dojio::Ipv4Endpoint> servers = options.nameservers;
-  if (servers.empty()) {
-    auto conf = load_resolv_conf();
-    if (!conf.has_value()) {
-      return tl::unexpected(dojio::DojioError{dojio::ErrorOpcode::NotSupported,
-                                              "dns: cannot read /etc/resolv.conf and no nameserver was provided"});
+  static CacheKeyHash make_hasher() {
+    const auto [k0, k1] = kiwaii::detail::random_siphash_key();
+    return CacheKeyHash{k0, k1};
+  }
+
+  void account_erase(std::uint64_t bytes) noexcept {
+    // Keep the accounting fail-closed even if an invariant is ever broken.
+    cache_bytes = bytes > cache_bytes ? UINT64_MAX : cache_bytes - bytes;
+  }
+
+  [[nodiscard]] std::optional<std::vector<ResourceRecord>> lookup(const std::string& name, RecordType type) {
+    const CacheKey key{name, type};
+    const auto it = cache.find(key);
+    if (it == cache.end()) {
+      return std::nullopt;
     }
-    for (const auto& nameserver : conf->nameservers) {
-      auto endpoint = dojio::Ipv4Endpoint::parse(nameserver.address, nameserver.port);
-      if (endpoint.has_value()) {
-        servers.push_back(*endpoint); // IPv6 nameservers cannot be queried over dojio's IPv4 connect
+    if (it->second.expiry <= std::chrono::steady_clock::now()) {
+      account_erase(it->second.bytes);
+      cache.erase(it);
+      return std::nullopt;
+    }
+    return it->second.records;
+  }
+
+  void store(const std::string& name, RecordType type, const std::vector<ResourceRecord>& records) {
+    constexpr std::size_t k_max_cached_records_per_entry = 64;
+    if (records.empty() || records.size() > k_max_cached_records_per_entry || options.max_entries == 0 ||
+        options.max_cache_bytes == 0 || options.max_ttl.count() <= 0) {
+      return;
+    }
+    // RFC 2181 section 8: TTL values with MSB set (>= 2^31) must be treated as 0.
+    auto effective_ttl = [](std::uint32_t raw) noexcept -> std::uint32_t { return raw >= 0x80000000U ? 0U : raw; };
+    std::uint32_t ttl = effective_ttl(records.front().ttl);
+    for (const auto& record : records) {
+      const std::uint32_t rt = effective_ttl(record.ttl);
+      ttl = std::min(ttl, rt);
+    }
+    if (ttl == 0) {
+      return; // do not retain an answer past its authoritative lifetime
+    }
+    const auto max_seconds = static_cast<std::uint64_t>(options.max_ttl.count());
+    ttl = static_cast<std::uint32_t>(std::min<std::uint64_t>(ttl, max_seconds));
+    CacheKey key{name, type};
+    CacheEntry entry{records, std::chrono::steady_clock::now() + std::chrono::seconds{ttl}, 0};
+    entry.bytes = entry_bytes(key, entry);
+    if (entry.bytes == UINT64_MAX || entry.bytes > options.max_cache_bytes) {
+      return;
+    }
+
+    // Remove an existing value before making room so replacement is accounted
+    // exactly once and cannot temporarily exceed either configured bound.
+    if (const auto existing = cache.find(key); existing != cache.end()) {
+      account_erase(existing->second.bytes);
+      cache.erase(existing);
+    }
+    evict_if_full(entry.bytes);
+    if (cache_bytes > options.max_cache_bytes || entry.bytes > options.max_cache_bytes - cache_bytes) {
+      return;
+    }
+    cache_bytes += entry.bytes;
+    cache.emplace(std::move(key), std::move(entry));
+  }
+
+  void evict_if_full(std::uint64_t incoming_bytes) {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = cache.begin(); it != cache.end();) {
+      if (it->second.expiry <= now) {
+        account_erase(it->second.bytes);
+        it = cache.erase(it);
+      } else {
+        ++it;
       }
     }
-    if (options.search.empty()) {
-      options.search = conf->search;
+    while (!cache.empty()) {
+      // The subtraction is evaluated only after the upper-bound check, so a
+      // broken accounting invariant cannot wrap and make room appear available.
+      if (static_cast<std::uint64_t>(cache.size()) < options.max_entries && cache_bytes <= options.max_cache_bytes &&
+          incoming_bytes <= options.max_cache_bytes - cache_bytes) {
+        break;
+      }
+      const auto victim = std::min_element(
+          cache.begin(), cache.end(), [](const auto& a, const auto& b) { return a.second.expiry < b.second.expiry; });
+      account_erase(victim->second.bytes);
+      cache.erase(victim);
     }
-    options.timeout = std::chrono::milliseconds{conf->timeout_ms};
-    options.attempts = conf->attempts;
   }
-  if (servers.empty()) {
-    return tl::unexpected(
-        dojio::DojioError{dojio::ErrorOpcode::NotSupported, "dns: no usable IPv4 nameserver configured"});
+
+  ResolverOptions options;
+  Client client;
+  std::unordered_map<CacheKey, CacheEntry, CacheKeyHash> cache;
+  std::uint64_t cache_bytes = 0;
+};
+
+Resolver::Resolver(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Resolver::Resolver(Resolver&& other) noexcept = default;
+Resolver& Resolver::operator=(Resolver&& other) noexcept = default;
+Resolver::~Resolver() = default;
+
+dojio::Result<Resolver> Resolver::create(ResolverOptions options) {
+  if (auto hydrated = detail::hydrate_from_resolv_conf(options.client, &options.search); !hydrated.has_value()) {
+    return tl::unexpected(hydrated.error());
   }
-  return Resolver(engine, std::move(options), std::move(servers));
+  for (auto& domain : options.search) {
+    if (!is_valid_name(domain)) {
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+    }
+    domain = normalize_name(domain);
+  }
+  auto client = Client::create(options.client);
+  if (!client.has_value()) {
+    return tl::unexpected(client.error());
+  }
+  return Resolver{std::make_unique<Impl>(std::move(options), std::move(*client))};
 }
 
-void Resolver::resolve(std::string_view name, RecordType type, ResolveCallback callback) {
+bool Resolver::valid() const noexcept { return static_cast<bool>(impl_); }
+
+const ResolverOptions& Resolver::options() const noexcept {
+  static const ResolverOptions empty{};
+  return impl_ ? impl_->options : empty;
+}
+
+dojio::Result<std::vector<ResourceRecord>> Resolver::resolve(std::string_view name, RecordType type) {
+  if (!impl_) {
+    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+  }
+  return kiwaii::detail::run_with_timeout(
+      impl_->options.client.total_timeout,
+      [&]() -> dojio::Result<std::vector<ResourceRecord>> { return resolve_impl(name, type); });
+}
+
+dojio::Result<std::vector<ResourceRecord>> Resolver::resolve_impl(std::string_view name, RecordType type) {
   const std::string normalized = normalize_name(name);
+  if (!is_valid_name(normalized)) {
+    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+  }
   const bool fully_qualified = !name.empty() && name.back() == '.';
 
-  // resolv.conf(5) search semantics: a name with at least `ndots` dots is tried
-  // as an absolute name first, then through the search list; below the
-  // threshold the search list is tried first. An explicit trailing dot means
-  // the name is already absolute and no search domain is appended.
   std::vector<std::string> candidates;
   if (fully_qualified) {
     candidates.push_back(normalized);
   } else {
     const auto dots = static_cast<std::uint32_t>(std::count(normalized.begin(), normalized.end(), '.'));
-    const bool absolute_first = dots >= options_.ndots;
+    const bool absolute_first = dots >= impl_->options.ndots;
     if (absolute_first) {
       candidates.push_back(normalized);
     }
-    for (const auto& domain : options_.search) {
+    for (const auto& domain : impl_->options.search) {
       if (!domain.empty()) {
-        candidates.push_back(normalized + "." + domain);
+        std::string combined = normalized + "." + domain;
+        if (is_valid_name(combined)) {
+          candidates.push_back(std::move(combined));
+        }
       }
     }
     if (!absolute_first) {
@@ -398,11 +316,78 @@ void Resolver::resolve(std::string_view name, RecordType type, ResolveCallback c
     }
   }
 
-  const std::uint16_t id = next_id_;
-  next_id_ = static_cast<std::uint16_t>(next_id_ + 1);
-  auto query = dojio::SharedValue<Query>::make(std::pmr::new_delete_resource(), *engine_, options_, nameservers_,
-                                               std::move(candidates), type, std::move(callback), id);
-  query->start(query);
+  for (const auto& candidate : candidates) {
+    if (auto hit = impl_->lookup(candidate, type); hit.has_value()) {
+      return std::move(*hit);
+    }
+  }
+
+  for (std::uint64_t index = 0; index < static_cast<std::uint64_t>(candidates.size()); index += 1) {
+    const std::string& candidate = candidates[static_cast<std::size_t>(index)];
+    auto message = impl_->client.query(candidate, type);
+    if (!message.has_value()) {
+      if (dojio::effio::check_cancelled()) {
+        return tl::unexpected(dojio::ErrorCode{dojio::Cancelled{}});
+      }
+      return tl::unexpected(message.error());
+    }
+    if (message->rcode == ResponseCode::NameError) {
+      if (index + 1 < static_cast<std::uint64_t>(candidates.size())) {
+        continue;
+      }
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOENT}});
+    }
+    if (message->rcode != ResponseCode::NoError) {
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+    }
+    auto valid_answers = filter_valid_answers(candidate, message->answers);
+    impl_->store(candidate, type, valid_answers);
+    return valid_answers;
+  }
+  return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOENT}});
+}
+
+dojio::Result<std::vector<dojio::IpEndpoint>> Resolver::lookup_host(std::string_view name, std::uint16_t port) {
+  if (!impl_) {
+    return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+  }
+  return kiwaii::detail::run_with_timeout(
+      impl_->options.client.total_timeout,
+      [&]() -> dojio::Result<std::vector<dojio::IpEndpoint>> { return lookup_host_impl(name, port); });
+}
+
+dojio::Result<std::vector<dojio::IpEndpoint>> Resolver::lookup_host_impl(std::string_view name, std::uint16_t port) {
+  auto ipv4 = resolve_impl(name, RecordType::A);
+  if (ipv4.has_value()) {
+    std::vector<dojio::IpEndpoint> endpoints;
+    for (const auto& record : *ipv4) {
+      if (const auto* a = std::get_if<ARecord>(&record.data); a != nullptr) {
+        endpoints.emplace_back(dojio::Ipv4Endpoint{a->address, port});
+      }
+    }
+    if (!endpoints.empty()) {
+      return endpoints;
+    }
+  }
+  auto ipv6 = resolve_impl(name, RecordType::Aaaa);
+  if (ipv6.has_value()) {
+    std::vector<dojio::IpEndpoint> endpoints;
+    for (const auto& record : *ipv6) {
+      if (const auto* aaaa = std::get_if<AaaaRecord>(&record.data); aaaa != nullptr) {
+        endpoints.emplace_back(dojio::Ipv6Endpoint{aaaa->address, port});
+      }
+    }
+    if (!endpoints.empty()) {
+      return endpoints;
+    }
+  }
+  if (!ipv4.has_value()) {
+    return tl::unexpected(ipv4.error());
+  }
+  if (!ipv6.has_value()) {
+    return tl::unexpected(ipv6.error());
+  }
+  return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ENOENT}});
 }
 
 } // namespace kiwaii::dns

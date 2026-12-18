@@ -1,14 +1,14 @@
 {
-  description = "kiwaii - asynchronous HTTP/1.1 client and server built on dojio";
+  description = "kiwaii - direct-style asynchronous HTTP/1.1 and DNS toolkit built on dojio effio";
 
   inputs = {
     # nixos-25.11 provides llvmPackages_18.clang-tools and go-task; the same
     # collection is the default of `nixpkgs` in default.nix
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
-    # dojio 0.4.0 release commit. The v0.4.0 tag points at an earlier commit
-    # whose recipe cannot parse its own version, so the release commit on main
-    # is pinned instead. Its upstream recipe provides packages.<system>.dojio.
-    dojio.url = "github:radiostreams/dojio/ca0e0cb86e1f5a86262a8630056da16a7ede6671";
+    # dojio main branch, which provides the Effio effect-handler API.
+    # Its upstream recipe provides packages.<system>.dojio and
+    # packages.<system>.dojio-clang.
+    dojio.url = "github:radiostreams/dojio/main";
     dojio.inputs.nixpkgs.follows = "nixpkgs";
   };
 
@@ -73,6 +73,8 @@
         system: pkgs:
         let
           kiwaii = self.packages.${system}.kiwaii-clang;
+          dojio-gcc = dojio.packages.${system}.dojio;
+          dojio-clang = dojio.packages.${system}.dojio-clang;
           exportFetchContent = nixpkgs.lib.concatStringsSep "\n" (
             nixpkgs.lib.mapAttrsToList (
               name: path:
@@ -91,6 +93,13 @@
               cacert
               go-task
             ];
+            env = {
+              # dojio's effect type tags are header-inline statics: a kiwaii
+              # binary must link the dojio build made with the same compiler.
+              # The build scripts prepend the matching pkg-config directory.
+              KIWAII_DOJIO_GCC_PKG_CONFIG = "${dojio-gcc}/lib/pkgconfig";
+              KIWAII_DOJIO_CLANG_PKG_CONFIG = "${dojio-clang}/lib/pkgconfig";
+            };
             shellHook = ''
               ${exportFetchContent}
             '';

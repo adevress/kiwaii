@@ -36,7 +36,28 @@ TEST_CASE("response parser: chunked response with trailers") {
       parser.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\nX-T: 1\r\n\r\n");
   CHECK(r.step == http::ResponseParser::Step::Message);
   CHECK(parser.response().body == "abcde");
-  CHECK(*parser.response().header("x-t") == "1");
+  CHECK(*parser.response().trailers.get("x-t") == "1");
+}
+
+TEST_CASE("response parser: trailer field count is capped") {
+  const auto make_response = [](std::uint64_t fields) {
+    std::string response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    for (std::uint64_t i = 0; i < fields; i += 1) {
+      response += "X-T: v\r\n";
+    }
+    response += "\r\n";
+    return response;
+  };
+
+  const std::string accepted_response = make_response(http::max_trailer_fields);
+  http::ResponseParser accepted{k_max_header};
+  CHECK(accepted.feed(accepted_response).step == http::ResponseParser::Step::Message);
+
+  const std::string rejected_response = make_response(http::max_trailer_fields + 1);
+  http::ResponseParser rejected{k_max_header};
+  const auto result = rejected.feed(rejected_response);
+  CHECK(result.step == http::ResponseParser::Step::Error);
+  CHECK(result.error == http::ParseError::HeaderTooLarge);
 }
 
 TEST_CASE("response parser: read-until-close completes at EOF") {
@@ -158,4 +179,14 @@ TEST_CASE("response parser: pipelined responses in one buffer") {
   CHECK(r2.step == http::ResponseParser::Step::Message);
   CHECK(http::value(parser.response().status) == 404);
   CHECK(parser.response().body == "B");
+}
+
+TEST_CASE("response parser: repeated Set-Cookie fields are preserved") {
+  http::ResponseParser parser{k_max_header};
+  const auto r = parser.feed("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n");
+  CHECK(r.step == http::ResponseParser::Step::Message);
+  const auto all = parser.response().headers.get_all("set-cookie");
+  REQUIRE(all.size() == 2);
+  CHECK(all[0] == "a=1");
+  CHECK(all[1] == "b=2");
 }

@@ -1,163 +1,61 @@
 #include <kiwaii/http/message.hpp>
 
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <ctime>
-#include <fmt/format.h>
+#include <span>
+#include <type_traits>
+
+#include <dojio/dojio.hpp>
+
+#include "http_internal.hpp"
 
 namespace kiwaii::http {
 
 namespace {
 
-[[nodiscard]] bool iequals_token(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) {
-    return false;
+void append_body_bytes(std::string& out, std::string_view data, bool chunked) {
+  if (data.empty()) {
+    return;
   }
-  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(a.size()); i += 1) {
-    auto ca = static_cast<unsigned char>(a[static_cast<std::size_t>(i)]);
-    auto cb = static_cast<unsigned char>(b[static_cast<std::size_t>(i)]);
-    if (ca >= 'A' && ca <= 'Z') {
-      ca = static_cast<unsigned char>(ca + ('a' - 'A'));
-    }
-    if (cb >= 'A' && cb <= 'Z') {
-      cb = static_cast<unsigned char>(cb + ('a' - 'A'));
-    }
-    if (ca != cb) {
-      return false;
-    }
+  if (chunked) {
+    detail::frame_chunk(out, data);
+    return;
   }
-  return true;
+  out.append(data.data(), data.size());
 }
 
-/// Splits a comma-separated header value into trimmed tokens.
-[[nodiscard]] std::vector<std::string_view> split_tokens(std::string_view value) {
-  std::vector<std::string_view> out;
-  std::uint64_t start = 0;
-  const std::uint64_t n = static_cast<std::uint64_t>(value.size());
-  while (start <= n) {
-    const auto comma = value.find(',', static_cast<std::size_t>(start));
-    const std::uint64_t end = comma == std::string_view::npos ? n : static_cast<std::uint64_t>(comma);
-    std::string_view token = value.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start));
-    while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) {
-      token.remove_prefix(1);
-    }
-    while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) {
-      token.remove_suffix(1);
-    }
-    if (!token.empty()) {
-      out.push_back(token);
-    }
-    if (comma == std::string_view::npos) {
-      break;
-    }
-    start = static_cast<std::uint64_t>(comma) + 1;
+void append_body_end(std::string& out, bool chunked) {
+  if (chunked) {
+    out += "0\r\n\r\n";
   }
-  return out;
 }
+
+/// Single source of truth for the closed Method enum's wire tokens, in enum
+/// declaration order.
+constexpr std::array<std::string_view, 19> k_method_names{
+    "GET",       "HEAD",  "POST", "PUT",  "DELETE", "CONNECT", "OPTIONS", "TRACE",      "PATCH",  "PROPFIND",
+    "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK",   "UNLOCK",  "ACL",     "MKCALENDAR", "SEARCH",
+};
+static_assert(static_cast<std::size_t>(Method::Search) + 1 == k_method_names.size());
 
 } // namespace
 
 std::string_view to_string(Method method) {
-  switch (method) {
-  case Method::Get:
-    return "GET";
-  case Method::Head:
-    return "HEAD";
-  case Method::Post:
-    return "POST";
-  case Method::Put:
-    return "PUT";
-  case Method::Delete:
-    return "DELETE";
-  case Method::Connect:
-    return "CONNECT";
-  case Method::Options:
-    return "OPTIONS";
-  case Method::Trace:
-    return "TRACE";
-  case Method::Patch:
-    return "PATCH";
-  case Method::Propfind:
-    return "PROPFIND";
-  case Method::Proppatch:
-    return "PROPPATCH";
-  case Method::Mkcol:
-    return "MKCOL";
-  case Method::Copy:
-    return "COPY";
-  case Method::Move:
-    return "MOVE";
-  case Method::Lock:
-    return "LOCK";
-  case Method::Unlock:
-    return "UNLOCK";
-  case Method::Acl:
-    return "ACL";
-  case Method::Mkcalendar:
-    return "MKCALENDAR";
-  case Method::Search:
-    return "SEARCH";
+  const auto index = static_cast<std::uint8_t>(method);
+  if (static_cast<std::size_t>(index) >= k_method_names.size()) {
+    return "UNKNOWN";
   }
-  return "UNKNOWN"; // unreachable: Method is a closed enum
+  return k_method_names[static_cast<std::size_t>(index)];
 }
 
 std::optional<Method> parse_method(std::string_view token) {
   // HTTP methods are case-sensitive (RFC 9110 section 9.1)
-  if (token == "GET") {
-    return Method::Get;
-  }
-  if (token == "HEAD") {
-    return Method::Head;
-  }
-  if (token == "POST") {
-    return Method::Post;
-  }
-  if (token == "PUT") {
-    return Method::Put;
-  }
-  if (token == "DELETE") {
-    return Method::Delete;
-  }
-  if (token == "CONNECT") {
-    return Method::Connect;
-  }
-  if (token == "OPTIONS") {
-    return Method::Options;
-  }
-  if (token == "TRACE") {
-    return Method::Trace;
-  }
-  if (token == "PATCH") {
-    return Method::Patch;
-  }
-  if (token == "PROPFIND") {
-    return Method::Propfind;
-  }
-  if (token == "PROPPATCH") {
-    return Method::Proppatch;
-  }
-  if (token == "MKCOL") {
-    return Method::Mkcol;
-  }
-  if (token == "COPY") {
-    return Method::Copy;
-  }
-  if (token == "MOVE") {
-    return Method::Move;
-  }
-  if (token == "LOCK") {
-    return Method::Lock;
-  }
-  if (token == "UNLOCK") {
-    return Method::Unlock;
-  }
-  if (token == "ACL") {
-    return Method::Acl;
-  }
-  if (token == "MKCALENDAR") {
-    return Method::Mkcalendar;
-  }
-  if (token == "SEARCH") {
-    return Method::Search;
+  for (std::size_t i = 0; i < k_method_names.size(); i += 1) {
+    if (token == k_method_names[i]) {
+      return static_cast<Method>(static_cast<std::uint8_t>(i));
+    }
   }
   return std::nullopt;
 }
@@ -264,21 +162,11 @@ std::string_view reason_phrase(Status status) {
 }
 
 bool connection_has_close(std::string_view connection_header) {
-  for (const auto token : split_tokens(connection_header)) {
-    if (iequals_token(token, "close")) {
-      return true;
-    }
-  }
-  return false;
+  return detail::header_has_token(connection_header, "close");
 }
 
 bool connection_has_keep_alive(std::string_view connection_header) {
-  for (const auto token : split_tokens(connection_header)) {
-    if (iequals_token(token, "keep-alive")) {
-      return true;
-    }
-  }
-  return false;
+  return detail::header_has_token(connection_header, "keep-alive");
 }
 
 bool keep_alive_for(Version version, std::string_view connection_header) {
@@ -308,7 +196,7 @@ std::string_view Request::query() const {
 }
 
 std::optional<std::uint64_t> Request::content_length() const {
-  const auto cl = header("content-length");
+  const auto cl = header(header_names::content_length);
   if (!cl.has_value() || cl->empty()) {
     return std::nullopt;
   }
@@ -323,77 +211,183 @@ std::optional<std::uint64_t> Request::content_length() const {
 }
 
 bool Request::chunked() const {
-  const auto te = header("transfer-encoding");
-  if (!te.has_value()) {
-    return false;
-  }
-  for (const auto token : split_tokens(*te)) {
-    if (iequals_token(token, "chunked")) {
-      return true;
-    }
-  }
-  return false;
+  const auto te = header(header_names::transfer_encoding);
+  return te.has_value() && detail::header_has_token(*te, "chunked");
 }
 
-bool Request::expect_continue() const {
-  const auto expect = header("expect");
-  if (!expect.has_value()) {
-    return false;
-  }
-  for (const auto token : split_tokens(*expect)) {
-    if (iequals_token(token, "100-continue")) {
-      return true;
-    }
-  }
-  return false;
+namespace {
+
+template <typename Headers> [[nodiscard]] bool expects_continue(const Headers& headers) {
+  const auto expect = headers.get(header_names::expect);
+  return expect.has_value() && detail::header_has_token(*expect, "100-continue");
 }
 
-Response Response::make(Status status, std::string_view body, std::string_view content_type,
-                        std::pmr::memory_resource* resource) {
-  Response res{resource};
-  res.status = status;
-  res.headers.set("content-type", content_type);
-  res.body.assign(body.data(), body.size());
-  return res;
+} // namespace
+
+bool Request::expect_continue() const { return expects_continue(headers); }
+
+bool ClientRequestBuilder::expect_continue() const { return expects_continue(headers); }
+
+namespace detail {
+
+std::optional<std::uint64_t> message_body_size(const MessageBody& body) {
+  return std::visit(
+      [](const auto& value) -> std::optional<std::uint64_t> {
+        using BodyType = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<BodyType, std::pmr::string> ||
+                      std::is_same_v<BodyType, std::pmr::vector<std::byte>>) {
+          return static_cast<std::uint64_t>(value.size());
+        } else if constexpr (std::is_same_v<BodyType, MessageFileBody>) {
+          return value.size;
+        } else {
+          if (!value) {
+            return std::uint64_t{0};
+          }
+          return value->size();
+        }
+      },
+      body);
 }
 
-std::string serialize_request(const Request& request) {
-  std::string out;
-  out.reserve(request.body.size() + 256);
-  out += fmt::format("{} {} {}\r\n", to_string(request.method), request.target, to_string(request.version));
-  const bool has_cl = request.headers.contains("content-length");
-  const bool has_te = request.headers.contains("transfer-encoding");
+RequestFraming serialize_request_head_into(std::string& out, const ClientRequestBuilder& request,
+                                           const ClientRequestDefaults& defaults,
+                                           std::optional<std::uint64_t> body_size) {
+  out += to_string(request.method);
+  out += ' ';
+  out += request.url.target;
+  out += ' ';
+  out += to_string(request.version);
+  out += "\r\n";
+  // An untrusted field (e.g. reflected by a caller) must never inject CRLF into
+  // the request head, so an invalid field is dropped. Framing is decided on the
+  // fields that are actually emitted, so a dropped Content-Length or
+  // Transfer-Encoding never leaves the body framed by a header that is absent
+  // from the wire. A repeated field name is allowed (RFC 9110 section 5.2).
+  bool has_cl = false;
+  bool has_te = false;
+  bool has_host = false;
+  bool has_user_agent = false;
+  bool has_accept_encoding = false;
+  bool has_connection = false;
   for (const auto& [name, value] : request.headers) {
+    if (!is_valid_header_name(name) || !is_valid_header_value(value)) {
+      continue;
+    }
+    has_cl = has_cl || header_name_equals(name, header_names::content_length);
+    has_te = has_te || header_name_equals(name, header_names::transfer_encoding);
+    has_host = has_host || header_name_equals(name, header_names::host);
+    has_user_agent = has_user_agent || header_name_equals(name, header_names::user_agent);
+    has_accept_encoding = has_accept_encoding || header_name_equals(name, header_names::accept_encoding);
+    has_connection = has_connection || header_name_equals(name, header_names::connection);
     out += name;
     out += ": ";
     out += value;
     out += "\r\n";
   }
+  if (!has_host && !defaults.host.empty()) {
+    out += header_names::host;
+    out += ": ";
+    out.append(defaults.host.data(), defaults.host.size());
+    out += "\r\n";
+  }
+  if (!has_user_agent && !defaults.user_agent.empty()) {
+    out += header_names::user_agent;
+    out += ": ";
+    out.append(defaults.user_agent.data(), defaults.user_agent.size());
+    out += "\r\n";
+  }
+  if (!has_accept_encoding && defaults.accept_encoding) {
+    out += header_names::accept_encoding;
+    out += ": gzip, deflate\r\n";
+  }
+  if (!has_connection && defaults.keep_alive) {
+    out += header_names::connection;
+    out += ": keep-alive\r\n";
+  }
   if (!has_te && !has_cl) {
-    out += fmt::format("content-length: {}\r\n", request.body.size());
+    if (body_size.has_value()) {
+      out += header_names::content_length;
+      out += ": ";
+      append_uint(out, *body_size);
+      out += "\r\n";
+    } else {
+      out += header_names::transfer_encoding;
+      out += ": chunked\r\n";
+      has_te = true;
+    }
   }
   out += "\r\n";
-  if (has_te) {
-    // chunked framing
-    if (!request.body.empty()) {
-      out += fmt::format("{:x}\r\n", request.body.size());
-      out += request.body;
-      out += "\r\n";
-    }
-    out += "0\r\n\r\n";
-  } else {
-    out += request.body;
-  }
+  return RequestFraming{has_te};
+}
+
+} // namespace detail
+
+void serialize_request_into(std::string& out, const ClientRequestBuilder& request,
+                            const ClientRequestDefaults& defaults) {
+  const detail::RequestFraming framing =
+      detail::serialize_request_head_into(out, request, defaults, detail::message_body_size(request.body));
+  std::visit(
+      [&](const auto& body) {
+        using BodyType = std::decay_t<decltype(body)>;
+        if constexpr (std::is_same_v<BodyType, std::pmr::string> ||
+                      std::is_same_v<BodyType, std::pmr::vector<std::byte>>) {
+          append_body_bytes(out, detail::memory_body_view(request.body), framing.chunked);
+        } else if constexpr (std::is_same_v<BodyType, MessageFileBody>) {
+          if (!body.descriptor) {
+            return;
+          }
+          std::array<std::byte, 16 * 1024> buffer{};
+          std::uint64_t offset = body.offset;
+          std::uint64_t remaining = body.size;
+          while (remaining > 0) {
+            const std::uint64_t wanted = std::min<std::uint64_t>(remaining, buffer.size());
+            auto read = dojio::effio::pread(body.descriptor, offset,
+                                            std::span<std::byte>{buffer.data(), static_cast<std::size_t>(wanted)});
+            if (!read.has_value() || read->size == 0) {
+              break;
+            }
+            const std::string_view chunk{reinterpret_cast<const char*>(buffer.data()),
+                                         static_cast<std::size_t>(read->size)};
+            append_body_bytes(out, chunk, framing.chunked);
+            offset += read->size;
+            remaining -= read->size;
+          }
+        } else {
+          if (!body) {
+            return;
+          }
+          for (;;) {
+            auto chunk = body->next();
+            if (!chunk.has_value() || chunk->empty()) {
+              break;
+            }
+            const std::string_view data{reinterpret_cast<const char*>(chunk->data()), chunk->size()};
+            append_body_bytes(out, data, framing.chunked);
+          }
+        }
+      },
+      request.body);
+  append_body_end(out, framing.chunked);
+}
+
+std::string serialize_request(const ClientRequestBuilder& request, const ClientRequestDefaults& defaults) {
+  std::string out;
+  out.reserve(detail::memory_body_view(request.body).size() + 256);
+  serialize_request_into(out, request, defaults);
   return out;
+}
+
+std::string serialize_request(const ClientRequestBuilder& request) {
+  return serialize_request(request, ClientRequestDefaults{});
 }
 
 std::string http_date_now() {
   const std::time_t now = std::time(nullptr);
   std::tm tm{};
   gmtime_r(&now, &tm); // C API boundary
-  char buf[64];
-  const std::size_t n = std::strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", &tm); // C API boundary
-  return std::string(buf, n);
+  std::array<char, 64> buf{};
+  const std::size_t n = std::strftime(buf.data(), buf.size(), "%a, %d %b %Y %H:%M:%S GMT", &tm); // C API boundary
+  return std::string(buf.data(), n);
 }
 
 } // namespace kiwaii::http

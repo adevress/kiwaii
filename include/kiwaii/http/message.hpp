@@ -1,15 +1,27 @@
 #pragma once
 
-/// Core HTTP/1.1 message types: Version, Status, Request, Response, and the
-/// helpers that derive message semantics (keep-alive, framing, serialization).
+/// Core HTTP/1.1 message types: Version, Status, the received messages
+/// (Request / Response) whose header sections are parsed into a HeadersReader,
+/// the messages being sent (ClientRequestBuilder / ServerResponseBuilder) whose header
+/// sections are built with a HeadersWriter, and the helpers that derive message
+/// semantics (keep-alive, framing, serialization).
 
+#include <cstddef>
 #include <cstdint>
 #include <memory_resource>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <variant>
+#include <vector>
+
+#include <dojio/dojio_memory.hpp>
+#include <dojio/fd.hpp>
+#include <dojio/result.hpp>
 
 #include <kiwaii/http/headers.hpp>
+#include <kiwaii/http/url.hpp>
 
 namespace kiwaii::http {
 
@@ -141,21 +153,20 @@ enum class Method : std::uint8_t {
 /// "keep-alive" is present.
 [[nodiscard]] bool keep_alive_for(Version version, std::string_view connection_header);
 
-/// An HTTP request message.
-///
-/// Every dynamically allocated field (the target, the header fields and the
-/// body) is a std::pmr container, so a caller can route all of them to its own
-/// arena by constructing the request with a memory resource.
+/// An HTTP request received by a server: its header section is parsed into a
+/// HeadersReader, its body is a std::pmr string.
 struct Request {
   Method method = Method::Get;
   std::pmr::string target; // request-target, origin-form ("/path?query")
   Version version = Version::Http11;
-  Headers headers;
+  HeadersReader headers;
+  /// Trailer fields of a chunked body (empty otherwise).
+  HeadersReader trailers;
   std::pmr::string body;
 
   Request() = default;
   /// Constructs an empty request whose fields are allocated with resource.
-  explicit Request(std::pmr::memory_resource* resource) : target(resource), headers(resource), body(resource) {}
+  explicit Request(std::pmr::memory_resource* resource) : target(resource), body(resource) {}
 
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
@@ -168,40 +179,185 @@ struct Request {
   /// True when Transfer-Encoding: chunked is present.
   [[nodiscard]] bool chunked() const;
   /// Keep-alive semantics of this request.
-  [[nodiscard]] bool keep_alive() const { return keep_alive_for(version, header("connection").value_or("")); }
+  [[nodiscard]] bool keep_alive() const {
+    return keep_alive_for(version, header(header_names::connection).value_or(""));
+  }
   /// True when the request carries "Expect: 100-continue".
   [[nodiscard]] bool expect_continue() const;
 };
 
-/// An HTTP response message.
-///
-/// Like Request, every dynamically allocated field is a std::pmr container.
+/// An HTTP response received by a client: its header section is parsed into a
+/// HeadersReader, its body is a std::pmr string.
 struct Response {
   Status status = Status::Ok;
   Version version = Version::Http11;
-  Headers headers;
+  HeadersReader headers;
+  /// Trailer fields of a chunked body (empty otherwise).
+  HeadersReader trailers;
   std::pmr::string body;
 
   Response() = default;
   /// Constructs an empty response whose fields are allocated with resource.
-  explicit Response(std::pmr::memory_resource* resource) : headers(resource), body(resource) {}
+  explicit Response(std::pmr::memory_resource* resource) : body(resource) {}
 
-  /// Builds a simple response with the given status and body (and a Content-Type).
-  static Response make(Status status, std::string_view body = {},
-                       std::string_view content_type = "text/plain; charset=utf-8",
-                       std::pmr::memory_resource* resource = std::pmr::get_default_resource());
   /// First header value with the given name, if any.
   [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
   /// Keep-alive semantics of this response.
-  [[nodiscard]] bool keep_alive() const { return keep_alive_for(version, header("connection").value_or("")); }
+  [[nodiscard]] bool keep_alive() const {
+    return keep_alive_for(version, header(header_names::connection).value_or(""));
+  }
 };
 
-/// Serializes a request (request-line, header fields, body) to wire format.
+/// Pull-based request or response body source.
 ///
-/// A Content-Length field is added when neither Content-Length nor
-/// Transfer-Encoding is present; with Transfer-Encoding: chunked the body is
-/// sent with chunked framing.
-[[nodiscard]] std::string serialize_request(const Request& request);
+/// next() is a direct-style call: it may suspend the connection fiber through
+/// dojio::effio (file or network I/O). The returned span stays valid until the
+/// next call to next() or the destruction of the source. Returning an empty
+/// span ends the body. A source whose size() is known is framed with
+/// Content-Length; otherwise the message uses chunked transfer encoding.
+class BodySource {
+public:
+  BodySource() = default;
+  BodySource(const BodySource&) = delete;
+  BodySource& operator=(const BodySource&) = delete;
+  virtual ~BodySource() = default;
+
+  /// Produces the next chunk of body bytes, an empty span at end of body, or an
+  /// error.
+  [[nodiscard]] virtual dojio::Result<std::span<std::byte>> next() = 0;
+  /// Total body length when known in advance.
+  [[nodiscard]] virtual std::optional<std::uint64_t> size() const noexcept { return std::nullopt; }
+};
+
+/// File descriptor range streamed as a message body. Ownership of descriptor is
+/// transferred to the message builder; the transport closes it after sending or
+/// on failure.
+struct MessageFileBody {
+  dojio::FileDescriptor descriptor{-1};
+  /// Byte offset in the file where the body starts.
+  std::uint64_t offset = 0;
+  /// Number of bytes to stream.
+  std::uint64_t size = 0;
+};
+
+/// Body of a message being built for sending: in-memory string or bytes, file
+/// range, or pull-based producer (owned).
+using MessageBody =
+    std::variant<std::pmr::string, std::pmr::vector<std::byte>, MessageFileBody, dojio::BoxPtr<BodySource>>;
+
+/// An HTTP request being sent by a client: its URL, header section and body
+/// are built with this type and serialized by serialize_request().
+struct ClientRequestBuilder {
+  using FileBody = MessageFileBody;
+  using Body = MessageBody;
+
+  Url url;
+  Method method = Method::Get;
+  Version version = Version::Http11;
+  HeadersWriter headers;
+  Body body;
+
+  ClientRequestBuilder() = default;
+  /// Constructs an empty request whose fields are allocated with resource.
+  explicit ClientRequestBuilder(std::pmr::memory_resource* resource)
+      : url(resource), headers(resource), body(std::in_place_type<std::pmr::string>, resource) {}
+
+  /// First header value with the given name, if any.
+  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
+  /// True when the request carries "Expect: 100-continue".
+  [[nodiscard]] bool expect_continue() const;
+};
+
+/// An HTTP response being sent by a server: its header section is built with a
+/// HeadersWriter and its body is streamed or buffered according to Body.
+struct ServerResponseBuilder {
+  using FileBody = MessageFileBody;
+  using Body = MessageBody;
+
+  Status status = Status::Ok;
+  Version version = Version::Http11;
+  HeadersWriter headers;
+  Body body;
+
+  ServerResponseBuilder() = default;
+  /// Constructs an empty response whose fields are allocated with resource.
+  explicit ServerResponseBuilder(std::pmr::memory_resource* resource)
+      : headers(resource), body(std::in_place_type<std::pmr::string>, resource) {}
+
+  /// First header value with the given name, if any.
+  [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
+
+  /// Builds a response with a text body and Content-Type header.
+  [[nodiscard]] static ServerResponseBuilder
+  text(Status status_code, std::string_view payload, std::string_view content_type = "text/plain; charset=utf-8",
+       std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
+    ServerResponseBuilder response{resource};
+    response.status = status_code;
+    response.headers.set(header_names::content_type, content_type);
+    response.body.emplace<std::pmr::string>(resource).assign(payload.data(), payload.size());
+    return response;
+  }
+
+  /// Builds a response with an application/json body.
+  [[nodiscard]] static ServerResponseBuilder
+  json(Status status_code, std::string_view payload,
+       std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
+    return text(status_code, payload, "application/json; charset=utf-8", resource);
+  }
+
+  /// Builds an empty response with the given status code.
+  [[nodiscard]] static ServerResponseBuilder
+  empty(Status status_code, std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
+    ServerResponseBuilder response{resource};
+    response.status = status_code;
+    return response;
+  }
+};
+
+/// Automatic defaults filled by a client engine when the request does not
+/// carry the corresponding field.
+struct ClientRequestDefaults {
+  std::string_view host{};
+  std::string_view user_agent{};
+  bool accept_encoding = false;
+  bool keep_alive = false;
+};
+
+namespace detail {
+
+/// Known size of a message body, or nullopt when produced by a streaming source
+/// of unknown length.
+[[nodiscard]] std::optional<std::uint64_t> message_body_size(const MessageBody& body);
+
+/// Framing selected when serializing a client request head.
+struct RequestFraming {
+  bool chunked = false;
+};
+
+/// Serializes the request line and header fields (without the body) to out,
+/// filling missing defaults. body_size is the known body length or nullopt when
+/// unknown; unknown lengths select chunked transfer encoding unless the caller
+/// already provided a framing field. Returns the body framing selected.
+[[nodiscard]] RequestFraming serialize_request_head_into(std::string& out, const ClientRequestBuilder& request,
+                                                         const ClientRequestDefaults& defaults,
+                                                         std::optional<std::uint64_t> body_size);
+
+} // namespace detail
+
+/// Serializes a client request (request-line, header fields, body) to wire
+/// format, filling missing defaults (Host, User-Agent, Accept-Encoding, and
+/// Connection: keep-alive). A Content-Length field is added when the body size
+/// is known and no framing header is present; otherwise chunked transfer
+/// encoding is used.
+[[nodiscard]] std::string serialize_request(const ClientRequestBuilder& request, const ClientRequestDefaults& defaults);
+
+/// Appends the wire form of request (with defaults) to out, avoiding a temporary
+/// string on the client hot path.
+void serialize_request_into(std::string& out, const ClientRequestBuilder& request,
+                            const ClientRequestDefaults& defaults);
+
+/// Serializes a client request without default fields.
+[[nodiscard]] std::string serialize_request(const ClientRequestBuilder& request);
 
 /// Current time as an IMF-fixdate (RFC 9110 section 5.6.7), e.g. "Sun, 06 Nov 1994 08:49:37 GMT".
 [[nodiscard]] std::string http_date_now();

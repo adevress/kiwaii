@@ -1,87 +1,93 @@
 #pragma once
 
-/// Asynchronous DNS resolver built on dojio: queries the nameservers from
-/// /etc/resolv.conf (or an explicit list) over non-blocking UDP, retries on
-/// timeout, and falls back to TCP when a response is truncated. Resolves A,
-/// AAAA, CNAME and TXT records (and returns any other record raw).
+/// Direct-style DNS resolver built on the dojio::effio effect API.
 ///
-/// NOT THREAD SAFE: one Resolver per dojio::RingEngine / thread.
+/// Resolver adds resolv.conf search semantics, retries/timeouts and an answer
+/// cache on top of the transport dns::Client. It is fully direct-style: a
+/// resolve() call suspends the calling fiber through dojio::effio until the
+/// answer is known and returns it by value. There is no callback, no operation
+/// handle and no blocking syscall.
+///
+/// The calling thread must already run inside a dojio::effio fiber (for
+/// example under dojio::effio::run(...)). A Resolver is intended to be owned by
+/// one fiber at a time.
 
 #include <chrono>
 #include <cstdint>
-#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <tl/expected.hpp>
-
-#include <dojio/error.hpp>
-#include <dojio/ring_engine.hpp>
+#include <dojio/result.hpp>
 #include <dojio/socket.hpp>
 
+#include <kiwaii/dns/client.hpp>
 #include <kiwaii/dns/message.hpp>
 
 namespace kiwaii::dns {
 
 /// Tunables of a Resolver.
 struct ResolverOptions {
-  /// Nameservers to query. Empty means: use the ones from /etc/resolv.conf.
-  std::vector<dojio::Ipv4Endpoint> nameservers;
-  /// Search domains tried for a relative name (appended to the query name).
+  /// Transport client configuration (nameservers, timeout, attempts, ...).
+  /// Empty nameservers means: load /etc/resolv.conf asynchronously; the
+  /// resolv.conf timeout and attempts values then replace the ones in client.
+  /// client.total_timeout also bounds each resolve() and lookup_host() call.
+  ClientOptions client{};
+  /// Search domains tried for a relative name. Empty with empty nameservers
+  /// means: use the ones from /etc/resolv.conf.
   std::vector<std::string> search;
   /// Minimum number of dots a name must contain before it is queried as an
   /// absolute name first; below that threshold the search domains are tried
-  /// first. Caller-controlled (not read from resolv.conf); default 1.
+  /// first. Default 1.
   std::uint32_t ndots = 1;
-  /// Per-attempt timeout (UDP retransmission / TCP exchange).
-  std::chrono::milliseconds timeout{2000};
-  /// Number of attempts per nameserver before moving to the next one.
-  std::uint32_t attempts = 2;
-  /// Set the RD (recursion desired) bit on the queries.
-  bool recursion_desired = true;
-  /// Size of the UDP receive buffer (the EDNS0 / no-EDNS limit).
-  std::uint32_t max_udp_response = 4096;
+  /// Maximum number of cached answers (the soonest-expiring entry is evicted
+  /// when full). 0 disables caching.
+  std::uint64_t max_entries = 1024;
+  /// Upper bound applied to the TTL of a cached answer. Zero disables caching.
+  std::chrono::seconds max_ttl{3600};
+  /// Maximum estimated bytes retained by the cache, including keys, records,
+  /// RDATA and container capacity. The soonest-expiring entries are evicted
+  /// when full. 0 disables caching.
+  std::uint64_t max_cache_bytes = 16 * 1024 * 1024;
 };
 
-/// Result of a successful resolve: the answer records (A / AAAA / CNAME / TXT
-/// or raw rdata for other types). std::function type-erases the public callback;
-/// the dojio submissions themselves always take concrete lambdas (rule #4).
-using ResolveCallback = std::function<void(dojio::Result<std::vector<ResourceRecord>>)>;
-
-/// Asynchronous DNS resolver.
+/// Direct-style caching DNS resolver. Move-only.
 class Resolver {
 public:
-  /// Creates a resolver bound to engine. When options.nameservers is empty the
-  /// nameservers are read from /etc/resolv.conf; only IPv4 nameservers can be
-  /// queried (dojio connects over IPv4), so an IPv6-only configuration fails
-  /// with DojioError{NotSupported}.
-  static tl::expected<Resolver, dojio::DojioError> create(dojio::RingEngine& engine, ResolverOptions options = {});
+  /// Builds a resolver. When ResolverOptions::client.nameservers is empty,
+  /// /etc/resolv.conf is read through dojio::effio file I/O, so this must be
+  /// called from inside a fiber.
+  [[nodiscard]] static dojio::Result<Resolver> create(ResolverOptions options = {});
 
-  Resolver(Resolver&& other) noexcept = default;
-  Resolver& operator=(Resolver&& other) noexcept = default;
+  Resolver(Resolver&& other) noexcept;
+  Resolver& operator=(Resolver&& other) noexcept;
   Resolver(const Resolver&) = delete;
   Resolver& operator=(const Resolver&) = delete;
-  ~Resolver() = default;
+  ~Resolver();
 
-  /// Asynchronously resolves name / type. The callback fires exactly once with
-  /// the answer records or an error.
-  void resolve(std::string_view name, RecordType type, ResolveCallback callback);
+  /// True when the resolver owns a usable configuration.
+  [[nodiscard]] bool valid() const noexcept;
 
-  /// The nameservers this resolver queries, in order.
-  [[nodiscard]] const std::vector<dojio::Ipv4Endpoint>& nameservers() const noexcept { return nameservers_; }
+  /// Effective options (including any values loaded from resolv.conf).
+  [[nodiscard]] const ResolverOptions& options() const noexcept;
 
-  /// The options this resolver was created with.
-  [[nodiscard]] const ResolverOptions& options() const noexcept { return options_; }
+  /// Resolves name / type, applying the resolv.conf search list and the answer
+  /// cache. Suspends the calling fiber for the duration of the DNS exchange.
+  [[nodiscard]] dojio::Result<std::vector<ResourceRecord>> resolve(std::string_view name, RecordType type);
+
+  /// Resolves a host name to connection endpoints (A first, then AAAA), each
+  /// with the requested port.
+  [[nodiscard]] dojio::Result<std::vector<dojio::IpEndpoint>> lookup_host(std::string_view name, std::uint16_t port);
 
 private:
-  Resolver(dojio::RingEngine& engine, ResolverOptions options, std::vector<dojio::Ipv4Endpoint> nameservers);
+  [[nodiscard]] dojio::Result<std::vector<ResourceRecord>> resolve_impl(std::string_view name, RecordType type);
+  [[nodiscard]] dojio::Result<std::vector<dojio::IpEndpoint>> lookup_host_impl(std::string_view name,
+                                                                               std::uint16_t port);
 
-  dojio::RingEngine* engine_;
-  ResolverOptions options_;
-  std::vector<dojio::Ipv4Endpoint> nameservers_;
-  /// Monotonic query id source (one resolver per engine thread).
-  std::uint16_t next_id_ = 1;
+  struct Impl;
+  explicit Resolver(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
 };
 
 } // namespace kiwaii::dns

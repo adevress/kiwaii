@@ -8,12 +8,12 @@ version: '3'
 tasks:
   format:
     cmds:
-      - find src/ include/ -name '*.[ch]pp' -exec clang-format -i {} \;
+      - find src/ include/ demo/ -name '*.[ch]pp' -exec clang-format -i {} \;
     silent: true
 
   check-format:
     cmds:
-      - find src/ include/ -name '*.[ch]pp' -exec clang-format --Werror {} \;
+      - find src/ include/ demo/ -name '*.[ch]pp' -exec clang-format --Werror {} \;
 
   nix-format:
     desc: Run `task format` inside the flake development shell

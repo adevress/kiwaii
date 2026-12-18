@@ -2,29 +2,57 @@
 
 // Shared helpers for the kiwaii integration tests: a blocking raw TCP client
 // (to speak raw HTTP/1.1 at the server) and a running HttpServer on a loopback
-// ephemeral port in its own thread with its own dojio::RingEngine.
+// ephemeral port in its own thread with its own dojio::effio scheduler.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <future>
 #include <memory>
+#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
+#include <vector>
 
 #include <dojio/dojio.hpp>
 #include <kiwaii/kiwaii.hpp>
 
 namespace kiwaii::test {
+
+/// ASCII-only lowercase used when inspecting case-insensitive HTTP fields.
+inline std::string lower(std::string_view text) {
+  std::string out{text};
+  for (auto& c : out) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c + ('a' - 'A'));
+    }
+  }
+  return out;
+}
+
+inline std::vector<std::byte> bytes_of(std::string_view text) {
+  std::vector<std::byte> out(text.size());
+  for (std::size_t i = 0; i < text.size(); i += 1) {
+    out[i] = static_cast<std::byte>(static_cast<unsigned char>(text[i]));
+  }
+  return out;
+}
+
+inline kiwaii::http::ServerResponseBuilder text_response(kiwaii::http::Status status, std::string_view body,
+                                                         std::string_view content_type = "text/plain; charset=utf-8") {
+  return kiwaii::http::ServerResponseBuilder::text(status, body, content_type);
+}
 
 /// Blocking raw TCP connection to 127.0.0.1:port (test-side client).
 struct RawConn {
@@ -79,16 +107,16 @@ struct RawConn {
   }
 
   /// Outcome of one recv() attempt.
-  enum class RecvOutcome { Data, EndOfStream, TimedOut, Failed };
+  enum class RecvOutcome : std::uint8_t { Data, EndOfStream, TimedOut, Failed };
 
   /// One recv() with the current timeout, retrying on EINTR so a signal never
   /// looks like an end of stream.
   RecvOutcome recv_once(std::string& out) {
     for (;;) {
-      char buf[65536];
-      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0); // C API boundary
+      std::array<char, 65536> buf{};
+      const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0); // C API boundary
       if (n > 0) {
-        out.assign(buf, static_cast<std::size_t>(n));
+        out.assign(buf.data(), static_cast<std::size_t>(n));
         return RecvOutcome::Data;
       }
       if (n == 0) {
@@ -153,12 +181,7 @@ struct RawConn {
     const auto head_end = out.find("\r\n\r\n");
     const std::string head = out.substr(0, head_end);
     // lowercased head for header search
-    std::string lower_head = head;
-    for (auto& c : lower_head) {
-      if (c >= 'A' && c <= 'Z') {
-        c = static_cast<char>(c + ('a' - 'A'));
-      }
-    }
+    std::string lower_head = lower(head);
     const auto cl_pos = lower_head.find("content-length:");
     const bool chunked =
         lower_head.find("transfer-encoding:") != std::string::npos && lower_head.find("chunked") != std::string::npos;
@@ -171,27 +194,41 @@ struct RawConn {
       return out;
     }
     if (cl_pos != std::string::npos) {
-      const auto eol = lower_head.find("\r\n", cl_pos);
       const std::uint64_t cl = std::strtoull(lower_head.c_str() + cl_pos + 15, nullptr, 10); // C API boundary
       while (out.size() < head_end + 4 + cl) {
         if (!more()) {
           return out;
         }
       }
-      (void)eol;
       return out;
     }
-    // no framing: read until close
-    return read_until_eof();
+    // no framing: read remaining bytes until close
+    while (more()) {
+    }
+    return out;
   }
 };
 
-/// An HttpServer running in its own thread with its own dojio::RingEngine,
-/// bound to 127.0.0.1:0. GET /__stop stops it (called from the handler, i.e.
-/// on the engine thread).
+/// Runs fn on a fresh effio scheduler with a small io_uring ring and returns
+/// the value fn produced (or the scheduler creation error).
+template <class Fn> auto run_fiber(Fn&& fn) {
+  return dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, std::forward<Fn>(fn));
+}
+
+/// Builds an HTTP URL targeting 127.0.0.1:port with the given request target.
+inline kiwaii::http::Url loopback_url(std::uint16_t port, std::string_view target) {
+  kiwaii::http::Url url;
+  url.host = "127.0.0.1";
+  url.port = port;
+  url.target.assign(target.data(), target.size());
+  return url;
+}
+
+/// An HttpServer running in its own thread and its own effio scheduler, bound
+/// to 127.0.0.1:0. GET /__stop stops it. The server handle lives in the root
+/// fiber; request handlers are child fibers waited by serve() before the
+/// handle is destroyed.
 struct RunningServer {
-  std::unique_ptr<dojio::RingEngine> reactor;
-  std::unique_ptr<kiwaii::http::HttpServer> server;
   std::thread thread;
   std::uint16_t port = 0;
 
@@ -200,35 +237,41 @@ struct RunningServer {
   RunningServer(const RunningServer&) = delete;
   RunningServer& operator=(const RunningServer&) = delete;
 
-  void start(kiwaii::http::RequestHandler handler, kiwaii::http::ServerOptions options = {}) {
-    std::promise<std::uint16_t> port_promise;
-    auto port_future = port_promise.get_future();
-    thread = std::thread(
-        [this, handler = std::move(handler), options = std::move(options), p = std::move(port_promise)]() mutable {
-          auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
-          if (!engine.has_value()) {
-            p.set_value(0);
-            return;
-          }
-          reactor = std::move(*engine);
-          server = std::make_unique<kiwaii::http::HttpServer>(
-              *reactor, dojio::Ipv4Endpoint::loopback(0),
-              [this, h = std::move(handler)](const kiwaii::http::Request& req, kiwaii::http::Response& res) mutable {
-                if (req.path() == "/__stop") {
-                  res = kiwaii::http::Response::make(kiwaii::http::Status::Ok, "bye\n");
-                  server->stop();
-                  return;
-                }
-                h(req, res);
-              },
-              options);
-          if (!server->start()) {
-            p.set_value(0);
-            return;
-          }
-          p.set_value(server->port());
-          reactor->process(dojio::RingEngine::ProcessMode::Forever);
-        });
+  template <class Handler> void start(Handler handler, kiwaii::http::ServerOptions options = {}) {
+    auto promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
+    auto port_future = promise->get_future();
+    thread = std::thread([handler = std::move(handler), options = std::move(options),
+                          promise = std::move(promise)]() mutable {
+      auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [&]() -> std::uint16_t {
+        auto server = kiwaii::http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0), std::move(options));
+        if (!server.has_value()) {
+          promise->set_value(0);
+          return 0;
+        }
+        const std::uint16_t bound_port = server->port();
+        promise->set_value(bound_port);
+        auto* server_ptr = &*server;
+        auto served =
+            server->serve([&](const kiwaii::http::Request& req) -> dojio::Result<kiwaii::http::ServerResponseBuilder> {
+              if (req.path() == "/__stop") {
+                server_ptr->stop();
+                return text_response(kiwaii::http::Status::Ok, "bye\n");
+              }
+              auto response = handler(req);
+              using Return = std::decay_t<decltype(response)>;
+              if constexpr (std::is_same_v<Return, kiwaii::http::ServerResponseBuilder>) {
+                return dojio::Result<kiwaii::http::ServerResponseBuilder>{std::move(response)};
+              } else {
+                return response;
+              }
+            });
+        if (!served.has_value()) {
+          return 0;
+        }
+        return bound_port;
+      });
+      (void)result;
+    });
     port = port_future.get();
   }
 
@@ -240,10 +283,6 @@ struct RunningServer {
     if (c.ok()) {
       c.send_all("GET /__stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     }
-    // Keep the client socket alive until the server thread has exited so the stop
-    // request is delivered, but do not wait for the response: Core::stop() stops
-    // the engine as soon as the handler returns, so the connection may never be
-    // closed and waiting for EOF would just burn the recv timeout.
     thread.join();
     port = 0;
   }
@@ -258,7 +297,7 @@ struct RawServer {
 
   RawServer() = default;
 
-  void start(std::function<void(std::int32_t)> on_accept) {
+  template <class OnAccept> void start(OnAccept on_accept) {
     lfd = static_cast<std::int32_t>(::socket(AF_INET, SOCK_STREAM, 0)); // C API boundary
     const std::int32_t one = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, static_cast<socklen_t>(sizeof(one))); // C API boundary
@@ -302,13 +341,13 @@ struct RawServer {
 /// Read one full HTTP request (head + Content-Length body) from a raw fd.
 inline std::string read_http_request_raw(std::int32_t fd) {
   std::string out;
-  char buf[65536];
+  std::array<char, 65536> buf{};
   auto more = [&]() {
-    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0); // C API boundary
+    const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0); // C API boundary
     if (n <= 0) {
       return false;
     }
-    out.append(buf, static_cast<std::size_t>(n));
+    out.append(buf.data(), static_cast<std::size_t>(n));
     return true;
   };
   while (out.find("\r\n\r\n") == std::string::npos) {
@@ -345,12 +384,12 @@ struct RawRequestReader {
   /// Reads until one full request is available in out; false on EOF/error.
   bool read_one(std::int32_t fd, std::string& out) {
     auto more = [&]() {
-      char buf[65536];
-      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0); // C API boundary
+      std::array<char, 65536> buf{};
+      const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0); // C API boundary
       if (n <= 0) {
         return false;
       }
-      pending.append(buf, static_cast<std::size_t>(n));
+      pending.append(buf.data(), static_cast<std::size_t>(n));
       return true;
     };
     for (;;) {
@@ -361,12 +400,7 @@ struct RawRequestReader {
         }
         continue;
       }
-      std::string lower_head = pending.substr(0, head_end);
-      for (auto& c : lower_head) {
-        if (c >= 'A' && c <= 'Z') {
-          c = static_cast<char>(c + ('a' - 'A'));
-        }
-      }
+      std::string lower_head = lower(pending.substr(0, head_end));
       const auto cl_pos = lower_head.find("content-length:");
       std::uint64_t cl = 0;
       if (cl_pos != std::string::npos) {
