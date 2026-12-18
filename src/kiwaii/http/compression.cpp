@@ -1,7 +1,6 @@
 #include <kiwaii/http/compression.hpp>
 
 #include <algorithm>
-#include <bitset>
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
@@ -11,41 +10,22 @@
 
 #include <zlib.h>
 
+#include <kiwaii/http/headers.hpp>
+
+#include "http_internal.hpp"
+
 namespace kiwaii::http {
 
 namespace {
-
-[[nodiscard]] bool iequals(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(a.size()); i += 1) {
-    auto ca = static_cast<unsigned char>(a[static_cast<std::size_t>(i)]);
-    auto cb = static_cast<unsigned char>(b[static_cast<std::size_t>(i)]);
-    if (ca >= 'A' && ca <= 'Z') {
-      ca = static_cast<unsigned char>(ca + ('a' - 'A'));
-    }
-    if (cb >= 'A' && cb <= 'Z') {
-      cb = static_cast<unsigned char>(cb + ('a' - 'A'));
-    }
-    if (ca != cb) {
-      return false;
-    }
-  }
-  return true;
-}
 
 /// RAII wrapper around a z_stream.
 class ZStream {
 public:
   ZStream() = default;
   ~ZStream() {
-    if (!inited()) {
-      return;
-    }
-    if (deflate_mode()) {
+    if (mode_ == Mode::Deflate) {
       deflateEnd(&zs_); // C API boundary
-    } else {
+    } else if (mode_ == Mode::Inflate) {
       inflateEnd(&zs_); // C API boundary
     }
   }
@@ -58,8 +38,7 @@ public:
     if (deflateInit2(&zs_, level, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY) != Z_OK) { // C API boundary
       return false;
     }
-    set_inited(true);
-    set_deflate_mode(true);
+    mode_ = Mode::Deflate;
     return true;
   }
   [[nodiscard]] bool init_inflate(std::int32_t window_bits) {
@@ -67,26 +46,25 @@ public:
     if (inflateInit2(&zs_, window_bits) != Z_OK) { // C API boundary
       return false;
     }
-    set_inited(true);
+    mode_ = Mode::Inflate;
     return true;
   }
 
   z_stream& get() { return zs_; }
 
 private:
-  /// Flag bit positions packed in a std::bitset (no multiple bool members).
-  static constexpr std::size_t k_inited = 0;
-  static constexpr std::size_t k_deflate_mode = 1;
-  using Flags = std::bitset<2>;
-
-  [[nodiscard]] bool inited() const noexcept { return flags_.test(k_inited); }
-  void set_inited(bool value) noexcept { flags_.set(k_inited, value); }
-  [[nodiscard]] bool deflate_mode() const noexcept { return flags_.test(k_deflate_mode); }
-  void set_deflate_mode(bool value) noexcept { flags_.set(k_deflate_mode, value); }
+  enum class Mode : std::uint8_t { Uninitialized = 0, Deflate = 1, Inflate = 2 };
 
   z_stream zs_{};
-  Flags flags_{};
+  Mode mode_ = Mode::Uninitialized;
 };
+
+[[nodiscard]] dojio::Result<std::string> copy_identity(std::string_view data, std::uint64_t max_output) {
+  if (max_output != 0 && static_cast<std::uint64_t>(data.size()) > max_output) {
+    return tl::unexpected(dojio::IoError{-EFBIG});
+  }
+  return std::string{data};
+}
 
 /// Streaming compression with bounded chunks (avoids 32-bit zlib uInt
 /// truncation and upfront deflateBound over-allocation when max_output is set).
@@ -212,16 +190,16 @@ std::optional<Encoding> parse_encoding(std::string_view token) {
   // strip parameters ("gzip;q=..." is not a content coding token, but be lenient on a single token)
   const auto semi = token.find(';');
   const std::string_view name = token.substr(0, semi);
-  if (iequals(name, "gzip")) {
+  if (header_name_equals(name, "gzip")) {
     return Encoding::Gzip;
   }
-  if (iequals(name, "x-gzip")) {
+  if (header_name_equals(name, "x-gzip")) {
     return Encoding::XGzip;
   }
-  if (iequals(name, "deflate")) {
+  if (header_name_equals(name, "deflate")) {
     return Encoding::Deflate;
   }
-  if (iequals(name, "identity")) {
+  if (header_name_equals(name, "identity")) {
     return Encoding::Identity;
   }
   return std::nullopt;
@@ -259,15 +237,9 @@ std::optional<Encoding> select_encoding(std::string_view accept_encoding) {
   while (start <= n) {
     const auto comma = accept_encoding.find(',', static_cast<std::size_t>(start));
     const std::uint64_t end = comma == std::string_view::npos ? n : static_cast<std::uint64_t>(comma);
-    std::string_view item =
-        accept_encoding.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start));
+    std::string_view item = detail::trim_ows(
+        accept_encoding.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start)));
     start = comma == std::string_view::npos ? n + 1 : static_cast<std::uint64_t>(comma) + 1;
-    while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) {
-      item.remove_prefix(1);
-    }
-    while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) {
-      item.remove_suffix(1);
-    }
     if (item.empty()) {
       continue;
     }
@@ -275,31 +247,20 @@ std::optional<Encoding> select_encoding(std::string_view accept_encoding) {
     std::string_view coding = item;
     const auto semi = item.find(';');
     if (semi != std::string_view::npos) {
-      coding = item.substr(0, semi);
+      coding = detail::trim_ows(item.substr(0, semi));
       std::string_view rest_params = item.substr(semi + 1);
       while (!rest_params.empty()) {
         const auto next_semi = rest_params.find(';');
         std::string_view param = next_semi == std::string_view::npos ? rest_params : rest_params.substr(0, next_semi);
         rest_params = next_semi == std::string_view::npos ? std::string_view{} : rest_params.substr(next_semi + 1);
-        while (!param.empty() && (param.front() == ' ' || param.front() == '\t')) {
-          param.remove_prefix(1);
-        }
-        while (!param.empty() && (param.back() == ' ' || param.back() == '\t')) {
-          param.remove_suffix(1);
-        }
+        param = detail::trim_ows(param);
         const auto eq = param.find('=');
         if (eq == std::string_view::npos) {
           continue;
         }
-        std::string_view key = param.substr(0, eq);
-        std::string_view val = param.substr(eq + 1);
-        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
-          key.remove_suffix(1);
-        }
-        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
-          val.remove_prefix(1);
-        }
-        if (iequals(key, "q")) {
+        const std::string_view key = detail::trim_ows(param.substr(0, eq));
+        const std::string_view val = detail::trim_ows(param.substr(eq + 1));
+        if (header_name_equals(key, "q")) {
           double parsed = 0.0;
           const auto* first = val.data();
           const auto* last = first + val.size();
@@ -313,16 +274,13 @@ std::optional<Encoding> select_encoding(std::string_view accept_encoding) {
         }
       }
     }
-    while (!coding.empty() && (coding.back() == ' ' || coding.back() == '\t')) {
-      coding.remove_suffix(1);
-    }
-    if (iequals(coding, "*")) {
+    if (header_name_equals(coding, "*")) {
       wildcard_listed = true;
       q_wildcard = q;
-    } else if (iequals(coding, "gzip") || iequals(coding, "x-gzip")) {
+    } else if (header_name_equals(coding, "gzip") || header_name_equals(coding, "x-gzip")) {
       gzip_listed = true;
       q_gzip = q;
-    } else if (iequals(coding, "deflate")) {
+    } else if (header_name_equals(coding, "deflate")) {
       deflate_listed = true;
       q_deflate = q;
     }
@@ -367,12 +325,8 @@ dojio::Result<std::string> compress(Encoding encoding, std::string_view data, st
   case Encoding::Deflate:
     return deflate_compress(data, level, max_output);
   case Encoding::Identity:
-  default: {
-    if (max_output != 0 && static_cast<std::uint64_t>(data.size()) > max_output) {
-      return tl::unexpected(dojio::IoError{-EFBIG});
-    }
-    return std::string{data};
-  }
+  default:
+    return copy_identity(data, max_output);
   }
 }
 
@@ -384,12 +338,8 @@ dojio::Result<std::string> decompress(Encoding encoding, std::string_view data, 
   case Encoding::Deflate:
     return deflate_decompress(data, max_output);
   case Encoding::Identity:
-  default: {
-    if (max_output != 0 && static_cast<std::uint64_t>(data.size()) > max_output) {
-      return tl::unexpected(dojio::IoError{-EFBIG});
-    }
-    return std::string{data};
-  }
+  default:
+    return copy_identity(data, max_output);
   }
 }
 

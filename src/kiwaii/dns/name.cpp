@@ -1,7 +1,6 @@
 #include <kiwaii/dns/name.hpp>
 
 #include <cerrno>
-#include <cstring>
 
 namespace kiwaii::dns {
 
@@ -11,6 +10,8 @@ namespace {
 constexpr std::uint32_t max_pointer_hops = 128;
 
 constexpr char to_ascii_lower(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; }
+
+constexpr bool is_printable_label_byte(std::uint8_t byte) noexcept { return byte > 0x20U && byte < 0x7FU; }
 
 } // namespace
 
@@ -51,8 +52,7 @@ bool is_valid_name(std::string_view name) {
       wire_length += label_length + 1;
       label_length = 0;
     } else {
-      const auto byte = static_cast<unsigned char>(c);
-      if (byte <= 0x20 || byte >= 0x7F) {
+      if (!is_printable_label_byte(static_cast<std::uint8_t>(c))) {
         return false; // labels are printable ASCII in presentation format
       }
       label_length += 1;
@@ -87,8 +87,8 @@ dojio::Result<std::vector<std::uint8_t>> encode_name(std::string_view name) {
       }
       out.push_back(static_cast<std::uint8_t>(label_length));
       for (std::uint64_t j = 0; j < label_length; j += 1) {
-        const auto byte = static_cast<unsigned char>(name[static_cast<std::size_t>(label_start + j)]);
-        if (byte <= 0x20 || byte >= 0x7F) {
+        const auto byte = static_cast<std::uint8_t>(name[static_cast<std::size_t>(label_start + j)]);
+        if (!is_printable_label_byte(byte)) {
           return tl::unexpected(dojio::IoError{-EINVAL});
         }
         out.push_back(byte);
@@ -166,7 +166,7 @@ dojio::Result<std::string> decode_name(std::span<const std::uint8_t> message, st
       const auto byte = message[static_cast<std::size_t>(pos + i)];
       // Reject control bytes, non-ASCII, and unescaped '.' / '\\' inside labels
       // to prevent domain label-boundary spoofing in presentation form.
-      if (byte <= 0x20 || byte >= 0x7F || byte == '.' || byte == '\\') {
+      if (!is_printable_label_byte(byte) || byte == '.' || byte == '\\') {
         return tl::unexpected(dojio::IoError{-EBADMSG});
       }
       out.push_back(static_cast<char>(byte));

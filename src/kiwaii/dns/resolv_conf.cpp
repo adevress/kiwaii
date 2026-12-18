@@ -9,7 +9,6 @@
 #include <string>
 #include <vector>
 
-#include <dojio/contracts.hpp>
 #include <dojio/dojio.hpp>
 
 #include "../net_io.hpp"
@@ -18,45 +17,53 @@ namespace kiwaii::dns {
 
 namespace {
 
-/// Splits a resolv.conf line into whitespace-separated tokens.
-std::vector<std::string> tokenize(std::string_view line) {
-  std::vector<std::string> tokens;
-  std::uint64_t i = 0;
-  while (i < static_cast<std::uint64_t>(line.size())) {
-    while (i < static_cast<std::uint64_t>(line.size()) &&
-           (line[static_cast<std::size_t>(i)] == ' ' || line[static_cast<std::size_t>(i)] == '\t' ||
-            line[static_cast<std::size_t>(i)] == '\r')) {
-      i += 1;
+/// Splits a resolv.conf line into whitespace-separated views (zero per-token allocs).
+std::vector<std::string_view> tokenize(std::string_view line) {
+  std::vector<std::string_view> tokens;
+  constexpr std::string_view k_ws = " \t\r";
+  std::size_t pos = 0;
+  while (pos < line.size()) {
+    const std::size_t start = line.find_first_not_of(k_ws, pos);
+    if (start == std::string_view::npos) {
+      break;
     }
-    const std::uint64_t start = i;
-    while (i < static_cast<std::uint64_t>(line.size()) && line[static_cast<std::size_t>(i)] != ' ' &&
-           line[static_cast<std::size_t>(i)] != '\t' && line[static_cast<std::size_t>(i)] != '\r') {
-      i += 1;
+    const std::size_t end = line.find_first_of(k_ws, start);
+    if (end == std::string_view::npos) {
+      tokens.push_back(line.substr(start));
+      break;
     }
-    if (i > start) {
-      tokens.emplace_back(line.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(i - start)));
-    }
+    tokens.push_back(line.substr(start, end - start));
+    pos = end;
   }
   return tokens;
 }
 
+[[nodiscard]] std::uint64_t parse_positive_u64(std::string_view value) noexcept {
+  std::uint64_t out = 0;
+  const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), out, 10);
+  if (ec != std::errc{} || ptr != value.data() + value.size()) {
+    return 0;
+  }
+  return out;
+}
+
 void parse_option(std::string_view option, ResolvConf& out) {
   const auto colon = option.find(':');
-  const std::string_view key = colon == std::string_view::npos ? option : option.substr(0, colon);
-  const std::string_view value = colon == std::string_view::npos ? std::string_view{} : option.substr(colon + 1);
-  if (key == "timeout" && !value.empty()) {
+  if (colon == std::string_view::npos) {
+    return;
+  }
+  const std::string_view key = option.substr(0, colon);
+  const std::string_view value = option.substr(colon + 1);
+  if (key == "timeout") {
     // resolv.conf timeout is in seconds; clamp to [1, 30] matching glibc RES_MAXRETRANS.
-    std::uint64_t seconds = 0;
-    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), seconds, 10);
-    if (ec == std::errc{} && ptr == value.data() + value.size() && seconds > 0) {
-      const std::uint64_t clamped = std::min<std::uint64_t>(seconds, 30U);
-      out.timeout_ms = static_cast<std::uint32_t>(clamped * 1000U);
+    const std::uint64_t seconds = parse_positive_u64(value);
+    if (seconds > 0) {
+      out.timeout_ms = static_cast<std::uint32_t>(std::min<std::uint64_t>(seconds, 30U) * 1000U);
     }
-  } else if (key == "attempts" && !value.empty()) {
+  } else if (key == "attempts") {
     // clamp to [1, 5] matching glibc RES_MAXRETRY.
-    std::uint64_t attempts = 0;
-    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), attempts, 10);
-    if (ec == std::errc{} && ptr == value.data() + value.size() && attempts > 0) {
+    const std::uint64_t attempts = parse_positive_u64(value);
+    if (attempts > 0) {
       out.attempts = static_cast<std::uint32_t>(std::min<std::uint64_t>(attempts, 5U));
     }
   }
@@ -83,11 +90,11 @@ dojio::Result<ResolvConf> parse_resolv_conf(std::string_view text) {
     }
     const auto tokens = tokenize(line);
     if (!tokens.empty()) {
-      const std::string& keyword = tokens.front();
+      const std::string_view keyword = tokens.front();
       if (keyword == "nameserver" && tokens.size() >= 2) {
         if (out.nameservers.size() < 8U) {
           // strip an optional "%zone" scope suffix from link-local IPv6 addresses
-          std::string address = tokens[1];
+          std::string address{tokens[1]};
           const auto percent = address.find('%');
           if (percent != std::string::npos) {
             address.resize(percent);
@@ -97,11 +104,11 @@ dojio::Result<ResolvConf> parse_resolv_conf(std::string_view text) {
       } else if (keyword == "search" && tokens.size() >= 2) {
         out.search.clear(); // last search/domain directive wins per resolv.conf(5)
         for (std::uint64_t i = 1; i < static_cast<std::uint64_t>(tokens.size()) && out.search.size() < 6U; i += 1) {
-          out.search.push_back(tokens[static_cast<std::size_t>(i)]);
+          out.search.emplace_back(tokens[static_cast<std::size_t>(i)]);
         }
       } else if (keyword == "domain" && tokens.size() >= 2) {
         out.search.clear();
-        out.search.push_back(tokens[1]);
+        out.search.emplace_back(tokens[1]);
       } else if (keyword == "options") {
         for (std::uint64_t i = 1; i < static_cast<std::uint64_t>(tokens.size()); i += 1) {
           parse_option(tokens[static_cast<std::size_t>(i)], out);
