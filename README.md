@@ -357,3 +357,9 @@ Formatting is enforced by CI with clang-format 18 from the pinned nixpkgs:
 task nix-format
 task nix-check-format
 ```
+
+## License
+
+Kiwaii is licensed under the [Mozilla Public License 2.0](LICENSE). Every
+source and header file carries the MPL 2.0 notice; see `LICENSE` for the full
+license text.

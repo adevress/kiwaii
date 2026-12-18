@@ -1,3 +1,9 @@
+// Copyright (c) 2026, Adrien Devresse and the Kiwaii authors
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 // kwi: the kiwaii command line tool, built on the direct-style effio API.
 //
 //   kwi fetch [curl-style options] URL...   direct-style HTTP/1.1 client
