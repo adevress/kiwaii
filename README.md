@@ -8,6 +8,10 @@
 [![asan](https://img.shields.io/github/check-runs/adevress/kiwaii/master?nameFilter=address%20sanitizer%20build%20%2B%20tests&label=asan)](https://github.com/adevress/kiwaii/actions/workflows/ci.yml)
 [![ubsan](https://img.shields.io/github/check-runs/adevress/kiwaii/master?nameFilter=undefined%20sanitizer%20build%20%2B%20tests&label=ubsan)](https://github.com/adevress/kiwaii/actions/workflows/ci.yml)
 
+<p align="center">
+  <img src="misc/kiwai-logo.png" alt="Kiwaii logo" width="128" />
+</p>
+
 ## Summary
 
 `Kiwaii` is a direct-style asynchronous Web toolkit for C++, built entirely on
