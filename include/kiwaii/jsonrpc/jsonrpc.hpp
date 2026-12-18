@@ -37,6 +37,7 @@
 #include <kiwaii/http/message.hpp>
 #include <kiwaii/http/router.hpp>
 #include <kiwaii/http/url.hpp>
+#include <kiwaii/json_escape.hpp>
 
 namespace kiwaii::jsonrpc {
 
@@ -99,11 +100,9 @@ struct BatchCall {
   bool notification = false;
 };
 
-/// Escapes input for safe embedding inside a JSON string literal (without surrounding quotes).
-[[nodiscard]] std::string escape_json_string(std::string_view input);
-
-/// Returns input wrapped in JSON double quotes with proper escaping.
-[[nodiscard]] std::string quote_json(std::string_view input);
+/// JSON string escaping helpers shared with the rest of kiwaii.
+using ::kiwaii::escape_json_string;
+using ::kiwaii::quote_json;
 
 /// Serializes a RequestId as JSON ("null", integer, or quoted string).
 [[nodiscard]] std::string serialize_id(const RequestId& id);
@@ -168,6 +167,10 @@ struct ServerOptions {
   std::uint64_t max_payload_size = 4 * 1024 * 1024;
   /// Upstream memory resource for handler type erasure.
   std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  /// When true, a request whose "id" member is present but JSON null is rejected
+  /// with InvalidRequest. The MCP base protocol forbids null request ids, while
+  /// JSON-RPC 2.0 merely discourages them, so this is off by default.
+  bool reject_null_request_id = false;
 };
 
 /// Direct-style JSON-RPC 2.0 server backed by simdjson.

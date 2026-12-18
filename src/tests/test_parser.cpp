@@ -29,6 +29,18 @@ TEST_CASE("parser: simple GET without body completes in one feed") {
   CHECK(parser.framing() == http::RequestParser::Framing::None);
 }
 
+TEST_CASE("parser: a header section over max_header_fields is rejected") {
+  http::RequestParser parser{k_default_max_header};
+  std::string raw = "GET / HTTP/1.1\r\nHost: example.com\r\n";
+  for (std::uint64_t i = 0; i < http::max_header_fields; i += 1) {
+    raw += "X-F: v\r\n";
+  }
+  raw += "\r\n";
+  const auto r = parser.feed(raw);
+  CHECK(r.step == http::RequestParser::Step::Error);
+  CHECK(r.error == http::ParseError::HeaderTooLarge);
+}
+
 TEST_CASE("parser: head then body with Content-Length, split across feeds") {
   http::RequestParser parser{k_default_max_header};
   auto r = parser.feed("POST /submit HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello");
@@ -74,6 +86,32 @@ TEST_CASE("parser: chunked body with extensions and trailers") {
   CHECK(parser.request().body == "hello world");
   CHECK(parser.request().trailers.contains("x-trailer"));
   CHECK(*parser.request().trailers.get("x-trailer") == "yes");
+}
+
+TEST_CASE("parser: trailer field count is capped") {
+  const auto make_request = [](std::uint64_t fields) {
+    std::string request = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    for (std::uint64_t i = 0; i < fields; i += 1) {
+      request += "X-T: v\r\n";
+    }
+    request += "\r\n";
+    return request;
+  };
+
+  const std::string accepted_request = make_request(http::max_trailer_fields);
+  http::RequestParser accepted{k_default_max_header};
+  auto result = accepted.feed(accepted_request);
+  REQUIRE(result.step == http::RequestParser::Step::Head);
+  result = accepted.feed(result.rest);
+  CHECK(result.step == http::RequestParser::Step::Message);
+
+  const std::string rejected_request = make_request(http::max_trailer_fields + 1);
+  http::RequestParser rejected{k_default_max_header};
+  result = rejected.feed(rejected_request);
+  REQUIRE(result.step == http::RequestParser::Step::Head);
+  result = rejected.feed(result.rest);
+  CHECK(result.step == http::RequestParser::Step::Error);
+  CHECK(result.error == http::ParseError::HeaderTooLarge);
 }
 
 TEST_CASE("parser: chunked body fed byte by byte") {
@@ -336,6 +374,12 @@ TEST_CASE("parser: detail helpers") {
   CHECK_FALSE(http::detail::is_token(""));
   CHECK_FALSE(http::detail::is_token("a b"));
   CHECK_FALSE(http::detail::is_token("a:b"));
+  CHECK(http::detail::is_token_char('a'));
+  CHECK_FALSE(http::detail::is_token_char(':'));
+  CHECK(http::detail::is_field_value_char('\t'));
+  CHECK(http::detail::is_field_value_char(static_cast<char>(0x80)));
+  CHECK_FALSE(http::detail::is_field_value_char('\0'));
+  CHECK_FALSE(http::detail::is_field_value_char(static_cast<char>(0x7F)));
   bool major = false;
   CHECK(http::detail::parse_version_token("HTTP/1.1", major) == http::Version::Http11);
   CHECK(http::detail::parse_version_token("HTTP/1.0", major) == http::Version::Http10);

@@ -22,6 +22,15 @@
 
 namespace kiwaii::http {
 
+/// Maximum number of header fields accepted in one header section (a head with
+/// more fields fails with HeaderTooLarge). Bounds the per-field scans of the
+/// framing logic against CPU amplification with thousands of tiny fields.
+inline constexpr std::uint64_t max_header_fields = 512;
+
+/// Maximum number of trailer fields accepted after a chunked body. This is a
+/// hard protocol limit shared by request and response parsers.
+inline constexpr std::uint64_t max_trailer_fields = 1024;
+
 /// Why parsing failed. status_for_error maps each value to the HTTP status a
 /// server must answer with (RFC 9112 sections 2.3, 6, 15).
 enum class ParseError : std::uint8_t {
@@ -89,8 +98,12 @@ public:
   [[nodiscard]] Step feed_eof(ParseError& error);
 
   [[nodiscard]] const std::pmr::string& body() const { return body_; }
-  /// Moves the accumulated body out of the reader (avoids a 2x copy).
-  [[nodiscard]] std::pmr::string take_body() { return std::move(body_); }
+  /// Moves the decoded body out in O(1) and leaves the reader's buffer empty.
+  [[nodiscard]] std::pmr::string take_body() {
+    std::pmr::string taken{resource_};
+    taken.swap(body_);
+    return taken;
+  }
   [[nodiscard]] Framing framing() const { return framing_; }
   /// Declared Content-Length that remains to be read (0 for other framings).
   [[nodiscard]] std::uint64_t remaining() const { return remaining_; }
@@ -108,6 +121,7 @@ private:
   std::pmr::string line_;
   std::uint64_t chunk_remaining_ = 0;
   std::uint64_t trailer_bytes_ = 0;
+  std::uint64_t trailer_fields_ = 0;
   std::uint64_t chunk_overhead_bytes_ = 0;
 };
 

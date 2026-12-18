@@ -20,20 +20,16 @@
 //   demo_http_router_pets --port 8080
 //   demo_http_router_pets --self-test
 
-#include <signal.h>
-
 #include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <future>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 #include <fmt/format.h>
@@ -42,7 +38,10 @@
 
 #include <kiwaii/kiwaii.hpp>
 
+#include "demo_common.hpp"
+
 namespace http = kiwaii::http;
+namespace demo = kiwaii::demo;
 
 namespace {
 
@@ -67,9 +66,6 @@ struct PetStore {
   std::map<std::string, Pet>& table(std::string_view species) { return species == "cat" ? cats : dogs; }
   const std::map<std::string, Pet>& table(std::string_view species) const { return species == "cat" ? cats : dogs; }
 };
-
-std::atomic<bool> g_stop_requested{false};
-void handle_sigint(int) { g_stop_requested.store(true); }
 
 void print_usage() {
   fmt::print("usage: demo_http_router_pets [options]\n"
@@ -108,48 +104,9 @@ bool parse_options(int argc, char** argv, Options& options) {
   return true;
 }
 
-/// Escapes a string for safe inclusion inside a JSON string literal.
-std::string escape_json(std::string_view input) {
-  std::string out;
-  out.reserve(input.size() + 4);
-  for (const char c : input) {
-    switch (c) {
-    case '"':
-      out += "\\\"";
-      break;
-    case '\\':
-      out += "\\\\";
-      break;
-    case '\b':
-      out += "\\b";
-      break;
-    case '\f':
-      out += "\\f";
-      break;
-    case '\n':
-      out += "\\n";
-      break;
-    case '\r':
-      out += "\\r";
-      break;
-    case '\t':
-      out += "\\t";
-      break;
-    default:
-      if (static_cast<unsigned char>(c) < 0x20U) {
-        out += fmt::format("\\u{:04x}", static_cast<unsigned char>(c));
-      } else {
-        out.push_back(c);
-      }
-      break;
-    }
-  }
-  return out;
-}
-
 std::string pet_to_json(const Pet& pet) {
-  return fmt::format("{{\"species\":\"{}\",\"name\":\"{}\",\"age\":{}}}", escape_json(pet.species),
-                     escape_json(pet.name), pet.age);
+  return fmt::format("{{\"species\":{},\"name\":{},\"age\":{}}}", kiwaii::quote_json(pet.species),
+                     kiwaii::quote_json(pet.name), pet.age);
 }
 
 std::string pet_list_to_json(const std::map<std::string, Pet>& table) {
@@ -402,7 +359,7 @@ void build_router(http::Router& router, PetStore& store, std::string_view prefix
   router.set_not_found([](const http::Request& req) {
     return http::ServerResponseBuilder::json(
         http::Status::NotFound,
-        fmt::format("{{\"error\":\"route not found\",\"path\":\"{}\"}}", escape_json(req.path())));
+        fmt::format("{{\"error\":\"route not found\",\"path\":{}}}", kiwaii::quote_json(req.path())));
   });
 }
 
@@ -416,44 +373,15 @@ http::Url make_url(std::uint16_t port, std::string_view target) {
 }
 
 int run_self_test(const std::string& prefix) {
-  std::atomic<bool> stop_server{false};
-  auto port_promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
-  auto port_future = port_promise->get_future();
-
-  std::thread server_thread([&stop_server, prefix, port_promise = std::move(port_promise)]() mutable {
-    auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&]() -> std::uint16_t {
-      PetStore store;
-      http::Router router;
-      build_router(router, store, prefix);
-      auto server = http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0));
-      if (!server.has_value()) {
-        port_promise->set_value(0);
-        return 0;
-      }
-      const std::uint16_t bound_port = server->port();
-      port_promise->set_value(bound_port);
-      auto* server_ptr = &*server;
-      auto served = dojio::effio::Switch::run([&](dojio::effio::Switch& sw) -> dojio::Result<void> {
-        sw.fork([&stop_server, server_ptr]() {
-          while (!stop_server.load() && !dojio::effio::check_cancelled()) {
-            static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
-          }
-          server_ptr->stop();
-        });
-        auto res = server_ptr->serve(router);
-        sw.cancel();
-        return res;
-      });
-      static_cast<void>(served);
-      return bound_port;
-    });
-    static_cast<void>(run);
+  demo::BackgroundServer server;
+  const bool started = server.start([prefix](http::HttpServer& http_server, const std::atomic<bool>& stop) {
+    PetStore store;
+    http::Router router;
+    build_router(router, store, prefix);
+    static_cast<void>(demo::serve_until_stopped(http_server, router, stop, std::chrono::milliseconds{5}));
   });
-
-  const std::uint16_t port = port_future.get();
-  if (port == 0) {
-    stop_server.store(true);
-    server_thread.join();
+  const std::uint16_t port = server.port();
+  if (!started) {
     fmt::print(stderr, "self-test: failed to start server\n");
     return 1;
   }
@@ -464,15 +392,8 @@ int run_self_test(const std::string& prefix) {
       return false;
     }
     auto send_req = [&](http::Method method, std::string_view target, std::string_view body = {},
-                        std::string_view content_type = {}) -> dojio::Result<http::Response> {
-      http::ClientRequestBuilder req;
-      req.method = method;
-      req.url = make_url(port, target);
-      if (!body.empty()) {
-        req.headers.set(http::header_names::content_type, content_type);
-        req.body.emplace<std::pmr::string>().assign(body.data(), body.size());
-      }
-      return client->send(std::move(req));
+                        std::string_view content_type = "application/octet-stream") -> dojio::Result<http::Response> {
+      return client->request(method, make_url(port, target), http::RequestOptions{body, content_type});
     };
 
     const std::string base = prefix.back() == '/' ? prefix.substr(0, prefix.size() - 1) : prefix;
@@ -564,8 +485,7 @@ int run_self_test(const std::string& prefix) {
     return true;
   });
 
-  stop_server.store(true);
-  server_thread.join();
+  server.stop();
 
   if (!client_result.has_value() || !*client_result) {
     return 1;
@@ -585,8 +505,7 @@ int main(int argc, char** argv) {
     return run_self_test(options.prefix);
   }
 
-  ::signal(SIGINT, handle_sigint);  // C API boundary
-  ::signal(SIGTERM, handle_sigint); // C API boundary
+  demo::install_stop_handlers();
 
   const auto endpoint = dojio::Ipv4Endpoint::parse(options.bind, options.port);
   if (!endpoint.has_value()) {
@@ -613,19 +532,7 @@ int main(int argc, char** argv) {
                server->port(), options.prefix, options.bind, server->port(), options.prefix, options.bind,
                server->port(), options.prefix);
 
-    auto* server_ptr = &*server;
-    auto served = dojio::effio::Switch::run([&](dojio::effio::Switch& sw) -> dojio::Result<void> {
-      sw.fork([server_ptr]() {
-        while (!g_stop_requested.load() && !dojio::effio::check_cancelled()) {
-          static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{50}));
-        }
-        server_ptr->stop();
-      });
-      auto res = server_ptr->serve(router);
-      sw.cancel();
-      return res;
-    });
-    return served.has_value() ? 0 : 1;
+    return demo::serve_until_stopped(*server, router).has_value() ? 0 : 1;
   });
 
   if (!run.has_value()) {

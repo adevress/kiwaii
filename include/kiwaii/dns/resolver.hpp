@@ -32,6 +32,7 @@ struct ResolverOptions {
   /// Transport client configuration (nameservers, timeout, attempts, ...).
   /// Empty nameservers means: load /etc/resolv.conf asynchronously; the
   /// resolv.conf timeout and attempts values then replace the ones in client.
+  /// client.total_timeout also bounds each resolve() and lookup_host() call.
   ClientOptions client{};
   /// Search domains tried for a relative name. Empty with empty nameservers
   /// means: use the ones from /etc/resolv.conf.
@@ -45,6 +46,10 @@ struct ResolverOptions {
   std::uint64_t max_entries = 1024;
   /// Upper bound applied to the TTL of a cached answer. Zero disables caching.
   std::chrono::seconds max_ttl{3600};
+  /// Maximum estimated bytes retained by the cache, including keys, records,
+  /// RDATA and container capacity. The soonest-expiring entries are evicted
+  /// when full. 0 disables caching.
+  std::uint64_t max_cache_bytes = 16 * 1024 * 1024;
 };
 
 /// Direct-style caching DNS resolver. Move-only.
@@ -76,6 +81,10 @@ public:
   [[nodiscard]] dojio::Result<std::vector<dojio::IpEndpoint>> lookup_host(std::string_view name, std::uint16_t port);
 
 private:
+  [[nodiscard]] dojio::Result<std::vector<ResourceRecord>> resolve_impl(std::string_view name, RecordType type);
+  [[nodiscard]] dojio::Result<std::vector<dojio::IpEndpoint>> lookup_host_impl(std::string_view name,
+                                                                               std::uint16_t port);
+
   struct Impl;
   explicit Resolver(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;

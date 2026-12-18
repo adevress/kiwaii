@@ -196,14 +196,12 @@ const MultipartPart* MultipartForm::find(std::string_view name) const {
   return nullptr;
 }
 
-dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_view boundary) {
+dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_view boundary,
+                                             const MultipartOptions& options) {
   if (!is_valid_boundary(boundary)) {
     // RFC 2046 section 5.1.1: boundary is 1-70 valid bchars
     return tl::unexpected(dojio::IoError{-EINVAL});
   }
-  constexpr std::uint64_t k_max_parts = 1024;
-  constexpr std::uint64_t k_max_part_header_bytes = 64 * 1024;
-  constexpr std::uint64_t k_max_headers_per_part = 128;
   MultipartForm form;
   const std::string delimiter = "--" + std::string{boundary};
   const std::string part_sep = "\r\n" + delimiter;
@@ -224,7 +222,7 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
     if (pos + 2 <= n && body.substr(static_cast<std::size_t>(pos), 2) == "--") {
       return form; // close delimiter: done
     }
-    if (static_cast<std::uint64_t>(form.parts.size()) >= k_max_parts) {
+    if (static_cast<std::uint64_t>(form.parts.size()) >= options.max_parts) {
       return tl::unexpected(dojio::IoError{-EFBIG});
     }
     while (pos < n && (body[static_cast<std::size_t>(pos)] == ' ' || body[static_cast<std::size_t>(pos)] == '\t')) {
@@ -243,11 +241,12 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
       if (nl == std::string_view::npos) {
         return tl::unexpected(dojio::IoError{-EBADMSG});
       }
-      const std::uint64_t line_consumed = static_cast<std::uint64_t>(nl) + 1 - pos;
-      total_header_bytes += line_consumed;
-      if (total_header_bytes > k_max_part_header_bytes) {
+      const std::uint64_t line_bytes = static_cast<std::uint64_t>(nl) + 1 - pos;
+      if (options.max_header_bytes != 0 && (total_header_bytes > options.max_header_bytes ||
+                                            line_bytes > options.max_header_bytes - total_header_bytes)) {
         return tl::unexpected(dojio::IoError{-EFBIG});
       }
+      total_header_bytes += line_bytes;
       std::string_view line = body.substr(static_cast<std::size_t>(pos), nl - static_cast<std::size_t>(pos));
       pos = static_cast<std::uint64_t>(nl) + 1;
       if (!line.empty() && line.back() == '\r') {
@@ -257,7 +256,7 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
         break; // end of the part header section
       }
       part_header_count += 1;
-      if (part_header_count > k_max_headers_per_part) {
+      if (part_header_count > options.max_headers_per_part) {
         return tl::unexpected(dojio::IoError{-EFBIG});
       }
       const ParseError e = detail::parse_header_line(line, part_headers);
@@ -281,7 +280,12 @@ dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_
   }
 }
 
-dojio::Result<MultipartForm> parse_multipart_body(std::string_view content_type, std::string_view body) {
+dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_view boundary) {
+  return parse_multipart(body, boundary, MultipartOptions{});
+}
+
+dojio::Result<MultipartForm> parse_multipart_body(std::string_view content_type, std::string_view body,
+                                                  const MultipartOptions& options) {
   const auto ct = parse_content_type(content_type);
   if (!ct.has_value()) {
     return tl::unexpected(dojio::IoError{-EINVAL});
@@ -293,7 +297,11 @@ dojio::Result<MultipartForm> parse_multipart_body(std::string_view content_type,
   if (!boundary.has_value() || boundary->empty()) {
     return tl::unexpected(dojio::IoError{-EINVAL});
   }
-  return parse_multipart(body, *boundary);
+  return parse_multipart(body, *boundary, options);
+}
+
+dojio::Result<MultipartForm> parse_multipart_body(std::string_view content_type, std::string_view body) {
+  return parse_multipart_body(content_type, body, MultipartOptions{});
 }
 
 MultipartPart make_multipart_part(std::string_view name, std::string_view filename, std::string_view content_type) {

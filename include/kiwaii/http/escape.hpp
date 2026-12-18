@@ -18,6 +18,7 @@
 /// those values.
 
 #include <memory_resource>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -38,5 +39,14 @@ void append_percent_encoded(std::pmr::string& out, std::string_view text);
 /// allocated from resource.
 [[nodiscard]] std::pmr::string percent_encode(std::string_view text,
                                               std::pmr::memory_resource* resource = std::pmr::get_default_resource());
+
+/// Appends percent-decoded text to out. Returns false (leaving out unchanged)
+/// if text contains a truncated or invalid %XX escape sequence.
+[[nodiscard]] bool append_percent_decoded(std::pmr::string& out, std::string_view text);
+
+/// Returns percent-decoded text allocated from resource, or std::nullopt if
+/// text contains a truncated or invalid %XX escape sequence.
+[[nodiscard]] std::optional<std::pmr::string>
+percent_decode(std::string_view text, std::pmr::memory_resource* resource = std::pmr::get_default_resource());
 
 } // namespace kiwaii::http

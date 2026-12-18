@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <future>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -26,8 +25,11 @@
 
 #include <kiwaii/kiwaii.hpp>
 
+#include "demo_common.hpp"
+
 namespace http = kiwaii::http;
 namespace rpc = kiwaii::jsonrpc;
+namespace demo = kiwaii::demo;
 
 namespace {
 
@@ -75,59 +77,32 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  std::atomic<bool> stop_server{false};
   std::atomic<std::uint64_t> server_handled{0};
-  auto port_promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
-  auto port_future = port_promise->get_future();
 
   // Thread 1: HTTP + JSON-RPC 2.0 server running on its own effio scheduler.
-  std::thread server_thread([&stop_server, &server_handled, port_promise = std::move(port_promise)]() mutable {
-    auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&]() -> std::uint16_t {
-      rpc::Server rpc_server;
-      rpc_server.register_method("hello", [&server_handled](const rpc::RpcRequest& req) -> std::string {
-        server_handled.fetch_add(1, std::memory_order_relaxed);
-        const auto name = rpc::extract_json_string(req.params_json, "name").value_or("world");
-        return fmt::format("{{\"greeting\":\"hello, {}!\"}}", rpc::escape_json_string(name));
-      });
-
-      http::Router router;
-      // Co-living plain HTTP route on the same server & router.
-      router.get("/health",
-                 [](const http::Request&) { return http::ServerResponseBuilder::text(http::Status::Ok, "ok"); });
-      rpc_server.mount(router, "/rpc");
-
-      http::ServerOptions srv_opts;
-      srv_opts.set_compression(false);
-      auto server = http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0), std::move(srv_opts));
-      if (!server.has_value()) {
-        port_promise->set_value(0);
-        return 0;
-      }
-      const std::uint16_t bound_port = server->port();
-      port_promise->set_value(bound_port);
-
-      auto* server_ptr = &*server;
-      auto served = dojio::effio::Switch::run([&](dojio::effio::Switch& sw) -> dojio::Result<void> {
-        sw.fork([&stop_server, server_ptr]() {
-          while (!stop_server.load() && !dojio::effio::check_cancelled()) {
-            static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
-          }
-          server_ptr->stop();
+  http::ServerOptions srv_opts;
+  srv_opts.set_compression(false);
+  demo::BackgroundServer server;
+  const bool started = server.start(
+      [&server_handled](http::HttpServer& http_server, const std::atomic<bool>& stop) {
+        rpc::Server rpc_server;
+        rpc_server.register_method("hello", [&server_handled](const rpc::RpcRequest& req) -> std::string {
+          server_handled.fetch_add(1, std::memory_order_relaxed);
+          const auto name = rpc::extract_json_string(req.params_json, "name").value_or("world");
+          return fmt::format("{{\"greeting\":\"hello, {}!\"}}", rpc::escape_json_string(name));
         });
-        auto res = server_ptr->serve(router);
-        sw.cancel();
-        return res;
-      });
-      static_cast<void>(served);
-      return bound_port;
-    });
-    static_cast<void>(run);
-  });
 
-  const std::uint16_t port = port_future.get();
-  if (port == 0) {
-    stop_server.store(true);
-    server_thread.join();
+        http::Router router;
+        // Co-living plain HTTP route on the same server & router.
+        router.get("/health",
+                   [](const http::Request&) { return http::ServerResponseBuilder::text(http::Status::Ok, "ok"); });
+        rpc_server.mount(router, "/rpc");
+        static_cast<void>(demo::serve_until_stopped(http_server, router, stop, std::chrono::milliseconds{5}));
+      },
+      std::move(srv_opts), 2048);
+
+  const std::uint16_t port = server.port();
+  if (!started) {
     fmt::print(stderr, "demo_jsonrpc_hello_10k: server failed to bind\n");
     return 1;
   }
@@ -178,8 +153,7 @@ int main(int argc, char** argv) {
   client_thread.join();
   const auto end_time = std::chrono::steady_clock::now();
 
-  stop_server.store(true);
-  server_thread.join();
+  server.stop();
 
   const double elapsed_s = std::chrono::duration<double>(end_time - start_time).count();
   const std::uint64_t done = completed.load();

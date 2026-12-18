@@ -65,6 +65,8 @@ set(KIWAII_LIB_SOURCES
     "kiwaii/http/server.cpp"
     "kiwaii/http/client.cpp"
     "kiwaii/http/router.cpp"
+    "kiwaii/fs.cpp"
+    "kiwaii/json_escape.cpp"
     "kiwaii/tls/tls.cpp"
     "kiwaii/dns/name.cpp"
     "kiwaii/dns/message.cpp"
@@ -95,6 +97,7 @@ set(KIWAII_TEST_SOURCES
     "tests/test_message.cpp"
     "tests/test_mime.cpp"
     "tests/test_url.cpp"
+    "tests/test_fs.cpp"
     "tests/test_parser.cpp"
     "tests/test_response_parser.cpp"
     "tests/test_compression.cpp"
@@ -128,6 +131,6 @@ kiwaii_add_bench(kiwaii_benchmarks
 # the kwi command line tool: fetch (HTTP client) and serve (HTTP server) plus
 # the DNS resolution used by fetch
 add_executable(kwi)
-target_sources(kwi PRIVATE "kwi/main.cpp")
+target_sources(kwi PRIVATE "kwi/main.cpp" "kwi/fetch.cpp" "kwi/serve.cpp")
 target_link_libraries(kwi PRIVATE kiwaii ${KIWAII_FMT_TARGET} cxxopts Threads::Threads ${KIWAII_COMMON_LINK_FLAGS})
 target_compile_options(kwi PRIVATE ${KIWAII_COMMON_FLAGS})

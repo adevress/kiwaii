@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <dojio/result.hpp>
@@ -40,6 +41,10 @@ enum class RecordType : std::uint16_t {
 /// DNS classes (RFC 1035 section 3.2.4).
 enum class RecordClass : std::uint16_t { In = 1, Any = 255 };
 
+/// Maximum total number of questions and resource records accepted in one message.
+/// This is a hard parser limit, not a configurable resolver option.
+inline constexpr std::uint32_t max_message_elements = 1024;
+
 /// Wire name of a class ("IN").
 [[nodiscard]] std::string_view to_string(RecordClass klass);
 
@@ -63,23 +68,42 @@ struct Question {
   RecordClass klass = RecordClass::In;
 };
 
-/// A decoded resource record. The fields not relevant to the record type are
-/// left at their default value.
+/// IPv4 address RDATA payload (host byte order) for A records.
+struct ARecord {
+  std::uint32_t address = 0;
+};
+
+/// IPv6 address RDATA payload (16 bytes in network order) for AAAA records.
+struct AaaaRecord {
+  std::array<std::uint8_t, 16> address{};
+};
+
+/// Domain-name target RDATA payload for CNAME, NS and PTR records.
+struct NameRecord {
+  std::string target;
+};
+
+/// Character-string list RDATA payload for TXT records.
+struct TxtRecord {
+  std::vector<std::string> strings;
+};
+
+/// Opaque RDATA payload for any other record type.
+struct RawRecord {
+  std::vector<std::uint8_t> data;
+};
+
+/// Typed RDATA payload of a decoded DNS resource record.
+using RecordData = std::variant<ARecord, AaaaRecord, NameRecord, TxtRecord, RawRecord>;
+
+/// A decoded resource record.
 struct ResourceRecord {
   std::string name;
   RecordType type = RecordType::A;
   RecordClass klass = RecordClass::In;
   std::uint32_t ttl = 0;
-  /// A: the IPv4 address in host byte order.
-  std::uint32_t ipv4 = 0;
-  /// AAAA: the 16 address bytes in network order.
-  std::array<std::uint8_t, 16> ipv6{};
-  /// CNAME / NS / PTR: the target name in presentation form.
-  std::string target;
-  /// TXT: the decoded character-strings.
-  std::vector<std::string> strings;
-  /// Raw rdata of any other record type.
-  std::vector<std::uint8_t> rdata;
+  /// Decoded RDATA payload corresponding to type.
+  RecordData data{RawRecord{}};
 };
 
 /// A decoded DNS message.
@@ -113,11 +137,16 @@ struct Message {
   void set_recursion_available(bool value) noexcept { flags.set(k_recursion_available, value); }
 };
 
-/// Builds a standard recursive query for one name and record type.
-[[nodiscard]] std::vector<std::uint8_t> build_query(std::uint16_t id, std::string_view name, RecordType type,
-                                                    RecordClass klass = RecordClass::In, bool recursion_desired = true);
+/// Builds a standard recursive query for one name and record type. The name is
+/// encoded as given (its letter case is preserved, which lets the caller apply
+/// RFC 5452 0x20 capitalization). Fails with IoError{-EINVAL} when name is not
+/// a valid domain name; a malformed name is never silently replaced by another.
+[[nodiscard]] dojio::Result<std::vector<std::uint8_t>> build_query(std::uint16_t id, std::string_view name,
+                                                                   RecordType type, RecordClass klass = RecordClass::In,
+                                                                   bool recursion_desired = true);
 
-/// Parses a complete DNS message. Fails with IoError{-EBADMSG} on malformed input.
+/// Parses a complete DNS message. Fails with IoError{-EBADMSG} on malformed input
+/// or when the combined question/record count exceeds max_message_elements.
 [[nodiscard]] dojio::Result<Message> parse_message(std::span<const std::uint8_t> data);
 
 /// Formats an IPv4 address (host byte order) as dotted-quad.

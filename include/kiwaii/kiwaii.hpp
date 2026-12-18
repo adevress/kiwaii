@@ -5,6 +5,7 @@
 /// dojio::effio (effect handlers over io_uring, no callbacks, no blocking I/O).
 
 #include <kiwaii/dns/dns.hpp>
+#include <kiwaii/fs.hpp>
 #include <kiwaii/http/client.hpp>
 #include <kiwaii/http/compression.hpp>
 #include <kiwaii/http/escape.hpp>
@@ -16,6 +17,7 @@
 #include <kiwaii/http/router.hpp>
 #include <kiwaii/http/server.hpp>
 #include <kiwaii/http/url.hpp>
+#include <kiwaii/json_escape.hpp>
 #include <kiwaii/siphash.hpp>
 #include <kiwaii/tls/tls.hpp>
 #if defined(KIWAII_HAS_JSON_RPC)

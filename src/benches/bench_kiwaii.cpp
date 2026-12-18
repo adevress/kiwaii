@@ -105,7 +105,7 @@ int main() {
   });
 
   // a minimal response built from the query: header + question + one A answer
-  std::vector<std::uint8_t> dns_response = dns::build_query(0x1234, "www.example.com", dns::RecordType::A);
+  std::vector<std::uint8_t> dns_response = dns::build_query(0x1234, "www.example.com", dns::RecordType::A).value();
   dns_response[2] = 0x81;
   dns_response[3] = 0x80;
   dns_response[6] = 0x00;

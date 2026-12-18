@@ -54,13 +54,32 @@ struct MultipartForm {
   [[nodiscard]] const MultipartPart* find(std::string_view name) const;
 };
 
-/// Parses a multipart body with the given boundary. Fails with IoError{-EBADMSG}
-/// on malformed input and with IoError{-EINVAL} on an empty boundary.
+/// Limits applied while parsing a multipart body.
+struct MultipartOptions {
+  /// Maximum number of parts in one body. Zero means no parts are accepted.
+  std::uint64_t max_parts = 1024;
+  /// Maximum number of header fields in each part. Zero means no headers are accepted.
+  std::uint64_t max_headers_per_part = 128;
+  /// Maximum cumulative size of all part header sections in bytes. Zero disables this byte limit.
+  std::uint64_t max_header_bytes = 64 * 1024;
+};
+
+/// Parses a multipart body with the given boundary and default limits.
+/// Fails with IoError{-EBADMSG} on malformed input, IoError{-EINVAL} on an
+/// invalid boundary, and IoError{-EFBIG} when a configured limit is exceeded.
 [[nodiscard]] dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_view boundary);
 
-/// Extracts the boundary from a Content-Type header value and parses the body.
-/// Fails with IoError{-EINVAL} when the boundary parameter is missing.
+/// Parses a multipart body with caller-provided limits.
+[[nodiscard]] dojio::Result<MultipartForm> parse_multipart(std::string_view body, std::string_view boundary,
+                                                           const MultipartOptions& options);
+
+/// Extracts the boundary from a Content-Type header value and parses the body
+/// with default limits. Fails with IoError{-EINVAL} when the boundary is missing.
 [[nodiscard]] dojio::Result<MultipartForm> parse_multipart_body(std::string_view content_type, std::string_view body);
+
+/// Extracts the boundary and parses the body with caller-provided limits.
+[[nodiscard]] dojio::Result<MultipartForm> parse_multipart_body(std::string_view content_type, std::string_view body,
+                                                                const MultipartOptions& options);
 
 /// Serializes parts into a multipart/form-data body with the given boundary
 /// (used by clients to build upload bodies). Part headers are generated from

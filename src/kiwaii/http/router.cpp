@@ -15,8 +15,30 @@ namespace {
 /// library uses std::size_t; conversions are explicit at that boundary).
 using Position = std::uint64_t;
 
-/// Index of the next '/' at or after pos, or std::string_view::npos.
-std::size_t find_slash(std::string_view path, Position pos) { return path.find('/', static_cast<std::size_t>(pos)); }
+/// Extracts the next '/'-delimited segment starting at pos and advances pos.
+std::string_view next_segment(std::string_view path, Position& pos) {
+  const std::size_t slash = path.find('/', static_cast<std::size_t>(pos));
+  const Position slash_pos =
+      slash == std::string_view::npos ? static_cast<Position>(path.size()) : static_cast<Position>(slash);
+  const std::string_view segment =
+      path.substr(static_cast<std::size_t>(pos), static_cast<std::size_t>(slash_pos - pos));
+  pos = slash == std::string_view::npos ? static_cast<Position>(path.size()) : static_cast<Position>(slash) + 1;
+  return segment;
+}
+
+/// Collapses empty segments iteratively so an attacker-controlled run of '/'
+/// cannot consume the fiber stack through one recursive call per slash.
+Position skip_empty_segments(std::string_view path, Position pos) {
+  while (pos < path.size()) {
+    Position next = pos;
+    const std::string_view segment = next_segment(path, next);
+    if (!segment.empty()) {
+      break;
+    }
+    pos = next;
+  }
+  return pos;
+}
 
 /// Splits a mustache placeholder "{{name}}" or "{{name...}}" out of a segment.
 /// name is a view into segment. Returns false for a plain (static) segment.
@@ -63,10 +85,7 @@ void append_allow(const detail::RouteNode& node, std::string& out) {
 /// Builds a minimal status response, optionally with an Allow header.
 ServerResponseBuilder make_status(Status status, std::string_view body, std::pmr::memory_resource* resource,
                                   std::string_view allow = {}) {
-  ServerResponseBuilder response{resource};
-  response.status = status;
-  response.headers.set(header_names::content_type, "text/plain; charset=utf-8");
-  response.body.emplace<std::pmr::string>(resource).assign(body.data(), body.size());
+  ServerResponseBuilder response = ServerResponseBuilder::text(status, body, "text/plain; charset=utf-8", resource);
   if (!allow.empty()) {
     response.headers.set(header_names::allow, allow);
   }
@@ -79,11 +98,7 @@ ServerResponseBuilder make_status(Status status, std::string_view body, std::pmr
 /// restored to its previous size when a branch fails.
 const detail::RouteNode* match_node(const std::pmr::vector<detail::RouteNode>& nodes, const detail::RouteNode* node,
                                     Method method, std::string_view path, Position pos, RouteParams& params) {
-  // Collapse repeated slashes iteratively so a hostile path with thousands of
-  // slashes ("////////...") cannot exhaust the fiber stack.
-  while (pos < path.size() && path[static_cast<std::size_t>(pos)] == '/') {
-    pos += 1;
-  }
+  pos = skip_empty_segments(path, pos);
   if (pos >= path.size()) {
     if (has_method(node->handlers, method)) {
       return node; // exact terminal
@@ -94,13 +109,8 @@ const detail::RouteNode* match_node(const std::pmr::vector<detail::RouteNode>& n
     }
     return nullptr;
   }
-  const std::size_t slash = find_slash(path, pos);
-  const Position slash_pos =
-      slash == std::string_view::npos ? static_cast<Position>(path.size()) : static_cast<Position>(slash);
-  const std::string_view segment =
-      path.substr(static_cast<std::size_t>(pos), static_cast<std::size_t>(slash_pos - pos));
-  const Position next =
-      slash == std::string_view::npos ? static_cast<Position>(path.size()) : static_cast<Position>(slash) + 1;
+  Position next = pos;
+  const std::string_view segment = next_segment(path, next);
   for (const auto& candidate : node->static_children) {
     if (candidate.segment == segment) {
       const std::uint32_t saved = params.size();
@@ -128,22 +138,15 @@ const detail::RouteNode* match_node(const std::pmr::vector<detail::RouteNode>& n
 /// Finds a node with a handler for the path, ignoring the method (405 detection).
 const detail::RouteNode* any_node(const std::pmr::vector<detail::RouteNode>& nodes, const detail::RouteNode* node,
                                   std::string_view path, Position pos) {
-  while (pos < path.size() && path[static_cast<std::size_t>(pos)] == '/') {
-    pos += 1;
-  }
+  pos = skip_empty_segments(path, pos);
   if (pos >= path.size()) {
     if (!node->handlers.empty() || !node->catch_all_handlers.empty()) {
       return node;
     }
     return nullptr;
   }
-  const std::size_t slash = find_slash(path, pos);
-  const Position slash_pos =
-      slash == std::string_view::npos ? static_cast<Position>(path.size()) : static_cast<Position>(slash);
-  const std::string_view segment =
-      path.substr(static_cast<std::size_t>(pos), static_cast<std::size_t>(slash_pos - pos));
-  const Position next =
-      slash == std::string_view::npos ? static_cast<Position>(path.size()) : static_cast<Position>(slash) + 1;
+  Position next = pos;
+  const std::string_view segment = next_segment(path, next);
   for (const auto& candidate : node->static_children) {
     if (candidate.segment == segment) {
       if (const auto* matched = any_node(nodes, &nodes[candidate.child], path, next)) {
@@ -177,12 +180,7 @@ bool Router::add(Method method, std::string_view pattern, dojio::BoxPtr<detail::
   std::uint32_t param_count = 0;
   bool catch_all_route = false;
   while (pos < pattern.size()) {
-    const std::size_t slash = find_slash(pattern, pos);
-    const Position slash_pos =
-        slash == std::string_view::npos ? static_cast<Position>(pattern.size()) : static_cast<Position>(slash);
-    const std::string_view segment =
-        pattern.substr(static_cast<std::size_t>(pos), static_cast<std::size_t>(slash_pos - pos));
-    pos = slash == std::string_view::npos ? static_cast<Position>(pattern.size()) : static_cast<Position>(slash) + 1;
+    const std::string_view segment = next_segment(pattern, pos);
     if (segment.empty()) {
       continue; // collapse repeated slashes
     }
@@ -245,9 +243,7 @@ bool Router::add(Method method, std::string_view pattern, dojio::BoxPtr<detail::
 }
 
 dojio::Result<ServerResponseBuilder> Router::dispatch(const Request& request) const {
-  const std::string_view target = request.target;
-  const std::size_t query = target.find('?');
-  const std::string_view path = query == std::string_view::npos ? target : target.substr(0, query);
+  const std::string_view path = request.path();
 
   Position pos = 0;
   if (pos < path.size() && path[pos] == '/') {

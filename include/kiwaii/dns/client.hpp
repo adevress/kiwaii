@@ -38,6 +38,17 @@ struct ClientOptions {
   std::uint32_t max_tcp_response = 65535;
   /// Set the RD (recursion desired) bit on the queries.
   bool recursion_desired = true;
+  /// Randomize the letter case of the query name (RFC 5452 section 9.2, "0x20"
+  /// encoding) and require the response to echo that exact capitalization.
+  /// Adds 0x20 case entropy to the 16-bit id and ephemeral source port against
+  /// off-path spoofing. Disable only if a server is known to normalize the
+  /// case of the echoed question (some do), which would make queries fail.
+  bool case_randomization = true;
+  /// Total deadline for one query(), across all nameservers, attempts and TCP
+  /// fallbacks. Non-positive values disable it. timeout remains a per-attempt
+  /// limit. An outer HTTP or resolver operation may impose an additional
+  /// earlier deadline.
+  std::chrono::milliseconds total_timeout{30000};
 };
 
 /// Direct-style DNS transport client. Move-only, single-fiber (one instance
@@ -64,11 +75,18 @@ public:
 
   /// Queries the configured nameservers for name / type / class. Tries each
   /// attempt on each nameserver, falls back to TCP on a truncated UDP answer,
-  /// and validates the response id and echoed question.
+  /// and validates the response id and echoed question (including its
+  /// randomized capitalization when options.case_randomization is set). Every
+  /// UDP/TCP attempt gets a fresh transaction ID and question capitalization.
+  /// Randomness uses a SipHash-2-4 counter generator seeded lazily from
+  /// getrandom(2) (with std::random_device fallback)
+  /// std::random_device; an entropy initialization failure returns -EIO.
   [[nodiscard]] dojio::Result<Message> query(std::string_view name, RecordType type,
                                              RecordClass klass = RecordClass::In);
 
 private:
+  [[nodiscard]] dojio::Result<Message> query_impl(std::string_view name, RecordType type, RecordClass klass);
+
   struct Impl;
   explicit Client(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;

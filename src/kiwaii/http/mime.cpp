@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include <fmt/format.h>
+#include <kiwaii/http/headers.hpp>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -14,120 +15,59 @@ namespace kiwaii::http {
 
 namespace {
 
-/// ASCII case-insensitive equality of two tokens.
-[[nodiscard]] bool iequals(std::string_view left, std::string_view right) {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(left.size()); i += 1) {
-    char a = left[static_cast<std::uint64_t>(i)];
-    char b = right[static_cast<std::uint64_t>(i)];
-    if (a >= 'A' && a <= 'Z') {
-      a = static_cast<char>(a - 'A' + 'a');
-    }
-    if (b >= 'A' && b <= 'Z') {
-      b = static_cast<char>(b - 'A' + 'a');
-    }
-    if (a != b) {
-      return false;
-    }
-  }
-  return true;
-}
+struct ExtensionMime {
+  std::string_view extension;
+  std::string_view mime;
+};
+
+constexpr std::array<ExtensionMime, 34> k_mime_table = {{
+    // text
+    {"html", "text/html; charset=utf-8"},
+    {"htm", "text/html; charset=utf-8"},
+    {"css", "text/css; charset=utf-8"},
+    {"js", "text/javascript; charset=utf-8"},
+    {"mjs", "text/javascript; charset=utf-8"},
+    {"txt", "text/plain; charset=utf-8"},
+    {"log", "text/plain; charset=utf-8"},
+    {"md", "text/markdown; charset=utf-8"},
+    {"markdown", "text/markdown; charset=utf-8"},
+    {"csv", "text/csv; charset=utf-8"},
+    {"xml", "application/xml"},
+    // structured data and documents
+    {"json", "application/json"},
+    {"pdf", "application/pdf"},
+    {"wasm", "application/wasm"},
+    {"zip", "application/zip"},
+    {"gz", "application/gzip"},
+    {"tar", "application/x-tar"},
+    // images
+    {"png", "image/png"},
+    {"jpg", "image/jpeg"},
+    {"jpeg", "image/jpeg"},
+    {"gif", "image/gif"},
+    {"svg", "image/svg+xml"},
+    {"webp", "image/webp"},
+    {"bmp", "image/bmp"},
+    {"ico", "image/vnd.microsoft.icon"},
+    // audio / video
+    {"mp3", "audio/mpeg"},
+    {"ogg", "audio/ogg"},
+    {"wav", "audio/wav"},
+    {"mp4", "video/mp4"},
+    {"webm", "video/webm"},
+    // fonts
+    {"woff", "font/woff"},
+    {"woff2", "font/woff2"},
+    {"ttf", "font/ttf"},
+    {"otf", "font/otf"},
+}};
 
 /// Media type of an extension (without the leading dot), matched case-insensitively.
 [[nodiscard]] std::string_view mime_type_for_extension(std::string_view extension) {
-  // text
-  if (iequals(extension, "html") || iequals(extension, "htm")) {
-    return "text/html; charset=utf-8";
-  }
-  if (iequals(extension, "css")) {
-    return "text/css; charset=utf-8";
-  }
-  if (iequals(extension, "js") || iequals(extension, "mjs")) {
-    return "text/javascript; charset=utf-8";
-  }
-  if (iequals(extension, "txt") || iequals(extension, "log")) {
-    return "text/plain; charset=utf-8";
-  }
-  if (iequals(extension, "md") || iequals(extension, "markdown")) {
-    return "text/markdown; charset=utf-8";
-  }
-  if (iequals(extension, "csv")) {
-    return "text/csv; charset=utf-8";
-  }
-  if (iequals(extension, "xml")) {
-    return "application/xml";
-  }
-  // structured data and documents
-  if (iequals(extension, "json")) {
-    return "application/json";
-  }
-  if (iequals(extension, "pdf")) {
-    return "application/pdf";
-  }
-  if (iequals(extension, "wasm")) {
-    return "application/wasm";
-  }
-  if (iequals(extension, "zip")) {
-    return "application/zip";
-  }
-  if (iequals(extension, "gz")) {
-    return "application/gzip";
-  }
-  if (iequals(extension, "tar")) {
-    return "application/x-tar";
-  }
-  // images
-  if (iequals(extension, "png")) {
-    return "image/png";
-  }
-  if (iequals(extension, "jpg") || iequals(extension, "jpeg")) {
-    return "image/jpeg";
-  }
-  if (iequals(extension, "gif")) {
-    return "image/gif";
-  }
-  if (iequals(extension, "svg")) {
-    return "image/svg+xml";
-  }
-  if (iequals(extension, "webp")) {
-    return "image/webp";
-  }
-  if (iequals(extension, "bmp")) {
-    return "image/bmp";
-  }
-  if (iequals(extension, "ico")) {
-    return "image/vnd.microsoft.icon";
-  }
-  // audio / video
-  if (iequals(extension, "mp3")) {
-    return "audio/mpeg";
-  }
-  if (iequals(extension, "ogg")) {
-    return "audio/ogg";
-  }
-  if (iequals(extension, "wav")) {
-    return "audio/wav";
-  }
-  if (iequals(extension, "mp4")) {
-    return "video/mp4";
-  }
-  if (iequals(extension, "webm")) {
-    return "video/webm";
-  }
-  // fonts
-  if (iequals(extension, "woff")) {
-    return "font/woff";
-  }
-  if (iequals(extension, "woff2")) {
-    return "font/woff2";
-  }
-  if (iequals(extension, "ttf")) {
-    return "font/ttf";
-  }
-  if (iequals(extension, "otf")) {
-    return "font/otf";
+  for (const auto& entry : k_mime_table) {
+    if (header_name_equals(extension, entry.extension)) {
+      return entry.mime;
+    }
   }
   return "application/octet-stream";
 }
@@ -162,7 +102,7 @@ std::string_view mime_type(dojio::FileDescriptor fd) {
   if (!fd) {
     return "application/octet-stream";
   }
-  struct stat info {};
+  struct stat info{};
   if (::fstat(fd.value(), &info) == 0 && S_ISDIR(info.st_mode)) { // C API boundary
     return "inode/directory";
   }
@@ -176,8 +116,7 @@ std::string_view mime_type(dojio::FileDescriptor fd) {
   std::string_view resolved{buffer.data(), static_cast<std::uint64_t>(length)};
   // an unlinked-but-open file resolves as "<path> (deleted)": drop the suffix
   constexpr std::string_view deleted_suffix = " (deleted)";
-  if (resolved.size() > deleted_suffix.size() &&
-      resolved.substr(resolved.size() - deleted_suffix.size()) == deleted_suffix) {
+  if (resolved.size() > deleted_suffix.size() && resolved.ends_with(deleted_suffix)) {
     resolved.remove_suffix(deleted_suffix.size());
   }
   return mime_type(resolved);

@@ -3,6 +3,7 @@
 /// Parsing of absolute HTTP and HTTPS URLs. The "http" scheme uses plain TCP;
 /// the "https" scheme adds a TLS session (see kiwaii/tls) on top of it.
 
+#include <array>
 #include <cstdint>
 #include <memory_resource>
 #include <string>
@@ -14,6 +15,8 @@ namespace kiwaii::http {
 
 /// A parsed absolute HTTP(S) URL: scheme://host[:port][/path[?query]]
 ///
+/// IPv6 literals are written bracketed in the input (RFC 3986, e.g.
+/// "http://[::1]:8080/path") and stored unbracketed in host ("::1").
 /// The string fields are std::pmr strings: parse_url (or the resource
 /// constructor) allocates them with the supplied memory resource.
 struct Url {
@@ -39,5 +42,8 @@ struct Url {
 
 /// Formats an IPv4 address in host byte order as dotted-quad ("127.0.0.1").
 [[nodiscard]] std::string ipv4_to_string(std::uint32_t address_host_order);
+
+/// Formats an IPv6 address in RFC 5952 canonical form ("::1", "2001:db8::1").
+[[nodiscard]] std::string ipv6_to_string(const std::array<std::uint8_t, 16>& address);
 
 } // namespace kiwaii::http

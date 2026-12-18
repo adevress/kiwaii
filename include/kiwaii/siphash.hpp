@@ -2,15 +2,19 @@
 
 /// Constexpr implementation of SipHash-2-4 (Aumasson & Bernstein, 2012).
 ///
-/// SipHash is a keyed pseudo-random function designed for short inputs. kiwaii
-/// uses it to derive a stable 32-bit hash of an HTTP field name: field names are
-/// ASCII case-insensitive and are looked up by hash in Headers, so the hash of a
-/// lowercased name lets a lookup skip most of the stored fields.
+/// SipHash is a keyed pseudo-random function designed for short inputs and hash
+/// table collision resistance. kiwaii uses SipHash-2-4 as its default hashing
+/// algorithm for hash tables (HTTP client connection pool, DNS resolver cache)
+/// and for ASCII case-insensitive HTTP header field names.
 ///
-/// The implementation is constexpr: the reference test vectors can be checked
-/// with a static_assert and callers may hash at compile time.
+/// The core siphash24 function is constexpr: the reference test vectors can be
+/// checked with static_assert and callers may hash at compile time.
 
+#include <cstddef>
 #include <cstdint>
+#include <memory_resource>
+#include <random>
+#include <string>
 #include <string_view>
 
 namespace kiwaii {
@@ -43,7 +47,8 @@ constexpr void sipround(std::uint64_t& v0, std::uint64_t& v1, std::uint64_t& v2,
 /// SipHash-2-4 over size bytes produced by byte_at(i).
 ///
 /// The byte source is a callable so a caller can transform the input on the fly
-/// (for instance lowercase an ASCII field name) without materializing a copy.
+/// (for instance lowercase an ASCII field name or stream composite key fields)
+/// without materializing a copy.
 template <typename ByteAt>
 [[nodiscard]] constexpr std::uint64_t siphash24_with(std::uint64_t size, const ByteAt& byte_at, std::uint64_t key_low,
                                                      std::uint64_t key_high) {
@@ -97,5 +102,52 @@ template <typename ByteAt>
       [data](std::uint64_t i) { return static_cast<unsigned char>(data[static_cast<std::size_t>(i)]); }, key_low,
       key_high);
 }
+
+/// 128-bit secret key for keyed SipHash-2-4 hash tables.
+struct SipHashKey {
+  std::uint64_t low = 0;
+  std::uint64_t high = 0;
+
+  /// Generates a fresh 128-bit random key from std::random_device. On Linux
+  /// std::random_device draws from getrandom(2), so the key is unpredictable;
+  /// a platform whose std::random_device is deterministic must supply its own
+  /// key instead of relying on this factory.
+  [[nodiscard]] static SipHashKey random() {
+    std::random_device rd;
+    const auto next_word = [&rd]() -> std::uint64_t {
+      const std::uint64_t hi = static_cast<std::uint64_t>(rd());
+      const std::uint64_t lo = static_cast<std::uint64_t>(rd());
+      return (hi << 32U) | lo;
+    };
+    return SipHashKey{next_word(), next_word()};
+  }
+};
+
+/// Default keyed SipHash-2-4 functor for string-keyed hash tables
+/// (std::unordered_map / std::unordered_set).
+///
+/// Default construction draws a fresh random 128-bit key so each container
+/// resists hash-flooding DoS. Pass an explicit SipHashKey for deterministic
+/// hashing in tests.
+struct SipHash {
+  using is_transparent = void;
+
+  SipHashKey key;
+
+  SipHash() : key(SipHashKey::random()) {}
+  explicit constexpr SipHash(SipHashKey fixed_key) noexcept : key(fixed_key) {}
+
+  [[nodiscard]] constexpr std::size_t operator()(std::string_view value) const noexcept {
+    return static_cast<std::size_t>(siphash24(value, key.low, key.high));
+  }
+
+  [[nodiscard]] std::size_t operator()(const std::string& value) const noexcept {
+    return (*this)(std::string_view{value});
+  }
+
+  [[nodiscard]] std::size_t operator()(const std::pmr::string& value) const noexcept {
+    return (*this)(std::string_view{value.data(), value.size()});
+  }
+};
 
 } // namespace kiwaii

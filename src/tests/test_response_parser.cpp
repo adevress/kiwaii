@@ -39,6 +39,27 @@ TEST_CASE("response parser: chunked response with trailers") {
   CHECK(*parser.response().trailers.get("x-t") == "1");
 }
 
+TEST_CASE("response parser: trailer field count is capped") {
+  const auto make_response = [](std::uint64_t fields) {
+    std::string response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    for (std::uint64_t i = 0; i < fields; i += 1) {
+      response += "X-T: v\r\n";
+    }
+    response += "\r\n";
+    return response;
+  };
+
+  const std::string accepted_response = make_response(http::max_trailer_fields);
+  http::ResponseParser accepted{k_max_header};
+  CHECK(accepted.feed(accepted_response).step == http::ResponseParser::Step::Message);
+
+  const std::string rejected_response = make_response(http::max_trailer_fields + 1);
+  http::ResponseParser rejected{k_max_header};
+  const auto result = rejected.feed(rejected_response);
+  CHECK(result.step == http::ResponseParser::Step::Error);
+  CHECK(result.error == http::ParseError::HeaderTooLarge);
+}
+
 TEST_CASE("response parser: read-until-close completes at EOF") {
   http::ResponseParser parser{k_max_header};
   auto r = parser.feed("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\npartial");

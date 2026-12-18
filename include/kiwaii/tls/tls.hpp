@@ -13,7 +13,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <memory_resource>
 #include <span>
 #include <string>
 #include <string_view>
@@ -68,7 +67,8 @@ public:
   /// then not loaded.
   /// The shared context is returned through a dojio::SharedValue (dojio rule #2),
   /// the non-atomic shared owner dojio recommends over std::shared_ptr.
-  static dojio::SharedValue<Context> create(std::string_view ca_file = {}, bool verify_peer = true);
+  [[nodiscard]] static tl::expected<dojio::SharedValue<Context>, std::string> create(std::string_view ca_file = {},
+                                                                                     bool verify_peer = true);
 
   /// Creates a server context from config (defaults to TLS 1.3).
   /// Validates the certificate chain and verifies that the private key matches
@@ -81,19 +81,23 @@ public:
   Context(Context&&) = delete;
   Context& operator=(Context&&) = delete;
 
-  struct Impl;
-
-  /// The OpenSSL SSL_CTX (opaque: no OpenSSL type leaks into the header).
-  [[nodiscard]] Impl& impl() const;
-
   /// True when this context verifies the peer certificate.
   [[nodiscard]] bool verify_peer() const;
 
   /// True when this context was created for server-side sessions.
   [[nodiscard]] bool is_server() const;
 
+private:
+  friend class Session;
+
+  struct Impl;
+
+  /// The OpenSSL SSL_CTX (opaque: no OpenSSL type leaks into the header).
+  [[nodiscard]] Impl& impl() const;
+
+public:
   /// Adopts a configured implementation. Public so dojio::SharedValue can
-  /// construct the context; not meant to be called directly.
+  /// construct the context; Impl is private so external callers cannot invoke it.
   explicit Context(std::unique_ptr<Impl> impl);
 
 private:
@@ -113,7 +117,15 @@ public:
   };
 
   /// Creates a client session for server_name (SNI + certificate host name check).
-  static tl::expected<std::unique_ptr<Session>, std::string> create(Context& context, std::string server_name);
+  ///
+  /// server_name must not contain an embedded NUL character. If it is empty,
+  /// no SNI is sent and no expected host name is configured: certificate chain
+  /// verification still follows the Context, but host name verification is
+  /// disabled. Callers requiring authenticated HTTPS must provide a non-empty
+  /// name. Failures to configure SNI or host name verification are returned as
+  /// errors instead of being ignored.
+  [[nodiscard]] static tl::expected<std::unique_ptr<Session>, std::string> create(Context& context,
+                                                                                  std::string_view server_name);
 
   /// Creates a server session bound to a server Context.
   [[nodiscard]] static tl::expected<std::unique_ptr<Session>, std::string> create_server(Context& context);
@@ -128,19 +140,26 @@ public:
   Status handshake();
   /// True once the handshake completed.
   [[nodiscard]] bool handshake_completed() const;
-  /// True when the peer certificate validated (chain and host name).
+  /// True when the peer certificate validated (chain and, for a non-empty
+  /// server_name, host name).
   [[nodiscard]] bool verify_ok() const;
 
   /// Decrypts up to out.size() bytes into out; n receives the byte count.
+  /// At most the maximum positive OpenSSL int size is passed per call; callers
+  /// can process the remainder of a larger span with subsequent calls.
   Status read(std::span<std::byte> out, std::uint64_t& n);
   /// Encrypts up to in.size() bytes; n receives the byte count consumed.
+  /// At most the maximum positive OpenSSL int size is passed per call; callers
+  /// can process the remainder of a larger span with subsequent calls.
   Status write(std::span<const std::byte> in, std::uint64_t& n);
 
-  /// Queues encrypted bytes received from the peer.
+  /// Queues encrypted bytes received from the peer, in bounded OpenSSL-sized
+  /// chunks when the span is larger than the maximum positive int size.
   void feed(std::span<const std::byte> encrypted);
   /// Number of encrypted bytes waiting to be written to the peer.
   [[nodiscard]] std::uint64_t pending_output() const;
   /// Copies up to out.size() pending encrypted bytes into out; returns the count.
+  /// At most the maximum positive OpenSSL int size is copied per call.
   std::uint64_t drain_output(std::span<std::byte> out);
 
   /// Initiates a clean TLS shutdown (sends close_notify into the output BIO).

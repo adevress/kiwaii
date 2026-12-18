@@ -24,8 +24,10 @@
 #include <kiwaii/dns/name.hpp>
 #include <kiwaii/dns/resolv_conf.hpp>
 #include <kiwaii/dns/resolver.hpp>
+#include <kiwaii/http/client.hpp>
 
 namespace dns = kiwaii::dns;
+namespace http = kiwaii::http;
 
 namespace {
 
@@ -315,6 +317,55 @@ TEST_CASE("dns client: rejects a spoofed response id/question") {
   server.stop();
 }
 
+/// Builds an A response that echoes the question with its name lowercased, as
+/// a server (or spoofer) that has not seen the randomized query capitalization
+/// would.
+std::vector<std::uint8_t> lowercased_question_a_response(const std::vector<std::uint8_t>& query, std::uint32_t ip) {
+  std::vector<std::uint8_t> response = a_response(query, ip);
+  std::uint64_t pos = 12;
+  while (pos < response.size()) {
+    const std::uint8_t len = response[static_cast<std::size_t>(pos)];
+    if (len == 0) {
+      break;
+    }
+    for (std::uint64_t i = 1; i <= len && pos + i < response.size(); i += 1) {
+      char& c = reinterpret_cast<char&>(response[static_cast<std::size_t>(pos + i)]);
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c + ('a' - 'A'));
+      }
+    }
+    pos += 1U + len;
+  }
+  return response;
+}
+
+TEST_CASE("dns client: randomized query case is echoed and enforced (0x20)") {
+  const std::string name = "abcdefghijklmnopqrstuvwxyz.example.com";
+  RawUdpDnsServer server{
+      [](const std::vector<std::uint8_t>& query) { return lowercased_question_a_response(query, 0x01020304u); }};
+  server.start();
+  const auto result =
+      run_resolve(loopback_options(server.port, std::chrono::milliseconds{150}), name, dns::RecordType::A);
+  REQUIRE(result.has_value());
+  CHECK_FALSE(result->has_value());
+  REQUIRE(std::holds_alternative<dojio::IoError>(result->error()));
+  CHECK(std::get<dojio::IoError>(result->error()).value == -EBADMSG);
+  server.stop();
+}
+
+TEST_CASE("dns client: case randomization can be disabled for case-normalizing servers") {
+  const std::string name = "abcdefghijklmnopqrstuvwxyz.example.com";
+  RawUdpDnsServer server{
+      [](const std::vector<std::uint8_t>& query) { return lowercased_question_a_response(query, 0x01020304u); }};
+  server.start();
+  auto options = loopback_options(server.port, std::chrono::milliseconds{500});
+  options.client.case_randomization = false;
+  const auto result = run_resolve(options, name, dns::RecordType::A);
+  REQUIRE(result.has_value());
+  CHECK(result->has_value());
+  server.stop();
+}
+
 TEST_CASE("dns resolver: resolves an A record over UDP") {
   RawUdpDnsServer server{[](const std::vector<std::uint8_t>& query) { return a_response(query, 0x5DB8D822u); }};
   server.start();
@@ -324,7 +375,9 @@ TEST_CASE("dns resolver: resolves an A record over UDP") {
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1);
   CHECK(result->value()[0].type == dns::RecordType::A);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "93.184.216.34");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "93.184.216.34");
   server.stop();
 }
 
@@ -338,7 +391,9 @@ TEST_CASE("dns resolver: falls back to TCP when the UDP response is truncated") 
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "1.2.3.4");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "1.2.3.4");
   udp.stop();
   tcp.stop();
 }
@@ -347,12 +402,112 @@ TEST_CASE("dns resolver: a silent server yields a timeout error") {
   RawUdpDnsServer server{[](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; }};
   server.start();
 
-  const auto result =
-      run_resolve(loopback_options(server.port, std::chrono::milliseconds{100}), "example.com", dns::RecordType::A);
+  auto options = loopback_options(server.port, std::chrono::milliseconds{100});
+  options.client.total_timeout = std::chrono::milliseconds{0};
+  const auto result = run_resolve(options, "example.com", dns::RecordType::A);
   REQUIRE(result.has_value());
   REQUIRE_FALSE(result->has_value());
   REQUIRE(std::holds_alternative<dojio::IoError>(result->error()));
   CHECK(std::get<dojio::IoError>(result->error()).value == -ETIMEDOUT);
+  server.stop();
+}
+
+TEST_CASE("dns client: retries rebuild and validate the query") {
+  std::atomic<std::uint64_t> queries{0};
+  RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
+    if (queries.fetch_add(1) == 0U) {
+      return std::vector<std::uint8_t>{};
+    }
+    return a_response(query, 0x01020304u);
+  }};
+  server.start();
+
+  auto options = loopback_options(server.port, std::chrono::milliseconds{40});
+  options.client.attempts = 2;
+  options.client.total_timeout = std::chrono::milliseconds{1000};
+  const auto result = run_resolve(options, "example.com", dns::RecordType::A);
+  REQUIRE(result.has_value());
+  REQUIRE(result->has_value());
+  CHECK(queries.load() == 2U);
+  server.stop();
+}
+
+TEST_CASE("dns resolver: total timeout bounds all attempts") {
+  RawUdpDnsServer server{[](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; }};
+  server.start();
+
+  auto options = loopback_options(server.port, std::chrono::milliseconds{1000});
+  options.client.attempts = 2;
+  options.client.total_timeout = std::chrono::milliseconds{100};
+  const auto started = std::chrono::steady_clock::now();
+  const auto result = run_resolve(options, "example.com", dns::RecordType::A);
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+  REQUIRE(result.has_value());
+  REQUIRE_FALSE(result->has_value());
+  REQUIRE(std::holds_alternative<dojio::IoError>(result->error()));
+  CHECK(std::get<dojio::IoError>(result->error()).value == -ETIMEDOUT);
+  CHECK(elapsed < std::chrono::milliseconds{600});
+  server.stop();
+}
+
+TEST_CASE("dns client: total timeout bounds a standalone query") {
+  RawUdpDnsServer server{[](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; }};
+  server.start();
+
+  auto options = loopback_options(server.port, std::chrono::milliseconds{1000});
+  options.client.attempts = 2;
+  options.client.total_timeout = std::chrono::milliseconds{100};
+  const auto started = std::chrono::steady_clock::now();
+  const auto run = run_fiber([&]() -> dojio::Result<dns::Message> {
+    auto client = dns::Client::create(options.client);
+    if (!client.has_value()) {
+      return tl::unexpected(client.error());
+    }
+    return client->query("example.com", dns::RecordType::A);
+  });
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+  REQUIRE(run.has_value());
+  REQUIRE_FALSE(run->has_value());
+  REQUIRE(std::holds_alternative<dojio::IoError>(run->error()));
+  CHECK(std::get<dojio::IoError>(run->error()).value == -ETIMEDOUT);
+  CHECK(elapsed < std::chrono::milliseconds{600});
+  server.stop();
+}
+
+TEST_CASE("http client: total timeout cancels nested DNS resolution") {
+  RawUdpDnsServer server{[](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; }};
+  server.start();
+
+  http::ClientOptions options;
+  options.resolver.client.nameservers = {dojio::Ipv4Endpoint::loopback(server.port)};
+  options.resolver.client.timeout = std::chrono::milliseconds{1000};
+  options.resolver.client.attempts = 2;
+  options.resolver.client.total_timeout = std::chrono::milliseconds{1000};
+  options.request_timeout = std::chrono::milliseconds{1000};
+  options.total_request_timeout = std::chrono::milliseconds{100};
+  http::Url url;
+  url.scheme = "http";
+  url.host = "example.com";
+  url.port = 80;
+  url.target = "/";
+
+  const auto started = std::chrono::steady_clock::now();
+  const auto run = run_fiber([&]() -> dojio::Result<http::Response> {
+    auto client = http::Client::create(options);
+    if (!client.has_value()) {
+      return tl::unexpected(client.error());
+    }
+    return client->get(url);
+  });
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+  REQUIRE(run.has_value());
+  REQUIRE_FALSE(run->has_value());
+  REQUIRE(std::holds_alternative<dojio::IoError>(run->error()));
+  CHECK(std::get<dojio::IoError>(run->error()).value == -ETIMEDOUT);
+  CHECK(elapsed < std::chrono::milliseconds{600});
   server.stop();
 }
 
@@ -363,13 +518,14 @@ TEST_CASE("dns resolver: an absolute multi-label name is tried before search dom
   std::vector<std::string> asked;
   RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
     const auto name = query_name(query);
+    const auto normalized = name.has_value() ? dns::normalize_name(*name) : std::string{};
     if (name.has_value()) {
       const std::lock_guard<std::mutex> lock(asked_mutex);
-      asked.push_back(*name);
+      asked.push_back(normalized);
     }
     // The absolute name answers 1.2.3.4; any search-domain candidate answers
     // 10.10.10.10 so a wrong order shows up in the result as well as `asked`.
-    return name.has_value() && *name == "example.com" ? a_response(query, 0x01020304u) : a_response(query, 0x0A0A0A0Au);
+    return normalized == "example.com" ? a_response(query, 0x01020304u) : a_response(query, 0x0A0A0A0Au);
   }};
   server.start();
 
@@ -380,7 +536,9 @@ TEST_CASE("dns resolver: an absolute multi-label name is tried before search dom
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1U);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "1.2.3.4");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "1.2.3.4");
   {
     const std::lock_guard<std::mutex> lock(asked_mutex);
     REQUIRE(asked.size() == 1U);
@@ -394,12 +552,12 @@ TEST_CASE("dns resolver: ndots defers the absolute name behind the search list")
   std::vector<std::string> asked;
   RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
     const auto name = query_name(query);
+    const auto normalized = name.has_value() ? dns::normalize_name(*name) : std::string{};
     if (name.has_value()) {
       const std::lock_guard<std::mutex> lock(asked_mutex);
-      asked.push_back(*name);
+      asked.push_back(normalized);
     }
-    return name.has_value() && *name == "example.com.corp.example" ? a_response(query, 0x05060708u)
-                                                                   : a_response(query, 0x01020304u);
+    return normalized == "example.com.corp.example" ? a_response(query, 0x05060708u) : a_response(query, 0x01020304u);
   }};
   server.start();
 
@@ -410,7 +568,9 @@ TEST_CASE("dns resolver: ndots defers the absolute name behind the search list")
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1U);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "5.6.7.8");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "5.6.7.8");
   {
     const std::lock_guard<std::mutex> lock(asked_mutex);
     REQUIRE(asked.size() == 1U);
@@ -426,7 +586,7 @@ TEST_CASE("dns resolver: a trailing dot disables search domains") {
     const auto name = query_name(query);
     if (name.has_value()) {
       const std::lock_guard<std::mutex> lock(asked_mutex);
-      asked.push_back(*name);
+      asked.push_back(dns::normalize_name(*name));
     }
     return a_response(query, 0x090A0B0Cu);
   }};
@@ -439,7 +599,9 @@ TEST_CASE("dns resolver: a trailing dot disables search domains") {
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   REQUIRE(result->value().size() == 1U);
-  CHECK(dns::ipv4_to_string(result->value()[0].ipv4) == "9.10.11.12");
+  const auto* a = std::get_if<dns::ARecord>(&result->value()[0].data);
+  REQUIRE(a != nullptr);
+  CHECK(dns::ipv4_to_string(a->address) == "9.10.11.12");
   {
     const std::lock_guard<std::mutex> lock(asked_mutex);
     REQUIRE(asked.size() == 1U);
@@ -469,13 +631,44 @@ TEST_CASE("dns resolver: a cached answer is served without a second query") {
     if (!second.has_value() || second->empty()) {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
     }
-    return first->front().ipv4;
+    const auto* a = std::get_if<dns::ARecord>(&first->front().data);
+    if (a == nullptr) {
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EIO}});
+    }
+    return a->address;
   });
   REQUIRE(run.has_value());
   REQUIRE(run->has_value());
   CHECK(*run == 0x01020304u);
   CHECK(queries.load() == 1U);
   server.stop();
+}
+
+TEST_CASE("dns resolver: byte budget bounds cached answers") {
+  for (const std::uint64_t budget : {std::uint64_t{0}, std::uint64_t{1}}) {
+    std::atomic<std::uint64_t> queries{0};
+    RawUdpDnsServer server{[&](const std::vector<std::uint8_t>& query) {
+      queries.fetch_add(1);
+      return a_response(query, 0x01020304u);
+    }};
+    server.start();
+
+    auto options = loopback_options(server.port);
+    options.max_cache_bytes = budget;
+    auto run = run_fiber([&]() -> bool {
+      auto resolver = dns::Resolver::create(options);
+      if (!resolver.has_value()) {
+        return false;
+      }
+      const auto first = resolver->resolve("example.com", dns::RecordType::A);
+      const auto second = resolver->resolve("example.com", dns::RecordType::A);
+      return first.has_value() && second.has_value();
+    });
+    REQUIRE(run.has_value());
+    CHECK(*run);
+    CHECK(queries.load() == 2U);
+    server.stop();
+  }
 }
 
 TEST_CASE("dns resolver: lookup_host applies the port and returns endpoints") {

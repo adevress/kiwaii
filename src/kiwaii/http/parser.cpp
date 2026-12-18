@@ -1,9 +1,10 @@
 #include <kiwaii/http/parser.hpp>
 
-#include <array>
 #include <charconv>
 #include <span>
 #include <vector>
+
+#include "http_internal.hpp"
 
 namespace kiwaii::http {
 
@@ -83,37 +84,11 @@ void reset_pmr_string(std::pmr::string& value, std::pmr::memory_resource* resour
 /// Longest accepted chunk-size / trailer line; longer is a BadChunk error.
 inline constexpr std::uint64_t k_max_chunk_line = 16 * 1024;
 
-constexpr std::array<bool, 256> make_token_table() noexcept {
-  std::array<bool, 256> table{};
-  for (std::size_t i = 0; i < table.size(); i += 1) {
-    const char c = static_cast<char>(static_cast<unsigned char>(i));
-    table[i] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' || c == '#' ||
-               c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
-               c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
-  }
-  return table;
-}
+bool is_token_char(char c) { return is_valid_header_name(std::string_view{&c, 1}); }
 
-constexpr std::array<bool, 256> k_token_table = make_token_table();
+bool is_token(std::string_view s) { return is_valid_header_name(s); }
 
-bool is_token_char(char c) { return k_token_table[static_cast<unsigned char>(c)]; }
-
-bool is_token(std::string_view s) {
-  if (s.empty()) {
-    return false;
-  }
-  for (const char c : s) {
-    if (!is_token_char(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool is_field_value_char(char c) {
-  const auto u = static_cast<unsigned char>(c);
-  return c == '\t' || c == ' ' || (u >= 0x21 && u <= 0x7E) || u >= 0x80;
-}
+bool is_field_value_char(char c) { return is_valid_header_value(std::string_view{&c, 1}); }
 
 ParseError parse_header_line(std::string_view line, HeadersWriter& headers) {
   // obs-fold (line starting with SP/HTAB) is rejected, as RFC 9112 section 5.2 allows
@@ -128,13 +103,7 @@ ParseError parse_header_line(std::string_view line, HeadersWriter& headers) {
   if (!is_token(name)) {
     return ParseError::BadHeader;
   }
-  std::string_view value = line.substr(colon + 1);
-  while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-    value.remove_prefix(1);
-  }
-  while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
-    value.remove_suffix(1);
-  }
+  const std::string_view value = trim_ows(line.substr(colon + 1));
   for (const char c : value) {
     if (!is_field_value_char(c)) {
       return ParseError::BadHeader;
@@ -172,40 +141,14 @@ namespace {
   while (start <= n) {
     const auto comma = value.find(',', static_cast<std::size_t>(start));
     const std::uint64_t end = comma == std::string_view::npos ? n : static_cast<std::uint64_t>(comma);
-    std::string_view token = value.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start));
-    while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) {
-      token.remove_prefix(1);
-    }
-    while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) {
-      token.remove_suffix(1);
-    }
-    out.push_back(token);
+    out.push_back(
+        detail::trim_ows(value.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start))));
     if (comma == std::string_view::npos) {
       break;
     }
     start = static_cast<std::uint64_t>(comma) + 1;
   }
   return out;
-}
-
-[[nodiscard]] bool iequals(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(a.size()); i += 1) {
-    auto ca = static_cast<unsigned char>(a[static_cast<std::size_t>(i)]);
-    auto cb = static_cast<unsigned char>(b[static_cast<std::size_t>(i)]);
-    if (ca >= 'A' && ca <= 'Z') {
-      ca = static_cast<unsigned char>(ca + ('a' - 'A'));
-    }
-    if (cb >= 'A' && cb <= 'Z') {
-      cb = static_cast<unsigned char>(cb + ('a' - 'A'));
-    }
-    if (ca != cb) {
-      return false;
-    }
-  }
-  return true;
 }
 
 /// Parses one Content-Length field value (which may contain a comma-separated
@@ -216,20 +159,10 @@ namespace {
   while (start <= n) {
     const auto comma = cl.find(',', static_cast<std::size_t>(start));
     const std::uint64_t end = comma == std::string_view::npos ? n : static_cast<std::uint64_t>(comma);
-    std::string_view part = cl.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start));
-    while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) {
-      part.remove_prefix(1);
-    }
-    while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) {
-      part.remove_suffix(1);
-    }
+    const std::string_view part =
+        detail::trim_ows(cl.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start)));
     if (part.empty()) {
       return ParseError::BadContentLength;
-    }
-    for (const char c : part) {
-      if (c < '0' || c > '9') {
-        return ParseError::BadContentLength;
-      }
     }
     std::uint64_t value = 0;
     const auto* begin = part.data();
@@ -248,6 +181,26 @@ namespace {
       break;
     }
     start = static_cast<std::uint64_t>(comma) + 1;
+  }
+  return ParseError::None;
+}
+
+/// Parses every Content-Length field and enforces max_body_size.
+[[nodiscard]] ParseError parse_content_length_headers(const HeadersReader& headers, std::uint64_t max_body_size,
+                                                      std::uint64_t& length) {
+  bool first = true;
+  length = 0;
+  for (const auto& [name, value] : headers) {
+    if (!header_name_equals(name, header_names::content_length)) {
+      continue;
+    }
+    const ParseError e = parse_content_length_entry(value, first, length);
+    if (e != ParseError::None) {
+      return e;
+    }
+  }
+  if (max_body_size != 0 && length > max_body_size) {
+    return ParseError::BodyTooLarge;
   }
   return ParseError::None;
 }
@@ -284,8 +237,6 @@ namespace {
   return true;
 }
 
-/// Maximum headers accepted in a single HTTP request or response head.
-constexpr std::uint32_t k_max_header_count = 512;
 /// Maximum 1xx interim responses accepted before a final response.
 constexpr std::uint32_t k_max_interim_responses = 16;
 /// Maximum cumulative chunk-extension bytes tolerated per chunked body.
@@ -351,12 +302,14 @@ constexpr std::uint64_t k_max_chunk_extension_bytes = 64 * 1024;
 
 /// True when a field name is forbidden in HTTP trailers (RFC 9110 section 6.5.1).
 [[nodiscard]] bool is_forbidden_trailer(std::string_view name) {
-  return iequals(name, header_names::content_length) || iequals(name, header_names::transfer_encoding) ||
-         iequals(name, header_names::host) || iequals(name, header_names::connection) ||
-         iequals(name, header_names::authorization) || iequals(name, header_names::cookie) ||
-         iequals(name, header_names::set_cookie) || iequals(name, header_names::content_encoding) ||
-         iequals(name, header_names::content_type) || iequals(name, header_names::expect) ||
-         iequals(name, header_names::te) || iequals(name, header_names::upgrade) || iequals(name, header_names::range);
+  return header_name_equals(name, header_names::content_length) ||
+         header_name_equals(name, header_names::transfer_encoding) || header_name_equals(name, header_names::host) ||
+         header_name_equals(name, header_names::connection) || header_name_equals(name, header_names::authorization) ||
+         header_name_equals(name, header_names::cookie) || header_name_equals(name, header_names::set_cookie) ||
+         header_name_equals(name, header_names::content_encoding) ||
+         header_name_equals(name, header_names::content_type) || header_name_equals(name, header_names::expect) ||
+         header_name_equals(name, header_names::te) || header_name_equals(name, header_names::upgrade) ||
+         header_name_equals(name, header_names::range);
 }
 
 } // namespace
@@ -389,6 +342,7 @@ void BodyReader::start(Framing framing, std::uint64_t content_length) {
   reset_pmr_string(line_, resource_);
   chunk_remaining_ = 0;
   trailer_bytes_ = 0;
+  trailer_fields_ = 0;
   chunk_overhead_bytes_ = 0;
 }
 
@@ -563,6 +517,12 @@ BodyReader::Step BodyReader::feed(std::string_view data, std::uint64_t& pos, std
         line_.clear();
         return Step::Complete; // end of the trailer section
       }
+      if (trailer_fields_ >= max_trailer_fields) {
+        line_.clear();
+        error = ParseError::HeaderTooLarge;
+        return Step::Error;
+      }
+      trailer_fields_ += 1;
       // Always validate trailer syntax first before dropping forbidden trailer names.
       const auto colon = line.find(':');
       if (colon == std::string_view::npos) {
@@ -706,32 +666,23 @@ ParseError RequestParser::validate_head() {
     }
     if (codings.size() > 1) {
       for (std::uint64_t i = 0; i + 1 < static_cast<std::uint64_t>(codings.size()); i += 1) {
-        if (!detail::iequals(codings[static_cast<std::size_t>(i)], "chunked")) {
+        if (!header_name_equals(codings[static_cast<std::size_t>(i)], "chunked")) {
           return ParseError::UnsupportedTransferCoding;
         }
       }
       return ParseError::ConflictingFraming;
     }
-    if (!detail::iequals(codings[0], "chunked")) {
+    if (!header_name_equals(codings[0], "chunked")) {
       return ParseError::ConflictingFraming;
     }
     body_reader_.start(detail::BodyReader::Framing::Chunked, 0);
     return ParseError::None;
   }
   if (has_cl) {
-    bool first = true;
     std::uint64_t length = 0;
-    for (const auto& [name, value] : request_.headers) {
-      if (!header_name_equals(name, header_names::content_length)) {
-        continue;
-      }
-      const ParseError e = detail::parse_content_length_entry(value, first, length);
-      if (e != ParseError::None) {
-        return e;
-      }
-    }
-    if (max_body_size_ != 0 && length > max_body_size_) {
-      return ParseError::BodyTooLarge;
+    const ParseError e = detail::parse_content_length_headers(request_.headers, max_body_size_, length);
+    if (e != ParseError::None) {
+      return e;
     }
     body_reader_.start(detail::BodyReader::Framing::ContentLength, length);
     return ParseError::None;
@@ -806,7 +757,7 @@ RequestParser::FeedResult RequestParser::feed(std::string_view data) {
         }
       } else {
         header_count_ += 1;
-        if (header_count_ > detail::k_max_header_count) {
+        if (header_count_ > max_header_fields) {
           line_.clear();
           return fail(ParseError::HeaderTooLarge);
         }
@@ -986,31 +937,22 @@ ParseError ResponseParser::validate_head() {
     }
     if (codings.size() > 1) {
       for (std::uint64_t i = 0; i + 1 < static_cast<std::uint64_t>(codings.size()); i += 1) {
-        if (!detail::iequals(codings[static_cast<std::size_t>(i)], "chunked")) {
+        if (!header_name_equals(codings[static_cast<std::size_t>(i)], "chunked")) {
           return ParseError::UnsupportedTransferCoding;
         }
       }
       return ParseError::ConflictingFraming;
     }
-    if (!detail::iequals(codings[0], "chunked")) {
+    if (!header_name_equals(codings[0], "chunked")) {
       return ParseError::ConflictingFraming;
     }
     body_reader_.start(detail::BodyReader::Framing::Chunked, 0);
     return ParseError::None;
   }
-  bool first = true;
   std::uint64_t length = 0;
-  for (const auto& [name, value] : response_.headers) {
-    if (!header_name_equals(name, header_names::content_length)) {
-      continue;
-    }
-    const ParseError e = detail::parse_content_length_entry(value, first, length);
-    if (e != ParseError::None) {
-      return e;
-    }
-  }
-  if (max_body_size_ != 0 && length > max_body_size_) {
-    return ParseError::BodyTooLarge;
+  const ParseError e = detail::parse_content_length_headers(response_.headers, max_body_size_, length);
+  if (e != ParseError::None) {
+    return e;
   }
   body_reader_.start(detail::BodyReader::Framing::ContentLength, length);
   return ParseError::None;
@@ -1100,7 +1042,7 @@ ResponseParser::FeedResult ResponseParser::feed(std::string_view data) {
         }
       } else {
         header_count_ += 1;
-        if (header_count_ > detail::k_max_header_count) {
+        if (header_count_ > max_header_fields) {
           line_.clear();
           return fail(ParseError::HeaderTooLarge);
         }

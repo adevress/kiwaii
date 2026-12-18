@@ -17,18 +17,16 @@
 //   demo_mcp_hello_server --port 8088
 //   demo_mcp_hello_server --self-test
 
-#include <signal.h>
-
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <future>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -36,16 +34,37 @@
 
 #include <kiwaii/kiwaii.hpp>
 
+#include "demo_common.hpp"
+
 namespace http = kiwaii::http;
 namespace rpc = kiwaii::jsonrpc;
+namespace demo = kiwaii::demo;
 
 namespace {
 
 inline constexpr std::string_view k_mcp_protocol_version = "2025-03-26";
+/// Protocol revisions this server implements, newest first. The first entry is
+/// also the fallback advertised when a client requests a revision we do not
+/// support (MCP lifecycle version negotiation).
+inline constexpr std::array<std::string_view, 1> k_mcp_supported_protocol_versions{k_mcp_protocol_version};
+
+/// Returns requested when it is a supported protocol revision, otherwise the
+/// newest revision this server implements.
+std::string negotiate_protocol_version(std::string_view requested) {
+  for (const std::string_view supported : k_mcp_supported_protocol_versions) {
+    if (requested == supported) {
+      return std::string{supported};
+    }
+  }
+  return std::string{k_mcp_supported_protocol_versions.front()};
+}
 
 struct Options {
   std::string bind = "127.0.0.1";
   std::uint16_t port = 8088;
+  /// Origin header values accepted on the MCP endpoint. Empty means every
+  /// request that carries an Origin header is rejected (no browser front-end).
+  std::vector<std::string> allowed_origins;
   bool self_test = false;
 };
 
@@ -55,18 +74,17 @@ struct McpState {
   std::uint64_t initialized_notifications = 0;
 };
 
-std::atomic<bool> g_stop_requested{false};
-void handle_sigint(int) { g_stop_requested.store(true); }
-
 bool parse_options(int argc, char** argv, Options& options) {
   for (int i = 1; i < argc; i += 1) {
     const std::string_view arg = argv[i];
     const bool has_value = (i + 1) < argc;
     if (arg == "-h" || arg == "--help") {
       fmt::print("usage: demo_mcp_hello_server [options]\n"
-                 "  -b, --bind ADDR   address to bind (default \"127.0.0.1\")\n"
-                 "  -p, --port PORT   port to listen on (default 8088)\n"
-                 "      --self-test   run an end-to-end MCP client/server check and exit\n");
+                 "  -b, --bind ADDR           address to bind (default \"127.0.0.1\")\n"
+                 "  -p, --port PORT           port to listen on (default 8088)\n"
+                 "  -o, --allow-origin ORIGIN allow a browser Origin on /mcp (repeatable);\n"
+                 "                            requests with any other Origin get 403\n"
+                 "      --self-test           run an end-to-end MCP client/server check and exit\n");
       std::exit(0);
     }
     if (arg == "--self-test") {
@@ -77,6 +95,9 @@ bool parse_options(int argc, char** argv, Options& options) {
     } else if ((arg == "-p" || arg == "--port") && has_value) {
       i += 1;
       options.port = static_cast<std::uint16_t>(std::strtoul(argv[i], nullptr, 10)); // C API boundary
+    } else if ((arg == "-o" || arg == "--allow-origin") && has_value) {
+      i += 1;
+      options.allowed_origins.emplace_back(argv[i]);
     } else {
       fmt::print(stderr, "demo_mcp_hello_server: unknown argument '{}'\n", arg);
       return false;
@@ -92,9 +113,10 @@ std::string mcp_text_tool_result(std::string_view text, bool is_error = false) {
 
 void register_mcp_methods(rpc::Server& server, McpState& state) {
   server.register_method("initialize", [](const rpc::RpcRequest& req) -> std::string {
-    const std::string client_ver =
-        rpc::extract_json_string(req.params_json, "protocolVersion").value_or(std::string{k_mcp_protocol_version});
-    const std::string negotiated = client_ver.empty() ? std::string{k_mcp_protocol_version} : client_ver;
+    const std::string requested = rpc::extract_json_string(req.params_json, "protocolVersion").value_or(std::string{});
+    // MCP lifecycle: echo the requested revision only when it is supported,
+    // otherwise answer with the newest revision this server implements.
+    const std::string negotiated = negotiate_protocol_version(requested);
     return fmt::format("{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{\"listChanged\":false}},"
                        "\"resources\":{{\"subscribe\":false,\"listChanged\":false}}}},"
                        "\"serverInfo\":{{\"name\":\"kiwaii-mcp-hello\",\"version\":\"0.1.0\"}}}}",
@@ -172,7 +194,22 @@ void register_mcp_methods(rpc::Server& server, McpState& state) {
   });
 }
 
-void mount_mcp_routes(http::Router& router, const rpc::Server& mcp_rpc) {
+/// True when a request Origin may reach the MCP endpoint. An absent Origin
+/// (curl, the self-test, non-browser MCP clients) is accepted; a present Origin
+/// must match one of the configured values exactly (case-insensitive).
+bool origin_allowed(std::string_view origin, const std::vector<std::string>& allowed_origins) {
+  if (origin.empty()) {
+    return true;
+  }
+  for (const std::string& allowed : allowed_origins) {
+    if (http::header_name_equals(origin, allowed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void mount_mcp_routes(http::Router& router, const rpc::Server& mcp_rpc, std::vector<std::string> allowed_origins) {
   router.get("/health", [](const http::Request&) {
     return http::ServerResponseBuilder::json(http::Status::Ok, "{\"status\":\"ok\"}");
   });
@@ -181,52 +218,31 @@ void mount_mcp_routes(http::Router& router, const rpc::Server& mcp_rpc) {
         http::Status::Ok,
         "{\"server\":\"kiwaii-mcp-hello\",\"mcp_endpoint\":\"/mcp\",\"transport\":\"streamable-http\"}");
   });
-  mcp_rpc.mount(router, "/mcp");
+  // The MCP Streamable HTTP transport requires the Origin header to be
+  // validated to mitigate DNS rebinding: a page served from another origin must
+  // not be able to drive a local MCP server through the browser.
+  router.post("/mcp", [&mcp_rpc, allowed_origins = std::move(allowed_origins)](const http::Request& request) {
+    if (!origin_allowed(request.header(http::header_names::origin).value_or(""), allowed_origins)) {
+      return http::ServerResponseBuilder::json(
+          http::Status::Forbidden,
+          "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"forbidden origin\"},\"id\":null}");
+    }
+    return mcp_rpc(request);
+  });
 }
 
 int run_self_test() {
-  std::atomic<bool> stop_server{false};
-  auto port_promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
-  auto port_future = port_promise->get_future();
-
-  std::thread server_thread([&stop_server, port_promise = std::move(port_promise)]() mutable {
-    auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&]() -> std::uint16_t {
-      McpState state;
-      rpc::Server mcp_rpc;
-      register_mcp_methods(mcp_rpc, state);
-      http::Router router;
-      mount_mcp_routes(router, mcp_rpc);
-
-      auto server = http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0));
-      if (!server.has_value()) {
-        port_promise->set_value(0);
-        return 0;
-      }
-      const std::uint16_t bound_port = server->port();
-      port_promise->set_value(bound_port);
-
-      auto* server_ptr = &*server;
-      auto served = dojio::effio::Switch::run([&](dojio::effio::Switch& sw) -> dojio::Result<void> {
-        sw.fork([&stop_server, server_ptr]() {
-          while (!stop_server.load() && !dojio::effio::check_cancelled()) {
-            static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
-          }
-          server_ptr->stop();
-        });
-        auto res = server_ptr->serve(router);
-        sw.cancel();
-        return res;
-      });
-      static_cast<void>(served);
-      return bound_port;
-    });
-    static_cast<void>(run);
+  demo::BackgroundServer server;
+  const bool started = server.start([](http::HttpServer& http_server, const std::atomic<bool>& stop) {
+    McpState state;
+    rpc::Server mcp_rpc{rpc::ServerOptions{.reject_null_request_id = true}};
+    register_mcp_methods(mcp_rpc, state);
+    http::Router router;
+    mount_mcp_routes(router, mcp_rpc, {});
+    static_cast<void>(demo::serve_until_stopped(http_server, router, stop, std::chrono::milliseconds{5}));
   });
-
-  const std::uint16_t port = port_future.get();
-  if (port == 0) {
-    stop_server.store(true);
-    server_thread.join();
+  const std::uint16_t port = server.port();
+  if (!started) {
     return 1;
   }
 
@@ -240,6 +256,23 @@ int run_self_test() {
     if (!client.has_value()) {
       return false;
     }
+    auto http_client = http::Client::create();
+    if (!http_client.has_value()) {
+      return false;
+    }
+    // Issues a raw POST /mcp, optionally with an Origin header, to exercise the
+    // transport-level behaviour that rpc::Client cannot produce.
+    auto raw_post = [&](std::string_view payload, std::string_view origin) -> dojio::Result<http::Response> {
+      http::ClientRequestBuilder request{http_client->options().resource};
+      request.method = http::Method::Post;
+      request.url = url;
+      request.headers.set(http::header_names::content_type, "application/json");
+      if (!origin.empty()) {
+        request.headers.set(http::header_names::origin, origin);
+      }
+      request.body.emplace<std::pmr::string>().assign(payload.data(), payload.size());
+      return http_client->send(std::move(request));
+    };
 
     auto init = client->call("initialize", "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
                                            "\"clientInfo\":{\"name\":\"self-test\",\"version\":\"1.0\"}}");
@@ -284,16 +317,36 @@ int run_self_test() {
       fmt::print(stderr, "mcp self-test: resources/read failed\n");
       return false;
     }
+    // Transport hardening (MCP transports): a foreign Origin is rejected.
+    auto evil_origin = raw_post("{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"ping\"}", "https://evil.example");
+    if (!evil_origin.has_value() || evil_origin->status != http::Status::Forbidden) {
+      fmt::print(stderr, "mcp self-test: origin validation failed\n");
+      return false;
+    }
+    // MCP base protocol forbids null request ids.
+    auto null_id = raw_post("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", "");
+    if (!null_id.has_value() || std::string_view{null_id->body}.find("-32600") == std::string_view::npos) {
+      fmt::print(stderr, "mcp self-test: null id rejection failed\n");
+      return false;
+    }
+    // Lifecycle: an unsupported protocol revision falls back to the supported one.
+    auto bad_version = raw_post(
+        "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"9999-01-01\"}}",
+        "");
+    if (!bad_version.has_value() ||
+        std::string_view{bad_version->body}.find("\"protocolVersion\":\"2025-03-26\"") == std::string_view::npos) {
+      fmt::print(stderr, "mcp self-test: protocol version negotiation failed\n");
+      return false;
+    }
     return true;
   });
 
-  stop_server.store(true);
-  server_thread.join();
+  server.stop();
 
   if (!test_ok.has_value() || !*test_ok) {
     return 1;
   }
-  fmt::print("demo_mcp_hello_server self-test: all 8 MCP checks passed\n");
+  fmt::print("demo_mcp_hello_server self-test: all 11 MCP checks passed\n");
   return 0;
 }
 
@@ -308,8 +361,7 @@ int main(int argc, char** argv) {
     return run_self_test();
   }
 
-  ::signal(SIGINT, handle_sigint);  // C API boundary
-  ::signal(SIGTERM, handle_sigint); // C API boundary
+  demo::install_stop_handlers();
 
   const auto endpoint = dojio::Ipv4Endpoint::parse(options.bind, options.port);
   if (!endpoint.has_value()) {
@@ -319,10 +371,10 @@ int main(int argc, char** argv) {
 
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&]() -> int {
     McpState state;
-    rpc::Server mcp_rpc;
+    rpc::Server mcp_rpc{rpc::ServerOptions{.reject_null_request_id = true}};
     register_mcp_methods(mcp_rpc, state);
     http::Router router;
-    mount_mcp_routes(router, mcp_rpc);
+    mount_mcp_routes(router, mcp_rpc, options.allowed_origins);
 
     auto server = http::HttpServer::listen(*endpoint);
     if (!server.has_value()) {
@@ -332,19 +384,7 @@ int main(int argc, char** argv) {
     fmt::print("kiwaii MCP hello server listening on http://{}:{}/mcp\n", options.bind, server->port());
     std::fflush(stdout); // C API boundary
 
-    auto* server_ptr = &*server;
-    auto served = dojio::effio::Switch::run([&](dojio::effio::Switch& sw) -> dojio::Result<void> {
-      sw.fork([server_ptr]() {
-        while (!g_stop_requested.load() && !dojio::effio::check_cancelled()) {
-          static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{50}));
-        }
-        server_ptr->stop();
-      });
-      auto res = server_ptr->serve(router);
-      sw.cancel();
-      return res;
-    });
-    return served.has_value() ? 0 : 1;
+    return demo::serve_until_stopped(*server, router).has_value() ? 0 : 1;
   });
 
   return (run.has_value() && *run == 0) ? 0 : 1;

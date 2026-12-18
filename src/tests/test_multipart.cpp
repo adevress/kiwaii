@@ -119,6 +119,62 @@ TEST_CASE("multipart: build escapes a quoted filename and drops injected headers
   CHECK(form->parts[0].filename() == "a\"b.txt");
 }
 
+TEST_CASE("multipart: configurable element limits are enforced") {
+  const std::string body = "--b\r\n\r\n0\r\n--b\r\n\r\n1\r\n--b--\r\n";
+  http::MultipartOptions options;
+  options.max_parts = 2;
+  const auto accepted = http::parse_multipart(body, "b", options);
+  REQUIRE(accepted.has_value());
+  CHECK(accepted->parts.size() == 2);
+
+  options.max_parts = 1;
+  CHECK_FALSE(http::parse_multipart(body, "b", options).has_value());
+  CHECK_FALSE(http::parse_multipart_body("multipart/form-data; boundary=b", body, options).has_value());
+}
+
+TEST_CASE("multipart: per-part header and cumulative byte limits are enforced") {
+  std::string body = "--b\r\n";
+  for (std::uint64_t i = 0; i < 3; i += 1) {
+    body += "X-Test: value\r\n";
+  }
+  body += "\r\ndata\r\n--b--\r\n";
+
+  http::MultipartOptions options;
+  options.max_headers_per_part = 2;
+  CHECK_FALSE(http::parse_multipart(body, "b", options).has_value());
+
+  options.max_headers_per_part = 3;
+  options.max_header_bytes = 1;
+  CHECK_FALSE(http::parse_multipart(body, "b", options).has_value());
+}
+
+TEST_CASE("multipart: default element limits accept 1024 and reject 1025") {
+  const auto make_parts = [](std::uint64_t count) {
+    std::string body;
+    for (std::uint64_t i = 0; i < count; i += 1) {
+      body += "--b\r\n\r\nx\r\n";
+    }
+    body += "--b--\r\n";
+    return body;
+  };
+  const auto accepted_parts = http::parse_multipart(make_parts(1024), "b");
+  REQUIRE(accepted_parts.has_value());
+  CHECK(accepted_parts->parts.size() == 1024U);
+  CHECK_FALSE(http::parse_multipart(make_parts(1025), "b").has_value());
+
+  const auto make_headers = [](std::uint64_t count) {
+    std::string body = "--b\r\n";
+    for (std::uint64_t i = 0; i < count; i += 1) {
+      body += "X-Test: value\r\n";
+    }
+    body += "\r\ndata\r\n--b--\r\n";
+    return body;
+  };
+  const http::MultipartOptions default_options{};
+  CHECK(http::parse_multipart(make_headers(default_options.max_headers_per_part), "b").has_value());
+  CHECK_FALSE(http::parse_multipart(make_headers(default_options.max_headers_per_part + 1), "b").has_value());
+}
+
 TEST_CASE("multipart: an invalid boundary or injected name cannot break the framing") {
   // a boundary with CRLF is rejected: no body is produced
   CHECK(http::build_multipart_body("bad\r\nboundary", {}).empty());

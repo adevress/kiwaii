@@ -27,7 +27,6 @@
 #include <memory_resource>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <dojio/result.hpp>
@@ -77,12 +76,28 @@ struct ClientOptions {
   /// Memory resource backing response parsing / returned response fields. It
   /// must outlive every returned Response (the process default resource is safe).
   std::pmr::memory_resource* resource = std::pmr::get_default_resource();
+  /// Total deadline for one public client operation, including DNS resolution,
+  /// connection establishment, TLS, socket I/O and automatic retries.
+  /// Non-positive values disable it. request_timeout remains a per-socket-operation
+  /// limit. Nested DNS operations retain their own total_timeout as an additional cap.
+  std::chrono::milliseconds total_request_timeout{30000};
 };
 
 class Connection;
 
-/// Direct-style HTTP/1.1 client with a keep-alive connection pool.
-/// Move-only; intended to be used from one scheduler thread.
+/// Direct-style HTTP/1.1 client acting as a session manager with a keep-alive
+/// connection reuse pool keyed by (scheme, host, port).
+///
+/// Multi-fiber safe on a single scheduler thread: one Client may be shared
+/// across concurrent fibers calling send/request/get/post/open as long as the
+/// Client (and options.resource) outlives every active request. Not thread-safe:
+/// all fibers using a Client must run on the same scheduler thread.
+///
+/// Pooled connections are reused transparently; if a server arbitrarily closes
+/// an idle pooled connection before responding to the reused request, Client
+/// discards it and retries once on a fresh connection for idempotent methods
+/// with replayable bodies. Non-idempotent requests are never retried automatically.
+/// Connections with unexpected buffered response bytes are not returned to the pool.
 class Client {
 public:
   /// Builds a client. No I/O is performed here; /etc/resolv.conf is read lazily
@@ -124,14 +139,17 @@ public:
   [[nodiscard]] dojio::Result<Connection> open(const Url& url);
 
 private:
+  [[nodiscard]] dojio::Result<Response> send_impl(ClientRequestBuilder request);
+
   struct Impl;
   explicit Client(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
 
 /// A direct-style HTTP/1.1 connection (plain TCP or TLS over TCP).
-/// Move-only. Send and receive are ordered; pipeline() coalesces several
-/// requests in one write and reads the responses in order.
+/// Move-only and single-fiber (must not be shared concurrently across fibers).
+/// Send and receive are ordered; pipeline() coalesces several requests in one
+/// write and reads the responses in order.
 class Connection {
 public:
   Connection(Connection&& other) noexcept;
@@ -163,11 +181,14 @@ public:
   [[nodiscard]] bool valid() const noexcept;
 
 private:
+  [[nodiscard]] dojio::Result<void> send_impl(ClientRequestBuilder request);
+  [[nodiscard]] dojio::Result<Response> receive_impl(Method request_method);
+  [[nodiscard]] dojio::Result<Response> exchange_impl(ClientRequestBuilder request);
+  [[nodiscard]] dojio::Result<std::vector<Response>> pipeline_impl(const std::vector<ClientRequestBuilder>& requests);
+
   struct Impl;
   friend class Client;
   explicit Connection(std::unique_ptr<Impl> impl);
-  static dojio::Result<Connection> connect_new(const ClientOptions& options, std::string host, std::uint16_t port,
-                                               bool tls, const std::vector<dojio::IpEndpoint>& endpoints);
   std::unique_ptr<Impl> impl_;
 };
 

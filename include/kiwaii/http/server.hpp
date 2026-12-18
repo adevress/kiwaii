@@ -32,7 +32,6 @@
 #include <utility>
 
 #include <dojio/dojio_memory.hpp>
-#include <dojio/fd.hpp>
 #include <dojio/result.hpp>
 #include <dojio/socket.hpp>
 

@@ -2,13 +2,8 @@
 
 #include <chrono>
 #include <cstdint>
-#include <future>
-#include <memory>
-#include <memory_resource>
-#include <optional>
 #include <string>
-#include <thread>
-#include <utility>
+#include <string_view>
 
 #include <dojio/dojio.hpp>
 
@@ -17,96 +12,39 @@
 #include "test_util.hpp"
 
 namespace http = kiwaii::http;
+using kiwaii::test::loopback_url;
 using kiwaii::test::RawConn;
 using kiwaii::test::run_fiber;
+using kiwaii::test::RunningServer;
 using kiwaii::test::text_response;
 
-namespace {
-
-/// Runs a Router-backed direct-style HttpServer in its own thread and effio
-/// scheduler on an ephemeral loopback port. GET /__stop stops it.
-struct RouterServer {
-  std::thread thread;
-  std::uint16_t port = 0;
-
-  RouterServer() = default;
-  ~RouterServer() { stop(); }
-  RouterServer(const RouterServer&) = delete;
-  RouterServer& operator=(const RouterServer&) = delete;
-
-  template <class Configure> void start(Configure configure, http::ServerOptions options = {}) {
-    auto promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
-    auto future = promise->get_future();
-    thread = std::thread([configure = std::move(configure), options = std::move(options),
-                          promise = std::move(promise)]() mutable {
-      auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [&]() -> std::uint16_t {
-        http::Router router;
-        configure(router);
-        auto server = http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0), std::move(options));
-        if (!server.has_value()) {
-          promise->set_value(0);
-          return 0;
-        }
-        const std::uint16_t bound_port = server->port();
-        promise->set_value(bound_port);
-        auto* server_ptr = &*server;
-        auto served = server->serve([&](const http::Request& request) -> dojio::Result<http::ServerResponseBuilder> {
-          if (request.path() == "/__stop") {
-            server_ptr->stop();
-            return text_response(http::Status::Ok, "bye\n");
-          }
-          return router.dispatch(request);
-        });
-        (void)served;
-        return bound_port;
-      });
-      (void)run;
-    });
-    port = future.get();
-  }
-
-  void stop() {
-    if (!thread.joinable()) {
-      return;
-    }
-    RawConn conn{port};
-    if (conn.ok()) {
-      conn.send_all("GET /__stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-    }
-    thread.join();
-    port = 0;
-  }
-};
-
-} // namespace
-
 TEST_CASE("router: static, parameter, catch-all, 404 and 405") {
-  RouterServer server;
-  server.start([](http::Router& router) {
-    router.get("/hello", [](const http::Request&) { return text_response(http::Status::Ok, "hello"); });
-    router.get("/users/{{id}}", [](const http::Request&, const http::RouteParams& params) {
-      return text_response(http::Status::Ok, std::string{"user:"} + std::string{params.get("id")});
-    });
-    router.post("/users/{{id}}", [](const http::Request&, const http::RouteParams& params) {
-      return text_response(http::Status::Ok, std::string{"post:"} + std::string{params.get("id")});
-    });
-    router.get("/static/{{path...}}", [](const http::Request&, const http::RouteParams& params) {
-      return text_response(http::Status::Ok, std::string{"asset:"} + std::string{params.get("path")});
-    });
-    // backtracking: the static /a/b/d must not shadow the parameter route /a/{{x}}/c
-    router.get("/a/{{x}}/c", [](const http::Request&, const http::RouteParams& params) {
-      return text_response(http::Status::Ok, std::string{"param:"} + std::string{params.get("x")});
-    });
-    router.get("/a/b/d", [](const http::Request&) { return text_response(http::Status::Ok, "static"); });
-    // direct-style asynchronous handler: suspends the connection fiber before replying
-    router.get("/slow", [](const http::Request&) -> dojio::Result<http::ServerResponseBuilder> {
-      auto slept = dojio::effio::sleep(std::chrono::milliseconds{5});
-      if (!slept.has_value()) {
-        return tl::unexpected(slept.error());
-      }
-      return text_response(http::Status::Ok, "after sleep");
-    });
+  http::Router router;
+  router.get("/hello", [](const http::Request&) { return text_response(http::Status::Ok, "hello"); });
+  router.get("/users/{{id}}", [](const http::Request&, const http::RouteParams& params) {
+    return text_response(http::Status::Ok, std::string{"user:"} + std::string{params.get("id")});
   });
+  router.post("/users/{{id}}", [](const http::Request&, const http::RouteParams& params) {
+    return text_response(http::Status::Ok, std::string{"post:"} + std::string{params.get("id")});
+  });
+  router.get("/static/{{path...}}", [](const http::Request&, const http::RouteParams& params) {
+    return text_response(http::Status::Ok, std::string{"asset:"} + std::string{params.get("path")});
+  });
+  // backtracking: the static /a/b/d must not shadow the parameter route /a/{{x}}/c
+  router.get("/a/{{x}}/c", [](const http::Request&, const http::RouteParams& params) {
+    return text_response(http::Status::Ok, std::string{"param:"} + std::string{params.get("x")});
+  });
+  router.get("/a/b/d", [](const http::Request&) { return text_response(http::Status::Ok, "static"); });
+  // direct-style asynchronous handler: suspends the connection fiber before replying
+  router.get("/slow", [](const http::Request&) -> dojio::Result<http::ServerResponseBuilder> {
+    auto slept = dojio::effio::sleep(std::chrono::milliseconds{5});
+    if (!slept.has_value()) {
+      return tl::unexpected(slept.error());
+    }
+    return text_response(http::Status::Ok, "after sleep");
+  });
+  RunningServer server;
+  server.start([&router](const http::Request& req) { return router.dispatch(req); });
   REQUIRE(server.port != 0);
 
   auto get = [&](std::string_view target) {
@@ -149,6 +87,17 @@ TEST_CASE("router: static, parameter, catch-all, 404 and 405") {
   CHECK(not_allowed.find("Allow: GET, POST") != std::string::npos);
 }
 
+TEST_CASE("router: long slash runs are collapsed without recursive stack growth") {
+  http::Router router;
+  http::Request request;
+  const std::string path(64 * 1024, '/');
+  request.target.assign(path.data(), path.size());
+
+  const auto response = router.dispatch(request);
+  REQUIRE(response.has_value());
+  CHECK(response->status == http::Status::NotFound);
+}
+
 TEST_CASE("router: pattern validation rejects malformed routes") {
   http::Router router;
   const auto any = [](const http::Request&, const http::RouteParams&) { return text_response(http::Status::Ok, "ok"); };
@@ -166,22 +115,18 @@ TEST_CASE("router: pattern validation rejects malformed routes") {
 }
 
 TEST_CASE("client + server: direct-style client request through the pool") {
-  RouterServer server;
-  server.start([](http::Router& router) {
-    router.get("/hello", [](const http::Request&) { return text_response(http::Status::Ok, "hello world"); });
-  });
+  http::Router router;
+  router.get("/hello", [](const http::Request&) { return text_response(http::Status::Ok, "hello world"); });
+  RunningServer server;
+  server.start([&router](const http::Request& req) { return router.dispatch(req); });
   REQUIRE(server.port != 0);
 
-  http::Url url;
-  url.host = "127.0.0.1";
-  url.port = server.port;
-  url.target = "/hello";
   const auto run = run_fiber([&]() -> dojio::Result<std::string> {
     auto client = http::Client::create();
     if (!client.has_value()) {
       return tl::unexpected(client.error());
     }
-    auto response = client->get(url);
+    auto response = client->get(loopback_url(server.port, "/hello"));
     if (!response.has_value()) {
       return tl::unexpected(response.error());
     }
@@ -193,50 +138,50 @@ TEST_CASE("client + server: direct-style client request through the pool") {
 }
 
 TEST_CASE("router: RouteGroup, HTTP verb helpers, typed RouteParams, HEAD fallback and custom 404") {
-  RouterServer server;
-  server.start([](http::Router& router) {
-    auto api = router.group("/api/v1/");
-    auto cats = api.group("/cats");
-    CHECK(api.prefix() == "/api/v1");
-    CHECK(cats.prefix() == "/api/v1/cats");
+  http::Router router;
+  auto api = router.group("/api/v1/");
+  auto cats = api.group("/cats");
+  CHECK(api.prefix() == "/api/v1");
+  CHECK(cats.prefix() == "/api/v1/cats");
 
-    CHECK(cats.get("/{{name}}/{{age}}", [](const http::Request&, const http::RouteParams& params) {
-      const auto age = params.get_uint<std::uint32_t>("age");
-      if (!age.has_value()) {
-        return http::ServerResponseBuilder::json(http::Status::BadRequest, "{\"error\":\"bad age\"}");
-      }
-      auto resp = http::ServerResponseBuilder::json(http::Status::Ok, std::string{"{\"name\":\""} +
-                                                                          std::string{params.get_or("name", "?")} +
-                                                                          "\",\"age\":" + std::to_string(*age) + "}");
-      resp.headers.set("x-cat-age", std::to_string(*age));
-      return resp;
-    }));
-    CHECK(cats.put("/{{name}}", [](const http::Request& req, const http::RouteParams& params) {
-      return http::ServerResponseBuilder::text(http::Status::Created,
-                                               "put:" + std::string{params.get("name")} + ":" + std::string{req.body});
-    }));
-    CHECK(cats.patch("/{{name}}", [](const http::Request&, const http::RouteParams& params) {
-      return http::ServerResponseBuilder::text(http::Status::Ok, "patch:" + std::string{params.get("name")});
-    }));
-    CHECK(cats.del("/{{name}}", [](const http::Request&, const http::RouteParams&) {
-      return http::ServerResponseBuilder::empty(http::Status::NoContent);
-    }));
-    CHECK(cats.head("/explicit", [](const http::Request&) {
-      auto resp = http::ServerResponseBuilder::empty(http::Status::Ok);
-      resp.headers.set("x-explicit-head", "yes");
-      return resp;
-    }));
-    CHECK(cats.options("/{{name}}", [](const http::Request&) {
-      auto resp = http::ServerResponseBuilder::empty(http::Status::NoContent);
-      resp.headers.set(http::header_names::allow, "GET, PUT, PATCH, DELETE, OPTIONS");
-      return resp;
-    }));
+  CHECK(cats.get("/{{name}}/{{age}}", [](const http::Request&, const http::RouteParams& params) {
+    const auto age = params.get_uint<std::uint32_t>("age");
+    if (!age.has_value()) {
+      return http::ServerResponseBuilder::json(http::Status::BadRequest, "{\"error\":\"bad age\"}");
+    }
+    auto resp = http::ServerResponseBuilder::json(http::Status::Ok, std::string{"{\"name\":\""} +
+                                                                        std::string{params.get_or("name", "?")} +
+                                                                        "\",\"age\":" + std::to_string(*age) + "}");
+    resp.headers.set("x-cat-age", std::to_string(*age));
+    return resp;
+  }));
+  CHECK(cats.put("/{{name}}", [](const http::Request& req, const http::RouteParams& params) {
+    return http::ServerResponseBuilder::text(http::Status::Created,
+                                             "put:" + std::string{params.get("name")} + ":" + std::string{req.body});
+  }));
+  CHECK(cats.patch("/{{name}}", [](const http::Request&, const http::RouteParams& params) {
+    return http::ServerResponseBuilder::text(http::Status::Ok, "patch:" + std::string{params.get("name")});
+  }));
+  CHECK(cats.del("/{{name}}", [](const http::Request&, const http::RouteParams&) {
+    return http::ServerResponseBuilder::empty(http::Status::NoContent);
+  }));
+  CHECK(cats.head("/explicit", [](const http::Request&) {
+    auto resp = http::ServerResponseBuilder::empty(http::Status::Ok);
+    resp.headers.set("x-explicit-head", "yes");
+    return resp;
+  }));
+  CHECK(cats.options("/{{name}}", [](const http::Request&) {
+    auto resp = http::ServerResponseBuilder::empty(http::Status::NoContent);
+    resp.headers.set(http::header_names::allow, "GET, PUT, PATCH, DELETE, OPTIONS");
+    return resp;
+  }));
 
-    router.set_not_found([](const http::Request& req) {
-      return http::ServerResponseBuilder::json(http::Status::NotFound,
-                                               std::string{"{\"missing\":\""} + std::string{req.path()} + "\"}");
-    });
+  router.set_not_found([](const http::Request& req) {
+    return http::ServerResponseBuilder::json(http::Status::NotFound,
+                                             std::string{"{\"missing\":\""} + std::string{req.path()} + "\"}");
   });
+  RunningServer server;
+  server.start([&router](const http::Request& req) { return router.dispatch(req); });
   REQUIRE(server.port != 0);
 
   auto send_raw = [&](std::string_view raw) {

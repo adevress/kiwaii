@@ -1,10 +1,13 @@
 #include <kiwaii/dns/message.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 
-#include <fmt/format.h>
-
 #include <kiwaii/dns/name.hpp>
+#include <kiwaii/http/headers.hpp>
+
+#include "../ip_format.hpp"
 
 namespace kiwaii::dns {
 
@@ -48,34 +51,37 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
   }
   const std::uint64_t rdata_start = offset;
   switch (record.type) {
-  case RecordType::A:
+  case RecordType::A: {
     if (record.klass != RecordClass::In) {
-      record.rdata.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
-                          data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+      RawRecord raw;
+      raw.data.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
+                      data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+      record.data = std::move(raw);
       break;
     }
     if (rdlength != 4) {
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
     // store the IPv4 address in host byte order
-    record.ipv4 = (static_cast<std::uint32_t>(data[static_cast<std::size_t>(rdata_start)]) << 24) |
-                  (static_cast<std::uint32_t>(data[static_cast<std::size_t>(rdata_start + 1)]) << 16) |
-                  (static_cast<std::uint32_t>(data[static_cast<std::size_t>(rdata_start + 2)]) << 8) |
-                  static_cast<std::uint32_t>(data[static_cast<std::size_t>(rdata_start + 3)]);
+    record.data = ARecord{read_u32(data, rdata_start)};
     break;
-  case RecordType::Aaaa:
+  }
+  case RecordType::Aaaa: {
     if (record.klass != RecordClass::In) {
-      record.rdata.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
-                          data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+      RawRecord raw;
+      raw.data.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
+                      data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+      record.data = std::move(raw);
       break;
     }
     if (rdlength != 16) {
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
-    for (std::uint64_t i = 0; i < 16; i += 1) {
-      record.ipv6[static_cast<std::size_t>(i)] = data[static_cast<std::size_t>(rdata_start + i)];
-    }
+    AaaaRecord aaaa;
+    std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(rdata_start), 16, aaaa.address.begin());
+    record.data = aaaa;
     break;
+  }
   case RecordType::Cname:
   case RecordType::Ns:
   case RecordType::Ptr: {
@@ -87,10 +93,11 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
     if (!target.has_value() || name_offset != rdata_end) {
       return tl::unexpected(dojio::IoError{-EBADMSG});
     }
-    record.target = std::move(*target);
+    record.data = NameRecord{std::move(*target)};
     break;
   }
   case RecordType::Txt: {
+    TxtRecord txt;
     std::uint64_t pos = rdata_start;
     const std::uint64_t end = rdata_start + rdlength;
     while (pos < end) {
@@ -99,36 +106,40 @@ dojio::Result<ResourceRecord> parse_record(std::span<const std::uint8_t> data, s
       if (pos + length > end) {
         return tl::unexpected(dojio::IoError{-EBADMSG});
       }
-      record.strings.emplace_back(reinterpret_cast<const char*>(data.data() + static_cast<std::ptrdiff_t>(pos)),
-                                  static_cast<std::size_t>(length));
+      txt.strings.emplace_back(reinterpret_cast<const char*>(data.data() + static_cast<std::ptrdiff_t>(pos)),
+                               static_cast<std::size_t>(length));
       pos += length;
     }
+    record.data = std::move(txt);
     break;
   }
-  default:
-    record.rdata.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
-                        data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+  default: {
+    RawRecord raw;
+    raw.data.assign(data.begin() + static_cast<std::ptrdiff_t>(rdata_start),
+                    data.begin() + static_cast<std::ptrdiff_t>(rdata_start + rdlength));
+    record.data = std::move(raw);
     break;
+  }
   }
   offset = rdata_start + rdlength;
   return record;
 }
 
 dojio::Result<void> parse_record_section(std::span<const std::uint8_t> data, std::uint64_t& offset, std::uint16_t count,
-                                         std::vector<ResourceRecord>& out, std::uint32_t& total_records) {
-  // Each wire RR requires at least 11 bytes (1-byte name + 10-byte fixed header).
-  // Reject impossible header counts before reserving to prevent 800,000x memory amplification.
+                                         std::vector<ResourceRecord>& out, std::uint32_t& total_elements) {
+  // A root name plus the fixed RR header occupies at least 11 wire bytes.
+  // Check both the physical packet size and the hard cumulative limit before
+  // reserving memory from an untrusted count.
   constexpr std::uint64_t k_min_rr_wire_bytes = 11;
-  constexpr std::uint32_t k_max_total_records = 1024;
   if (offset > static_cast<std::uint64_t>(data.size())) {
     return tl::unexpected(dojio::IoError{-EBADMSG});
   }
   const std::uint64_t max_possible = (static_cast<std::uint64_t>(data.size()) - offset) / k_min_rr_wire_bytes;
-  if (static_cast<std::uint64_t>(count) > max_possible ||
-      total_records + static_cast<std::uint32_t>(count) > k_max_total_records) {
+  if (static_cast<std::uint64_t>(count) > max_possible || total_elements > max_message_elements ||
+      static_cast<std::uint32_t>(count) > max_message_elements - total_elements) {
     return tl::unexpected(dojio::IoError{-EBADMSG});
   }
-  total_records += static_cast<std::uint32_t>(count);
+  total_elements += static_cast<std::uint32_t>(count);
   out.reserve(static_cast<std::size_t>(count));
   for (std::uint16_t i = 0; i < count; i += 1) {
     auto record = parse_record(data, offset);
@@ -171,40 +182,26 @@ std::string_view to_string(RecordType type) {
 }
 
 std::optional<RecordType> parse_record_type(std::string_view token) {
-  std::string upper;
-  upper.reserve(token.size());
-  for (const char c : token) {
-    upper.push_back((c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c);
-  }
-  if (upper == "A") {
-    return RecordType::A;
-  }
-  if (upper == "NS") {
-    return RecordType::Ns;
-  }
-  if (upper == "CNAME") {
-    return RecordType::Cname;
-  }
-  if (upper == "SOA") {
-    return RecordType::Soa;
-  }
-  if (upper == "PTR") {
-    return RecordType::Ptr;
-  }
-  if (upper == "MX") {
-    return RecordType::Mx;
-  }
-  if (upper == "TXT") {
-    return RecordType::Txt;
-  }
-  if (upper == "AAAA") {
-    return RecordType::Aaaa;
-  }
-  if (upper == "SRV") {
-    return RecordType::Srv;
-  }
-  if (upper == "ANY") {
-    return RecordType::Any;
+  struct Entry {
+    std::string_view name;
+    RecordType type;
+  };
+  static constexpr std::array<Entry, 10> k_types = {{
+      {"A", RecordType::A},
+      {"NS", RecordType::Ns},
+      {"CNAME", RecordType::Cname},
+      {"SOA", RecordType::Soa},
+      {"PTR", RecordType::Ptr},
+      {"MX", RecordType::Mx},
+      {"TXT", RecordType::Txt},
+      {"AAAA", RecordType::Aaaa},
+      {"SRV", RecordType::Srv},
+      {"ANY", RecordType::Any},
+  }};
+  for (const auto& entry : k_types) {
+    if (http::header_name_equals(token, entry.name)) {
+      return entry.type;
+    }
   }
   return std::nullopt;
 }
@@ -229,8 +226,8 @@ std::string_view to_string(ResponseCode rcode) {
   return "RCODE?";
 }
 
-std::vector<std::uint8_t> build_query(std::uint16_t id, std::string_view name, RecordType type, RecordClass klass,
-                                      bool recursion_desired) {
+dojio::Result<std::vector<std::uint8_t>> build_query(std::uint16_t id, std::string_view name, RecordType type,
+                                                     RecordClass klass, bool recursion_desired) {
   std::vector<std::uint8_t> out;
   out.reserve(512);
   append_u16(out, id);
@@ -240,11 +237,10 @@ std::vector<std::uint8_t> build_query(std::uint16_t id, std::string_view name, R
   append_u16(out, 0);                                   // NSCOUNT
   append_u16(out, 0);                                   // ARCOUNT
   auto wire_name = encode_name(name);
-  if (wire_name.has_value()) {
-    out.insert(out.end(), wire_name->begin(), wire_name->end());
-  } else {
-    out.push_back(0); // malformed name: query the root rather than fail here
+  if (!wire_name.has_value()) {
+    return tl::unexpected(dojio::IoError{-EINVAL});
   }
+  out.insert(out.end(), wire_name->begin(), wire_name->end());
   append_u16(out, static_cast<std::uint16_t>(type));
   append_u16(out, static_cast<std::uint16_t>(klass));
   return out;
@@ -269,10 +265,11 @@ dojio::Result<Message> parse_message(std::span<const std::uint8_t> data) {
   const std::uint16_t arcount = read_u16(data, 10);
 
   std::uint64_t offset = 12;
-  // Each wire question requires at least 5 bytes (1-byte root + 2 type + 2 class).
+  // Each question needs at least a root label, QTYPE and QCLASS (5 bytes).
+  // Reject impossible or excessive counts before reserving from the wire.
   constexpr std::uint64_t k_min_question_wire_bytes = 5;
-  if (static_cast<std::uint64_t>(qdcount) >
-      (static_cast<std::uint64_t>(data.size()) - offset) / k_min_question_wire_bytes) {
+  const std::uint64_t remaining = static_cast<std::uint64_t>(data.size()) - offset;
+  if (qdcount > max_message_elements || static_cast<std::uint64_t>(qdcount) > remaining / k_min_question_wire_bytes) {
     return tl::unexpected(dojio::IoError{-EBADMSG});
   }
   message.questions.reserve(static_cast<std::size_t>(qdcount));
@@ -292,74 +289,24 @@ dojio::Result<Message> parse_message(std::span<const std::uint8_t> data) {
     message.questions.push_back(std::move(question));
   }
 
-  std::uint32_t total_records = 0;
-  auto answers = parse_record_section(data, offset, ancount, message.answers, total_records);
+  std::uint32_t total_elements = qdcount;
+  auto answers = parse_record_section(data, offset, ancount, message.answers, total_elements);
   if (!answers.has_value()) {
     return tl::unexpected(answers.error());
   }
-  auto authority = parse_record_section(data, offset, nscount, message.authority, total_records);
+  auto authority = parse_record_section(data, offset, nscount, message.authority, total_elements);
   if (!authority.has_value()) {
     return tl::unexpected(authority.error());
   }
-  auto additional = parse_record_section(data, offset, arcount, message.additional, total_records);
+  auto additional = parse_record_section(data, offset, arcount, message.additional, total_elements);
   if (!additional.has_value()) {
     return tl::unexpected(additional.error());
   }
   return message;
 }
 
-std::string ipv4_to_string(std::uint32_t address_host_order) {
-  return fmt::format("{}.{}.{}.{}", (address_host_order >> 24) & 0xFF, (address_host_order >> 16) & 0xFF,
-                     (address_host_order >> 8) & 0xFF, address_host_order & 0xFF);
-}
+std::string ipv4_to_string(std::uint32_t address_host_order) { return kiwaii::detail::format_ipv4(address_host_order); }
 
-std::string ipv6_to_string(const std::array<std::uint8_t, 16>& address) {
-  // RFC 5952 canonical form: lowercase hex, longest run of zero groups replaced
-  // by "::", no leading zeros.
-  std::array<std::uint16_t, 8> groups{};
-  for (std::uint64_t i = 0; i < 8; i += 1) {
-    groups[static_cast<std::size_t>(i)] =
-        static_cast<std::uint16_t>((static_cast<std::uint16_t>(address[static_cast<std::size_t>(i * 2)]) << 8) |
-                                   static_cast<std::uint16_t>(address[static_cast<std::size_t>(i * 2 + 1)]));
-  }
-  std::uint64_t best_start = 8;
-  std::uint64_t best_length = 0;
-  std::uint64_t run_start = 0;
-  std::uint64_t run_length = 0;
-  for (std::uint64_t i = 0; i < 8; i += 1) {
-    if (groups[static_cast<std::size_t>(i)] == 0) {
-      if (run_length == 0) {
-        run_start = i;
-      }
-      run_length += 1;
-      if (run_length > best_length) {
-        best_length = run_length;
-        best_start = run_start;
-      }
-    } else {
-      run_length = 0;
-    }
-  }
-  if (best_length < 2) {
-    best_start = 8;
-    best_length = 0;
-  }
-  std::string out;
-  for (std::uint64_t i = 0; i < 8; i += 1) {
-    if (i == best_start) {
-      out += "::";
-      i += best_length - 1;
-      continue;
-    }
-    if (!out.empty() && out.back() != ':') {
-      out += ':';
-    }
-    out += fmt::format("{:x}", groups[static_cast<std::size_t>(i)]);
-  }
-  if (out.empty()) {
-    out = "::";
-  }
-  return out;
-}
+std::string ipv6_to_string(const std::array<std::uint8_t, 16>& address) { return kiwaii::detail::format_ipv6(address); }
 
 } // namespace kiwaii::dns

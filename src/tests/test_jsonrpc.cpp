@@ -3,10 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <future>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 #include <dojio/dojio.hpp>
@@ -21,72 +19,9 @@ namespace rpc = kiwaii::jsonrpc;
 
 namespace {
 
-http::Url make_http_url(std::uint16_t port, std::string_view target) {
-  http::Url url;
-  url.scheme = "http";
-  url.host = "127.0.0.1";
-  url.port = port;
-  url.target = std::pmr::string{target};
-  return url;
-}
-
-/// Runs an HttpServer + Router with a mounted rpc::Server on a loopback port.
-struct RunningRpcServer {
-  std::thread thread;
-  std::uint16_t port = 0;
-  std::atomic<bool> stop_requested{false};
-
-  RunningRpcServer() = default;
-  ~RunningRpcServer() { stop(); }
-  RunningRpcServer(const RunningRpcServer&) = delete;
-  RunningRpcServer& operator=(const RunningRpcServer&) = delete;
-
-  template <class Setup> bool start(Setup setup, rpc::ServerOptions rpc_opts = {}) {
-    stop_requested.store(false);
-    auto promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
-    auto future = promise->get_future();
-    thread = std::thread([this, setup = std::move(setup), rpc_opts = std::move(rpc_opts),
-                          promise = std::move(promise)]() mutable {
-      auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&]() -> std::uint16_t {
-        rpc::Server rpc_server{rpc_opts};
-        http::Router router;
-        setup(rpc_server, router);
-        auto server = http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0));
-        if (!server.has_value()) {
-          promise->set_value(0);
-          return 0;
-        }
-        const std::uint16_t bound = server->port();
-        promise->set_value(bound);
-        auto* server_ptr = &*server;
-        auto served = dojio::effio::Switch::run([&](dojio::effio::Switch& sw) -> dojio::Result<void> {
-          sw.fork([this, server_ptr]() {
-            while (!stop_requested.load() && !dojio::effio::check_cancelled()) {
-              static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
-            }
-            server_ptr->stop();
-          });
-          auto res = server_ptr->serve(router);
-          sw.cancel();
-          return res;
-        });
-        static_cast<void>(served);
-        return bound;
-      });
-      static_cast<void>(run);
-    });
-    port = future.get();
-    return port != 0;
-  }
-
-  void stop() {
-    stop_requested.store(true);
-    if (thread.joinable()) {
-      thread.join();
-    }
-    port = 0;
-  }
-};
+using kiwaii::test::loopback_url;
+using kiwaii::test::run_fiber;
+using kiwaii::test::RunningServer;
 
 } // namespace
 
@@ -220,55 +155,87 @@ TEST_CASE("jsonrpc server: JSON-RPC 2.0 specification compliance") {
   }
 }
 
+TEST_CASE("jsonrpc server: MCP-strict mode rejects null request ids") {
+  rpc::ServerOptions options;
+  options.reject_null_request_id = true;
+  rpc::Server server{options};
+  server.register_method("ping", [](const rpc::RpcRequest&) -> std::string { return "\"pong\""; });
+
+  // MCP forbids a null request id: it must be reported as an invalid request
+  // instead of being dispatched.
+  const auto null_call = server.handle_json("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":null}");
+  REQUIRE(null_call.has_value());
+  CHECK(null_call->find("-32600") != std::string::npos);
+  CHECK(null_call->find("\"id\":null") != std::string::npos);
+
+  // Non-null ids keep working.
+  const auto int_call = server.handle_json("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}");
+  REQUIRE(int_call.has_value());
+  CHECK(*int_call == "{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":1}");
+
+  // A missing id is still a notification (no response).
+  CHECK_FALSE(server.handle_json("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}").has_value());
+
+  // The default (generic JSON-RPC) server keeps JSON-RPC 2.0's null-id tolerance.
+  rpc::Server lenient;
+  lenient.register_method("ping", [](const rpc::RpcRequest&) -> std::string { return "\"pong\""; });
+  const auto lenient_null = lenient.handle_json("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":null}");
+  REQUIRE(lenient_null.has_value());
+  CHECK(*lenient_null == "{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":null}");
+}
+
 TEST_CASE("jsonrpc client + server: co-living with Router, async effio handler, batch and HTTP error codes") {
   std::atomic<std::uint64_t> notif_count{0};
-  RunningRpcServer server;
-  REQUIRE(server.start([&notif_count](rpc::Server& rpc_srv, http::Router& router) {
-    rpc_srv.register_method("greet", [](const rpc::RpcRequest& req) -> std::string {
-      const auto who = rpc::extract_json_string(req.params_json, "who").value_or("world");
-      return rpc::quote_json("hi " + who);
-    });
-    // Direct-style async handler suspending on dojio::effio::sleep!
-    rpc_srv.register_method("slow_add", [](const rpc::RpcRequest& req) -> tl::expected<std::string, rpc::RpcError> {
-      static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
-      const auto a = rpc::extract_json_int(req.params_json, "a");
-      const auto b = rpc::extract_json_int(req.params_json, "b");
-      if (!a.has_value() || !b.has_value()) {
-        return tl::unexpected(rpc::RpcError::make(rpc::ErrorCode::InvalidParams, "need a and b"));
-      }
-      return std::to_string(*a + *b);
-    });
-    rpc_srv.register_method("ping_event", [&notif_count](const rpc::RpcRequest&) -> std::string {
-      notif_count.fetch_add(1, std::memory_order_relaxed);
-      return "null";
-    });
+  rpc::Server rpc_srv;
+  rpc_srv.register_method("greet", [](const rpc::RpcRequest& req) -> std::string {
+    const auto who = rpc::extract_json_string(req.params_json, "who").value_or("world");
+    return rpc::quote_json("hi " + who);
+  });
+  // Direct-style async handler suspending on dojio::effio::sleep!
+  rpc_srv.register_method("slow_add", [](const rpc::RpcRequest& req) -> tl::expected<std::string, rpc::RpcError> {
+    static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
+    const auto a = rpc::extract_json_int(req.params_json, "a");
+    const auto b = rpc::extract_json_int(req.params_json, "b");
+    if (!a.has_value() || !b.has_value()) {
+      return tl::unexpected(rpc::RpcError::make(rpc::ErrorCode::InvalidParams, "need a and b"));
+    }
+    return std::to_string(*a + *b);
+  });
+  rpc_srv.register_method("ping_event", [&notif_count](const rpc::RpcRequest&) -> std::string {
+    notif_count.fetch_add(1, std::memory_order_relaxed);
+    return "null";
+  });
 
-    // Co-living REST route + mounted JSON-RPC endpoint on the same Router.
-    router.get("/status",
-               [](const http::Request&) { return http::ServerResponseBuilder::text(http::Status::Ok, "alive"); });
-    REQUIRE(rpc_srv.mount(router, "/rpc"));
-  }));
+  // Co-living REST route + mounted JSON-RPC endpoint on the same Router.
+  http::Router router;
+  router.get("/status",
+             [](const http::Request&) { return http::ServerResponseBuilder::text(http::Status::Ok, "alive"); });
+  REQUIRE(rpc_srv.mount(router, "/rpc"));
 
-  const auto run = kiwaii::test::run_fiber([&]() -> bool {
+  RunningServer server;
+  server.start([&router](const http::Request& req) { return router.dispatch(req); });
+  REQUIRE(server.port != 0);
+
+  const auto run = run_fiber([&]() -> bool {
     // 1. Plain HTTP route co-lives cleanly on the same server.
     auto http_client = http::Client::create();
     if (!http_client.has_value()) {
       return false;
     }
-    auto status_resp = http_client->get(make_http_url(server.port, "/status"));
+    auto status_resp = http_client->get(loopback_url(server.port, "/status"));
     if (!status_resp.has_value() || status_resp->status != http::Status::Ok ||
         std::string_view{status_resp->body} != "alive") {
       return false;
     }
 
     // 2. Unsupported Content-Type on /rpc returns 415.
-    auto bad_ct = http_client->post(make_http_url(server.port, "/rpc"), "hello", "text/plain");
+    auto bad_ct = http_client->post(loopback_url(server.port, "/rpc"), "hello", "text/plain");
     if (!bad_ct.has_value() || bad_ct->status != http::Status::UnsupportedMediaType) {
       return false;
     }
 
     // 3. JSON-RPC client single calls, async handler, errors, notifications, and batch.
-    auto rpc_client = rpc::Client::create(make_http_url(server.port, "/rpc"));
+    auto rpc_client = rpc::Client::create(loopback_url(server.port, "/rpc"));
     if (!rpc_client.has_value()) {
       return false;
     }
@@ -320,45 +287,16 @@ TEST_CASE("jsonrpc client + server: co-living with Router, async effio handler, 
 }
 
 TEST_CASE("jsonrpc: direct HttpServer::serve(rpc_server) without Router") {
-  std::atomic<bool> stop_flag{false};
-  auto port_promise = dojio::SharedValue<std::promise<std::uint16_t>>::make();
-  auto port_future = port_promise->get_future();
+  rpc::Server rpc_server;
+  rpc_server.register_method("ping", [](const rpc::RpcRequest&) -> std::string { return "\"pong\""; });
 
-  std::thread server_thread([&stop_flag, port_promise = std::move(port_promise)]() mutable {
-    auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [&]() -> std::uint16_t {
-      rpc::Server rpc_server;
-      rpc_server.register_method("ping", [](const rpc::RpcRequest&) -> std::string { return "\"pong\""; });
-      auto server = http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0));
-      if (!server.has_value()) {
-        port_promise->set_value(0);
-        return 0;
-      }
-      const std::uint16_t bound = server->port();
-      port_promise->set_value(bound);
-      auto* server_ptr = &*server;
-      auto served = dojio::effio::Switch::run([&](dojio::effio::Switch& sw) -> dojio::Result<void> {
-        sw.fork([&stop_flag, server_ptr]() {
-          while (!stop_flag.load() && !dojio::effio::check_cancelled()) {
-            static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
-          }
-          server_ptr->stop();
-        });
-        // Pass rpc_server directly as an HttpServer request handler!
-        auto res = server_ptr->serve([&rpc_server](const http::Request& req) { return rpc_server(req); });
-        sw.cancel();
-        return res;
-      });
-      static_cast<void>(served);
-      return bound;
-    });
-    static_cast<void>(run);
-  });
+  RunningServer server;
+  // Pass rpc_server as an HttpServer request handler without a Router.
+  server.start([&rpc_server](const http::Request& req) { return rpc_server(req); });
+  REQUIRE(server.port != 0);
 
-  const std::uint16_t port = port_future.get();
-  REQUIRE(port != 0);
-
-  const auto ok = kiwaii::test::run_fiber([port]() -> bool {
-    auto client = rpc::Client::create(make_http_url(port, "/"));
+  const auto ok = run_fiber([port = server.port]() -> bool {
+    auto client = rpc::Client::create(loopback_url(port, "/"));
     if (!client.has_value()) {
       return false;
     }
@@ -366,9 +304,7 @@ TEST_CASE("jsonrpc: direct HttpServer::serve(rpc_server) without Router") {
     return res.has_value() && res->ok() && *res->result == "\"pong\"";
   });
 
-  stop_flag.store(true);
-  server_thread.join();
-
+  server.stop();
   REQUIRE(ok.has_value());
   CHECK(*ok);
 }
