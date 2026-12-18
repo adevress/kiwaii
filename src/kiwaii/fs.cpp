@@ -73,6 +73,13 @@ dojio::Result<dojio::FileDescriptor> open_beneath(dojio::FileDescriptor root, st
     const std::uint64_t next = end + 1;
     const bool last =
         next >= size || relative.find_first_not_of('/', static_cast<std::size_t>(next)) == std::string_view::npos;
+    if (segment == ".." || segment.find('\\') != std::string_view::npos ||
+        segment.find('\0') != std::string_view::npos) {
+      if (owns_current) {
+        static_cast<void>(dojio::effio::close(current));
+      }
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-EINVAL}});
+    }
     if (!segment.empty()) {
       if (last) {
         auto opened = dojio::effio::open_at(current, segment, k_entry_flags);

@@ -144,6 +144,11 @@ public:
   /// server_name, host name).
   [[nodiscard]] bool verify_ok() const;
 
+  /// True when OpenSSL already buffered undecoded or decrypted input. Used by
+  /// the HTTP client to avoid reusing an idle connection that still carries
+  /// unexpected response bytes.
+  [[nodiscard]] bool has_pending_input() const;
+
   /// Decrypts up to out.size() bytes into out; n receives the byte count.
   /// At most the maximum positive OpenSSL int size is passed per call; callers
   /// can process the remainder of a larger span with subsequent calls.

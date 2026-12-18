@@ -100,14 +100,12 @@ ParseError parse_header_line(std::string_view line, HeadersWriter& headers) {
     return ParseError::BadHeader;
   }
   const std::string_view name = line.substr(0, colon);
-  if (!is_token(name)) {
+  if (!is_valid_header_name(name)) {
     return ParseError::BadHeader;
   }
   const std::string_view value = trim_ows(line.substr(colon + 1));
-  for (const char c : value) {
-    if (!is_field_value_char(c)) {
-      return ParseError::BadHeader;
-    }
+  if (!is_valid_header_value(value)) {
+    return ParseError::BadHeader;
   }
   // append: the parser preserves repeated fields so finalize() can reject the
   // ambiguous duplicate (a HeadersReader would otherwise hide one of them)
@@ -584,7 +582,7 @@ ParseError RequestParser::parse_request_line(std::string_view line) {
   const std::string_view method = line.substr(0, sp1);
   const std::string_view target = line.substr(sp1 + 1, sp2 - sp1 - 1);
   const std::string_view version_token = line.substr(sp2 + 1);
-  if (!detail::is_token(method) || target.empty()) {
+  if (!is_valid_header_name(method) || target.empty()) {
     return ParseError::BadRequestLine;
   }
   for (const char c : target) {
@@ -867,10 +865,8 @@ ParseError ResponseParser::parse_status_line(std::string_view line) {
   if (ec != std::errc{} || ptr != end || code < 100 || code > 599) {
     return ParseError::BadStatusLine;
   }
-  for (const char c : reason) {
-    if (!detail::is_field_value_char(c)) {
-      return ParseError::BadStatusLine;
-    }
+  if (!is_valid_header_value(reason)) {
+    return ParseError::BadStatusLine;
   }
   response_.version = *version;
   response_.status = static_cast<Status>(static_cast<std::uint16_t>(code));

@@ -51,19 +51,19 @@ namespace {
 [[nodiscard]] dojio::Result<void> recv_exact(dojio::FileDescriptor fd, std::span<std::uint8_t> out) {
   std::uint64_t offset = 0;
   const std::uint64_t n = static_cast<std::uint64_t>(out.size());
-  std::vector<std::uint8_t> work(static_cast<std::size_t>(n), 0);
+  kiwaii::detail::IoBuffer chunk{n};
   while (offset < n) {
-    auto received = dojio::effio::recv(fd, std::move(work));
+    chunk.resize(static_cast<std::size_t>(n - offset));
+    auto received = dojio::effio::recv(fd, std::move(chunk));
     if (!received.has_value()) {
       return tl::unexpected(received.error());
     }
-    work = std::move(received->buffer);
+    chunk = std::move(received->buffer);
     if (received->size == 0) {
       return tl::unexpected(dojio::ErrorCode{dojio::IoError{-ECONNRESET}});
     }
-    const std::uint64_t count = std::min<std::uint64_t>(received->size, n - offset);
-    std::memcpy(out.data() + offset, work.data(), static_cast<std::size_t>(count));
-    offset += count;
+    std::memcpy(out.data() + offset, chunk.data(), static_cast<std::size_t>(received->size));
+    offset += received->size;
   }
   return {};
 }

@@ -191,6 +191,12 @@ TEST_CASE("dns message: parse a TXT response") {
   CHECK(txt->strings[1] == "-all");
 }
 
+TEST_CASE("dns message: record type token parsing includes OPT") {
+  CHECK(dns::parse_record_type("opt").has_value());
+  CHECK(*dns::parse_record_type("opt") == dns::RecordType::Opt);
+  CHECK(dns::to_string(dns::RecordType::Opt) == "OPT");
+}
+
 TEST_CASE("dns message: unknown record type populates RawRecord") {
   std::vector<std::uint8_t> data = response_header(4, 1);
   put_u16(data, 0xC00C);

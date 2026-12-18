@@ -191,9 +191,13 @@ public:
 
   [[nodiscard]] const TcpTransport& underlying() const noexcept { return underlying_; }
 
-  /// Non-blocking liveness check delegated to the underlying TcpTransport.
-  /// Unread encrypted bytes are allowed (e.g. TLS 1.3 NewSessionTicket).
-  [[nodiscard]] bool peer_alive() const noexcept { return is_open() && underlying_.peer_alive(true); }
+  /// Non-blocking liveness check. Any pending OpenSSL plaintext/record data or
+  /// readable raw socket byte is treated as unexpected: a reusable idle
+  /// connection must not have residual response bytes (or an unprocessed TLS
+  /// record) that could be mistaken for the next response.
+  [[nodiscard]] bool peer_alive() const noexcept {
+    return is_open() && session_ != nullptr && !session_->has_pending_input() && underlying_.peer_alive(false);
+  }
 
   /// Drives the TLS handshake (client or server) within timeout. When
   /// verify_peer is true, verifies the peer certificate after completion.

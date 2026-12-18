@@ -155,7 +155,7 @@ std::string remove_dot_segments(std::string_view input) {
     } else if (input == "/.") {
       input = "/";
     } else if (input.starts_with("/../")) {
-      input.remove_prefix(4);
+      input.remove_prefix(3);
       const auto slash = output.rfind('/');
       if (slash == std::string::npos) {
         output.clear();
@@ -199,7 +199,9 @@ std::optional<http::Url> resolve_location(const http::Url& current, std::string_
   if (hash != std::string_view::npos) {
     location = location.substr(0, hash);
   }
-  if (location.starts_with("http://") || location.starts_with("https://")) {
+  const auto scheme_sep = location.find("://");
+  const auto first_slash = location.find('/');
+  if (scheme_sep != std::string_view::npos && (first_slash == std::string_view::npos || scheme_sep < first_slash)) {
     auto parsed = http::parse_url(location, resource);
     if (parsed.has_value()) {
       return *parsed;
@@ -352,17 +354,13 @@ int run_fetch(int argc, char** argv) {
   std::vector<std::string> url_texts = result["url"].as<std::vector<std::string>>();
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [&]() -> int {
     http::ClientOptions client_options;
-    client_options.request_timeout = fetch_options.timeout;
-    client_options.connect_timeout = fetch_options.timeout;
     client_options.compression = fetch_options.compressed();
     client_options.user_agent = fetch_options.user_agent;
     client_options.ca_file = fetch_options.ca_file;
     client_options.verify_peer = fetch_options.verify_peer();
-    auto client = http::Client::create(client_options);
-    if (!client.has_value()) {
-      fmt::print(stderr, "kwi fetch: {}\n", describe_error(client.error()));
-      return 1;
-    }
+    client_options.request_timeout = fetch_options.timeout;
+    client_options.connect_timeout = fetch_options.timeout;
+    client_options.total_request_timeout = fetch_options.timeout;
     bool failed = false;
     for (const auto& text : url_texts) {
       auto parsed = http::parse_url(text);
@@ -373,19 +371,47 @@ int run_fetch(int argc, char** argv) {
       }
       const http::Url initial_origin = *parsed;
       http::Url current = std::move(*parsed);
+      std::optional<http::Method> redirect_method = fetch_options.method;
+      bool redirect_has_body = fetch_options.has_body();
+      bool redirect_from_stdin = fetch_options.data_from_stdin();
+      const bool has_deadline = fetch_options.timeout.count() > 0;
+      const auto chain_deadline = has_deadline ? std::chrono::steady_clock::now() + fetch_options.timeout
+                                               : std::chrono::steady_clock::time_point{};
       std::uint32_t redirect_count = 0;
       for (;;) {
+        std::chrono::milliseconds remaining_timeout = fetch_options.timeout;
+        if (has_deadline) {
+          remaining_timeout =
+              std::chrono::duration_cast<std::chrono::milliseconds>(chain_deadline - std::chrono::steady_clock::now());
+          if (remaining_timeout.count() <= 0) {
+            failed = true;
+            if (!fetch_options.silent()) {
+              fmt::print(stderr, "kwi: request failed: timed out\n");
+            }
+            break;
+          }
+        }
+        http::ClientOptions attempt_options = client_options;
+        attempt_options.request_timeout = remaining_timeout;
+        attempt_options.connect_timeout = remaining_timeout;
+        attempt_options.total_request_timeout = remaining_timeout;
+        auto client = http::Client::create(attempt_options);
+        if (!client.has_value()) {
+          fmt::print(stderr, "kwi fetch: {}\n", describe_error(client.error()));
+          failed = true;
+          break;
+        }
         http::ClientRequestBuilder request;
         if (fetch_options.head()) {
           request.method = http::Method::Head;
-        } else if (fetch_options.method.has_value()) {
-          request.method = *fetch_options.method;
+        } else if (redirect_method.has_value()) {
+          request.method = *redirect_method;
         } else {
-          request.method = fetch_options.has_body() ? http::Method::Post : http::Method::Get;
+          request.method = redirect_has_body ? http::Method::Post : http::Method::Get;
         }
         request.version = http::Version::Http11;
         request.url = current;
-        if (fetch_options.data_from_stdin()) {
+        if (redirect_from_stdin) {
           auto source = dojio::BoxPtr<StdinBodySource>::make();
           request.body.emplace<dojio::BoxPtr<http::BodySource>>(std::move(source));
         } else {
@@ -393,7 +419,7 @@ int run_fetch(int argc, char** argv) {
         }
         request.headers.set(http::header_names::user_agent, fetch_options.user_agent);
         request.headers.set(http::header_names::accept, "*/*");
-        if (fetch_options.has_body()) {
+        if (redirect_has_body) {
           request.headers.set(http::header_names::content_type, "application/x-www-form-urlencoded");
         }
         const bool same_origin_as_initial = same_origin(current, initial_origin);
@@ -421,11 +447,25 @@ int run_fetch(int argc, char** argv) {
           break;
         }
         const std::uint16_t status = http::value(response->status);
-        if (fetch_options.location() && redirect_count < fetch_options.max_redirs && status >= 300 && status < 400) {
+        const bool is_redirect_status =
+            status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+        if (fetch_options.location() && redirect_count < fetch_options.max_redirs && is_redirect_status) {
           const auto location = response->header(http::header_names::location);
           if (location.has_value()) {
-            if (auto target = resolve_location(current, *location, std::pmr::get_default_resource());
-                target.has_value()) {
+            const bool drop_body =
+                status == 303 || ((status == 301 || status == 302) && request.method == http::Method::Post);
+            // A stdin body cannot be replayed; only follow when this redirect drops the body.
+            if (!drop_body && redirect_from_stdin) {
+              if (!fetch_options.silent()) {
+                fmt::print(stderr, "kwi: cannot replay stdin body across redirect\n");
+              }
+            } else if (auto target = resolve_location(current, *location, std::pmr::get_default_resource());
+                       target.has_value()) {
+              if (drop_body && request.method != http::Method::Head) {
+                redirect_method = http::Method::Get;
+                redirect_has_body = false;
+                redirect_from_stdin = false;
+              }
               redirect_count += 1;
               if (fetch_options.verbose()) {
                 fmt::print(stderr, "* redirect -> {}{}\n", target->host, target->target);

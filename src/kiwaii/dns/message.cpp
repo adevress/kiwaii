@@ -186,7 +186,7 @@ std::optional<RecordType> parse_record_type(std::string_view token) {
     std::string_view name;
     RecordType type;
   };
-  static constexpr std::array<Entry, 10> k_types = {{
+  static constexpr std::array<Entry, 11> k_types = {{
       {"A", RecordType::A},
       {"NS", RecordType::Ns},
       {"CNAME", RecordType::Cname},
@@ -196,6 +196,7 @@ std::optional<RecordType> parse_record_type(std::string_view token) {
       {"TXT", RecordType::Txt},
       {"AAAA", RecordType::Aaaa},
       {"SRV", RecordType::Srv},
+      {"OPT", RecordType::Opt},
       {"ANY", RecordType::Any},
   }};
   for (const auto& entry : k_types) {

@@ -167,6 +167,7 @@ void run_client(const Options& options, std::uint16_t port, std::uint64_t reques
     client_options.resource = &client_arena;
     client_options.request_timeout = std::chrono::milliseconds{0};
     client_options.connect_timeout = std::chrono::milliseconds{0};
+    client_options.total_request_timeout = std::chrono::milliseconds{0};
     client_options.compression = false;
     client_options.user_agent = "kiwaii-demo";
     client_options.max_idle_connections = 1;

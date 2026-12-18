@@ -588,18 +588,19 @@ struct Client::Impl {
     if (auto ipv6 = dojio::Ipv6Endpoint::parse(url.host, url.port); ipv6.has_value()) {
       return std::vector<dojio::IpEndpoint>{*ipv6};
     }
-    {
-      auto guard = resolver_mutex.lock();
-      if (!guard.has_value()) {
-        return tl::unexpected(guard.error());
+    // Resolver and its cache/DNS PRNG are single-fiber state: keep the mutex
+    // held across the suspending lookup_host() call so concurrent client fibers
+    // are serialized around it.
+    auto guard = resolver_mutex.lock();
+    if (!guard.has_value()) {
+      return tl::unexpected(guard.error());
+    }
+    if (!resolver.has_value()) {
+      auto created = dns::Resolver::create(options.resolver);
+      if (!created.has_value()) {
+        return tl::unexpected(created.error());
       }
-      if (!resolver.has_value()) {
-        auto created = dns::Resolver::create(options.resolver);
-        if (!created.has_value()) {
-          return tl::unexpected(created.error());
-        }
-        resolver.emplace(std::move(*created));
-      }
+      resolver.emplace(std::move(*created));
     }
     return resolver->lookup_host(url.host, url.port);
   }

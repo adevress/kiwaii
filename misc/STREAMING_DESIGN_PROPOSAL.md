@@ -554,7 +554,7 @@ This avoids the common upload deadlock without requiring an extra fiber or a bac
 - `max_decompressed_request_body_size` and `max_decompressed_body_size` bound cumulative decoded output.
 - A declared Content-Length above `max_body_size` is still rejected at the head. Applications streaming arbitrarily large bodies must configure the limit appropriately, including zero for unlimited.
 - Server body-read progress windows count bytes consumed from the wire. Time spent by the handler processing an already-returned chunk must not be mistaken for a stalled peer; the deadline is active while the reader is waiting for input.
-- `write_timeout` and `request_timeout` retain their current per-socket-operation meaning.
+- `write_timeout` retains its per-socket-operation meaning. `request_timeout` bounds each socket operation and the whole response reception; `total_request_timeout` bounds a complete public client operation (including redirects when the caller uses one deadline).
 - `read_buffer_size`, `stream_chunk_size`, and `max_output_buffer_size` bound transient buffering.
 
 ### Content coding
@@ -577,7 +577,7 @@ Its output storage is bounded and reused. It verifies the end of the compressed 
 - Client response decompression occurs when `ClientOptions::compression` is enabled.
 - Both the encoded and decoded cumulative limits are enforced.
 - Streaming response/request heads retain their received wire headers. Therefore `Content-Encoding` and `Content-Length` continue to describe the wire representation; `BodyReader::decoded_bytes_read()` describes what the application received. A decoded body has no reliable decoded Content-Length in advance.
-- Unsupported content codings produce the existing server 415 behavior or a client `EBADMSG` error.
+- Unsupported content codings produce the existing server 415 behavior; the current buffered client leaves an unrecognized `Content-Encoding` undecoded, while this streaming design proposes returning `EBADMSG` for unsupported client codings.
 
 Automatic **outgoing** response compression remains limited to buffered memory responses. This matches the current file/`BodySource` behavior and avoids silently buffering a stream. A streaming handler that sets `Content-Encoding` is responsible for supplying encoded bytes. Incremental outgoing compression can be added later as an explicit `BodyWriterOptions` feature.
 

@@ -81,6 +81,9 @@ tl::expected<void, std::string> load_pem_chain_from_memory(SSL_CTX* ctx, std::st
   if (cert_pem.empty()) {
     return tl::unexpected(std::string{"empty certificate PEM"});
   }
+  if (cert_pem.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    return tl::unexpected(std::string{"certificate PEM exceeds OpenSSL BIO size limit"});
+  }
   BIO* bio = BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size())); // C API boundary
   if (bio == nullptr) {
     return tl::unexpected(std::string{"BIO_new_mem_buf failed: "} + drain_error_queue());
@@ -120,6 +123,9 @@ tl::expected<void, std::string> load_pem_chain_from_memory(SSL_CTX* ctx, std::st
 tl::expected<void, std::string> load_private_key_from_memory(SSL_CTX* ctx, std::string_view key_pem) {
   if (key_pem.empty()) {
     return tl::unexpected(std::string{"empty private key PEM"});
+  }
+  if (key_pem.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    return tl::unexpected(std::string{"private key PEM exceeds OpenSSL BIO size limit"});
   }
   BIO* bio = BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size())); // C API boundary
   if (bio == nullptr) {
@@ -396,6 +402,13 @@ bool Session::verify_ok() const {
     return false;
   }
   return SSL_get_verify_result(impl_->ssl) == X509_V_OK; // C API boundary
+}
+
+bool Session::has_pending_input() const {
+  if (impl_ == nullptr || impl_->ssl == nullptr) {
+    return false;
+  }
+  return SSL_pending(impl_->ssl) > 0 || SSL_has_pending(impl_->ssl) > 0; // C API boundary
 }
 
 Session::Status Session::read(std::span<std::byte> out, std::uint64_t& n) {

@@ -93,6 +93,16 @@ TEST_CASE("fs: open_beneath refuses symbolic links at any path component") {
     REQUIRE(std::holds_alternative<dojio::IoError>(missing.error()));
     CHECK(std::get<dojio::IoError>(missing.error()).value == -ENOENT);
 
+    auto traversal = fs::open_beneath(root, "..");
+    REQUIRE_FALSE(traversal.has_value());
+    REQUIRE(std::holds_alternative<dojio::IoError>(traversal.error()));
+    CHECK(std::get<dojio::IoError>(traversal.error()).value == -EINVAL);
+
+    auto nested_traversal = fs::open_beneath(root, "dir/../outside/secret.txt");
+    REQUIRE_FALSE(nested_traversal.has_value());
+    REQUIRE(std::holds_alternative<dojio::IoError>(nested_traversal.error()));
+    CHECK(std::get<dojio::IoError>(nested_traversal.error()).value == -EINVAL);
+
     static_cast<void>(dojio::effio::close(root));
   });
   REQUIRE(run.has_value());
