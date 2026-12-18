@@ -503,11 +503,10 @@ struct RunningTlsServer {
   }
 };
 
-/// Performs a raw OpenSSL client handshake with a specific max/min TLS version
-/// and optional client certificate/key, returning {handshake_ok, protocol_version}.
+/// Performs a raw OpenSSL client handshake with a specific max/min TLS version,
+/// returning {handshake_ok, protocol_version}.
 std::pair<bool, std::string> openssl_probe(std::uint16_t port, int min_proto, int max_proto,
-                                           const std::string& ca_file = {}, const std::string& client_cert_file = {},
-                                           const std::string& client_key_file = {}) {
+                                           const std::string& ca_file = {}) {
   SSL_CTX* ctx = SSL_CTX_new(TLS_client_method()); // C API boundary
   if (ctx == nullptr) {
     return {false, {}};
@@ -519,10 +518,6 @@ std::pair<bool, std::string> openssl_probe(std::uint16_t port, int min_proto, in
     SSL_CTX_load_verify_locations(ctx, ca_file.c_str(), nullptr);
   } else {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
-  }
-  if (!client_cert_file.empty() && !client_key_file.empty()) {
-    SSL_CTX_use_certificate_chain_file(ctx, client_cert_file.c_str());
-    SSL_CTX_use_PrivateKey_file(ctx, client_key_file.c_str(), SSL_FILETYPE_PEM);
   }
   kiwaii::test::RawConn conn{port};
   if (!conn.ok()) {
@@ -550,8 +545,7 @@ std::pair<bool, std::string> openssl_probe(std::uint16_t port, int min_proto, in
     if (ver != nullptr) {
       version = ver;
     }
-    // Send a minimal request so post-handshake TLS 1.3 alerts (e.g. mTLS cert failure)
-    // are observed on read.
+    // Send a minimal request so post-handshake TLS 1.3 alerts are observed on read.
     static constexpr std::string_view req = "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     int written = 0;
     for (;;) {
@@ -699,14 +693,6 @@ TEST_CASE("tls server context: certificate and configuration validation") {
     REQUIRE(ok.has_value());
     CHECK((*ok)->is_server());
     CHECK_FALSE((*ok)->verify_peer());
-  }
-
-  SUBCASE("require_client_cert without client_ca_file fails") {
-    tls::ServerConfig cfg;
-    cfg.cert_pem = bundle_a->chain_pem;
-    cfg.key_pem = bundle_a->leaf_key_pem;
-    cfg.require_client_cert = true;
-    CHECK_FALSE(tls::Context::create_server(cfg).has_value());
   }
 
   SUBCASE("invalid protocol version range fails") {
@@ -1015,58 +1001,6 @@ TEST_CASE("https server: expired certificate is rejected by client") {
   });
   REQUIRE(res.has_value());
   CHECK_FALSE(res->has_value());
-  server.stop();
-}
-
-TEST_CASE("https server: mutual TLS (mTLS) requires valid client certificate") {
-  const auto server_bundle = CaBundle::generate("localhost", "DNS:localhost,IP:127.0.0.1");
-  const auto client_bundle = CaBundle::generate("trusted-client", "DNS:trusted-client");
-  const auto untrusted_client = CaBundle::generate("rogue-client", "DNS:rogue-client");
-  REQUIRE(server_bundle.has_value());
-  REQUIRE(client_bundle.has_value());
-  REQUIRE(untrusted_client.has_value());
-
-  TestCert dir;
-  const std::string server_ca = dir.directory + "/mtls_srv_ca.pem";
-  const std::string client_ca = dir.directory + "/mtls_cli_ca.pem";
-  const std::string client_cert = dir.directory + "/mtls_cli.pem";
-  const std::string client_key = dir.directory + "/mtls_cli.key";
-  const std::string rogue_cert = dir.directory + "/mtls_rogue.pem";
-  const std::string rogue_key = dir.directory + "/mtls_rogue.key";
-  REQUIRE(write_file_bytes(server_ca, server_bundle->ca_pem));
-  REQUIRE(write_file_bytes(client_ca, client_bundle->ca_pem));
-  REQUIRE(write_file_bytes(client_cert, client_bundle->chain_pem));
-  REQUIRE(write_file_bytes(client_key, client_bundle->leaf_key_pem));
-  REQUIRE(write_file_bytes(rogue_cert, untrusted_client->chain_pem));
-  REQUIRE(write_file_bytes(rogue_key, untrusted_client->leaf_key_pem));
-
-  http::TlsServerOptions opts;
-  opts.cert_pem = server_bundle->chain_pem;
-  opts.key_pem = server_bundle->leaf_key_pem;
-  opts.client_ca_file = client_ca;
-  opts.require_client_cert = true;
-
-  RunningTlsServer server;
-  REQUIRE(server.start([](const http::Request&) { return kiwaii::test::text_response(http::Status::Ok, "mtls-ok"); },
-                       opts));
-
-  // Without a client cert: rejected.
-  const auto [no_cert_ok, no_cert_ver] = openssl_probe(server.port, TLS1_3_VERSION, TLS1_3_VERSION, server_ca);
-  CHECK_FALSE(no_cert_ok);
-  static_cast<void>(no_cert_ver);
-
-  // With an untrusted client cert: rejected.
-  const auto [rogue_ok, rogue_ver] =
-      openssl_probe(server.port, TLS1_3_VERSION, TLS1_3_VERSION, server_ca, rogue_cert, rogue_key);
-  CHECK_FALSE(rogue_ok);
-  static_cast<void>(rogue_ver);
-
-  // With a trusted client cert: accepted.
-  const auto [trusted_ok, trusted_ver] =
-      openssl_probe(server.port, TLS1_3_VERSION, TLS1_3_VERSION, server_ca, client_cert, client_key);
-  CHECK(trusted_ok);
-  CHECK(trusted_ver == "TLSv1.3");
-
   server.stop();
 }
 

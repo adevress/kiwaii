@@ -42,16 +42,12 @@ struct ServerConfig {
   std::string cert_pem;
   /// In-memory PEM private key, used when key_file is empty.
   std::string key_pem;
-  /// Optional PEM CA file used to verify client certificates (mTLS).
-  std::string client_ca_file;
   /// Optional OpenSSL TLS 1.3 cipher suites list (e.g. "TLS_AES_256_GCM_SHA384").
   std::string cipher_suites;
   /// Minimum TLS protocol version accepted by the server (default: TLS 1.3).
   ProtocolVersion min_version = ProtocolVersion::Tls1_3;
   /// Maximum TLS protocol version accepted by the server (default: TLS 1.3).
   ProtocolVersion max_version = ProtocolVersion::Tls1_3;
-  /// When true, require and verify a client certificate against client_ca_file.
-  bool require_client_cert = false;
 };
 
 /// Shared TLS context (client or server): trust store / certificate chain and

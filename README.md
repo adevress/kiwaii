@@ -127,8 +127,7 @@ tls_opts.key_file = "/path/to/privkey.pem";
 auto server = kiwaii::http::HttpServer::listen_tls(dojio::Ipv4Endpoint::loopback(8443), std::move(tls_opts));
 ```
 
-Certificates can also be provided in memory (`cert_pem` / `key_pem`), and mutual
-TLS (mTLS) is supported via `client_ca_file` + `require_client_cert = true`.
+Certificates can also be provided in memory (`cert_pem` / `key_pem`).
 
 ### JSON-RPC 2.0 (optional)
 

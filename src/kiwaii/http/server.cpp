@@ -689,11 +689,9 @@ dojio::Result<HttpServer> HttpServer::listen_tls(dojio::IpEndpoint endpoint, Tls
   tls_config.key_file = options.key_file;
   tls_config.cert_pem = options.cert_pem;
   tls_config.key_pem = options.key_pem;
-  tls_config.client_ca_file = options.client_ca_file;
   tls_config.cipher_suites = options.cipher_suites;
   tls_config.min_version = options.min_version;
   tls_config.max_version = options.max_version;
-  tls_config.require_client_cert = options.require_client_cert;
 
   auto ctx = tls::Context::create_server(tls_config);
   if (!ctx.has_value()) {

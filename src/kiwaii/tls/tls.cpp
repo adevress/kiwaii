@@ -265,10 +265,6 @@ tl::expected<dojio::SharedValue<Context>, std::string> Context::create_server(co
   if (static_cast<std::uint8_t>(config.min_version) > static_cast<std::uint8_t>(config.max_version)) {
     return tl::unexpected(std::string{"server TLS min_version must not exceed max_version"});
   }
-  if (config.require_client_cert && config.client_ca_file.empty()) {
-    return tl::unexpected(std::string{"require_client_cert requires client_ca_file"});
-  }
-
   ERR_clear_error(); // C API boundary
   auto impl = std::make_unique<Impl>();
   impl->ctx = SSL_CTX_new(TLS_server_method()); // C API boundary
@@ -276,7 +272,7 @@ tl::expected<dojio::SharedValue<Context>, std::string> Context::create_server(co
     return tl::unexpected(std::string{"SSL_CTX_new failed: "} + drain_error_queue());
   }
   impl->flags.set(Impl::k_is_server, true);
-  impl->flags.set(Impl::k_verify_peer, config.require_client_cert);
+  impl->flags.set(Impl::k_verify_peer, false);
 
   const int min_proto = to_openssl_version(config.min_version);
   const int max_proto = to_openssl_version(config.max_version);
@@ -319,16 +315,7 @@ tl::expected<dojio::SharedValue<Context>, std::string> Context::create_server(co
     return tl::unexpected(std::string{"private key does not match certificate: "} + drain_error_queue());
   }
 
-  if (!config.client_ca_file.empty()) {
-    if (SSL_CTX_load_verify_locations(impl->ctx, config.client_ca_file.c_str(), nullptr) != 1) { // C API boundary
-      return tl::unexpected(std::string{"failed to load client CA file '"} + config.client_ca_file +
-                            "': " + drain_error_queue());
-    }
-    const int mode = config.require_client_cert ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) : SSL_VERIFY_PEER;
-    SSL_CTX_set_verify(impl->ctx, mode, nullptr); // C API boundary
-  } else {
-    SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_NONE, nullptr); // C API boundary
-  }
+  SSL_CTX_set_verify(impl->ctx, SSL_VERIFY_NONE, nullptr); // C API boundary
 
   return dojio::SharedValue<Context>::make_with_allocator(std::pmr::new_delete_resource(), std::move(impl));
 }
