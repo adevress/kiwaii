@@ -1,5 +1,16 @@
 cmake_minimum_required(VERSION 3.22)
-project(kiwaii VERSION 0.1.0 LANGUAGES CXX)
+
+# the project version is read from the VERSION file so the CMake build, the
+# generated pkg-config file and the nix derivation share a single source of
+# truth. project() requires a numeric x.y.z version, anything else is an error.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" KIWAII_VERSION LIMIT_COUNT 1)
+string(STRIP "${KIWAII_VERSION}" KIWAII_VERSION)
+if(NOT KIWAII_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+message(FATAL_ERROR
+    "VERSION must contain a single numeric version (x.y.z), got '${KIWAII_VERSION}'")
+endif()
+
+project(kiwaii VERSION ${KIWAII_VERSION} LANGUAGES CXX)
 
 include(CTest)
 include(FetchContent)

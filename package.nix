@@ -52,7 +52,9 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "kiwaii" + lib.optionalString (sanitizer != null) "-${sanitizer}";
-  version = "0.1.0";
+  # same single source of truth as the CMake build: the VERSION file at the
+  # root of the source tree (kept by the cleanSourceWith filter below)
+  version = lib.removeSuffix "\n" (lib.fileContents ./VERSION);
 
   # keep .git, build/, buildA/, build-agent/, result*, ... out of the store
   src = lib.cleanSourceWith {

@@ -1,3 +1,9 @@
+// Copyright (c) 2026, Adrien Devresse and the Kiwaii authors
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 // kiwaii JSON-RPC 2.0 hello world demo: 10,000 requests across two threads.
 //
 // Thread 1 runs a dojio::effio scheduler with an HttpServer + Router that

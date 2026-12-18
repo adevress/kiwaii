@@ -8,6 +8,10 @@
 [![asan](https://img.shields.io/github/check-runs/adevress/kiwaii/master?nameFilter=address%20sanitizer%20build%20%2B%20tests&label=asan)](https://github.com/adevress/kiwaii/actions/workflows/ci.yml)
 [![ubsan](https://img.shields.io/github/check-runs/adevress/kiwaii/master?nameFilter=undefined%20sanitizer%20build%20%2B%20tests&label=ubsan)](https://github.com/adevress/kiwaii/actions/workflows/ci.yml)
 
+<p align="center">
+  <img src="misc/kiwai-logo.png" alt="Kiwaii logo" width="128" />
+</p>
+
 ## Summary
 
 `Kiwaii` is a direct-style asynchronous Web toolkit for C++, built entirely on
@@ -357,3 +361,9 @@ Formatting is enforced by CI with clang-format 18 from the pinned nixpkgs:
 task nix-format
 task nix-check-format
 ```
+
+## License
+
+Kiwaii is licensed under the [Mozilla Public License 2.0](LICENSE). Every
+source and header file carries the MPL 2.0 notice; see `LICENSE` for the full
+license text.
