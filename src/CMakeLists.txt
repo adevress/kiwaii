@@ -65,6 +65,7 @@ set(KIWAII_LIB_SOURCES
     "kiwaii/http/server.cpp"
     "kiwaii/http/client.cpp"
     "kiwaii/http/router.cpp"
+    "kiwaii/http/file_server.cpp"
     "kiwaii/fs.cpp"
     "kiwaii/json_escape.cpp"
     "kiwaii/tls/tls.cpp"
@@ -77,7 +78,7 @@ set(KIWAII_LIB_SOURCES
 set(KIWAII_LIB_PRIVATE_LIBS "")
 if(KIWAII_ENABLE_JSON_RPC)
     list(APPEND KIWAII_LIB_SOURCES "kiwaii/jsonrpc/jsonrpc.cpp")
-    list(APPEND KIWAII_LIB_PRIVATE_LIBS ${KIWAII_SIMDJSON_TARGET})
+    list(APPEND KIWAII_LIB_PRIVATE_LIBS ${KIWAII_NLOHMANN_JSON_TARGET})
 endif()
 
 # kiwaii static library: asynchronous HTTP/1.1 server and client, plus an
@@ -105,6 +106,7 @@ set(KIWAII_TEST_SOURCES
     "tests/test_multipart.cpp"
     "tests/test_server.cpp"
     "tests/test_client.cpp"
+    "tests/test_dispatcher.cpp"
     "tests/test_operations.cpp"
     "tests/test_tls.cpp"
     "tests/test_dns_name.cpp"

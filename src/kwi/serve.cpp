@@ -5,16 +5,17 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // kwi serve: direct-style asynchronous HTTP/1.1 file server subcommand.
+//
+// The file serving itself lives in kiwaii::http::FileServerDispatcher: this
+// subcommand only creates it, mounts it on a Router at "/" and serves the
+// router, so the CLI and library share exactly one file-serving code path.
 
 #include "kwi.hpp"
 
-#include <fcntl.h>
 #include <signal.h>
-#include <sys/stat.h>
 
 #include <atomic>
 #include <bitset>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -38,7 +39,6 @@ namespace kwi {
 namespace {
 
 namespace http = kiwaii::http;
-namespace fs = kiwaii::fs;
 
 struct ServeOptions {
   std::uint16_t port = 8080;
@@ -59,94 +59,26 @@ struct ServeOptions {
 std::atomic<bool> g_stop_requested{false};
 void handle_sigint(int) { g_stop_requested.store(true); }
 
-http::Status status_for_open_error(const dojio::ErrorCode& error) {
-  if (std::holds_alternative<dojio::IoError>(error)) {
-    switch (std::get<dojio::IoError>(error).value) {
-    case -ENOENT:
-    case -ENOTDIR:
-      return http::Status::NotFound;
-    case -EACCES:
-    case -EPERM:
-    case -ELOOP:
-      return http::Status::Forbidden;
-    case -ENAMETOOLONG:
-      return http::Status::UriTooLong;
-    case -EMFILE:
-    case -ENFILE:
-      return http::Status::ServiceUnavailable;
-    default:
-      return http::Status::InternalServerError;
-    }
-  }
-  return http::Status::InternalServerError;
-}
-
-http::ServerResponseBuilder serve_request(const ServeOptions& options, const http::Request& request,
-                                          dojio::FileDescriptor root) {
-  if (request.method != http::Method::Get && request.method != http::Method::Head) {
-    http::ServerResponseBuilder response =
-        http::ServerResponseBuilder::text(http::Status::MethodNotAllowed, "method not allowed\n");
-    response.headers.set(http::header_names::allow, "GET, HEAD");
-    return response;
-  }
-  const auto relative = fs::safe_relative_path(request.path());
-  if (!relative.has_value()) {
-    return http::ServerResponseBuilder::text(http::Status::Forbidden, "forbidden\n");
-  }
-  const std::string path = relative->empty() ? "." : *relative;
-  auto opened = fs::open_beneath(root, *relative);
-  if (!opened.has_value()) {
-    return http::ServerResponseBuilder::text(status_for_open_error(opened.error()), "not found\n");
-  }
-  dojio::FileDescriptor fd = *opened;
-  auto info = dojio::effio::fstat(fd);
-  if (!info.has_value()) {
-    static_cast<void>(dojio::effio::close(fd));
-    return http::ServerResponseBuilder::text(http::Status::InternalServerError, "stat error\n");
-  }
-  if (S_ISDIR(info->st_mode)) {
-    static_cast<void>(dojio::effio::close(fd));
-    const std::string index_path = relative->empty() ? "index.html" : *relative + "/index.html";
-    auto index = fs::open_beneath(root, index_path);
-    if (!index.has_value()) {
-      return http::ServerResponseBuilder::text(http::Status::NotFound, "not found\n");
-    }
-    fd = *index;
-    info = dojio::effio::fstat(fd);
-    if (!info.has_value() || !S_ISREG(info->st_mode)) {
-      static_cast<void>(dojio::effio::close(fd));
-      return http::ServerResponseBuilder::text(http::Status::NotFound, "not found\n");
-    }
-  } else if (!S_ISREG(info->st_mode)) {
-    static_cast<void>(dojio::effio::close(fd));
-    return http::ServerResponseBuilder::text(http::Status::Forbidden, "forbidden\n");
-  }
-  if (options.verbose()) {
-    fmt::print(stderr, "{} {} -> {}\n", http::to_string(request.method), request.target, path);
-  }
-  const std::uint64_t size = static_cast<std::uint64_t>(info->st_size);
-  http::ServerResponseBuilder response;
-  response.headers.set(http::header_names::content_type, http::mime_type(fd));
-  response.body.emplace<http::ServerResponseBuilder::FileBody>(http::ServerResponseBuilder::FileBody{fd, 0, size});
-  response.headers.set(http::header_names::x_content_type_options, "nosniff");
-  return response;
-}
-
 void serve_thread(const ServeOptions& options, dojio::IpEndpoint endpoint, std::atomic<bool>& started,
                   std::atomic<std::uint16_t>& bound_port) {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&]() {
-    auto root_opened = dojio::effio::open(options.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (!root_opened.has_value()) {
+    auto files = http::FileServerDispatcher::create(options.directory, "/");
+    if (!files.has_value()) {
+      fmt::print(stderr, "kwi serve: cannot open directory '{}'\n", options.directory);
       started.store(true);
       return;
     }
-    const dojio::FileDescriptor root = root_opened->fd;
+    http::Router router;
+    if (!router.mount(std::move(*files))) {
+      fmt::print(stderr, "kwi serve: cannot mount the file server dispatcher\n");
+      started.store(true);
+      return;
+    }
     http::ServerOptions server_options;
     server_options.set_reuse_port(options.reuse_port());
     auto server = http::HttpServer::listen(endpoint, std::move(server_options));
     if (!server.has_value()) {
       started.store(true);
-      static_cast<void>(dojio::effio::close(root));
       return;
     }
     bound_port.store(server->port());
@@ -161,12 +93,15 @@ void serve_thread(const ServeOptions& options, dojio::IpEndpoint endpoint, std::
         }
         server->stop();
       });
-      auto served = server->serve(
-          [&options, root](const http::Request& request) { return serve_request(options, request, root); });
+      auto served = server->serve([&router, &options](const http::Request& request) {
+        if (options.verbose()) {
+          fmt::print(stderr, "{} {}\n", http::to_string(request.method), request.target);
+        }
+        return router.dispatch(request);
+      });
       sw.cancel();
       static_cast<void>(served);
     });
-    static_cast<void>(dojio::effio::close(root));
   });
   if (!run.has_value()) {
     started.store(true);

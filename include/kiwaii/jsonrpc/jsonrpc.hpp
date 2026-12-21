@@ -6,15 +6,21 @@
 
 #pragma once
 
-/// Direct-style asynchronous JSON-RPC 2.0 client and server built on
-/// kiwaii::http and dojio::effio.
+/// Direct-style asynchronous JSON-RPC 2.0 client and server dispatcher built
+/// on kiwaii::http and dojio::effio.
 ///
 /// Server:
-///   - Parses incoming JSON-RPC 2.0 requests (single or batch) with simdjson.
-///   - Implements the same callable signature as an HTTP request handler
-///     (ServerResponseBuilder operator()(const http::Request&) const) so it can
-///     be served directly by HttpServer::serve() or mounted on a Router alongside
-///     ordinary HTTP routes (via rpc.mount(router, "/rpc") or router.post(...)).
+///   - JSONRpc2Dispatcher is NOT a standalone server: it implements the
+///     kiwaii::http::ServerDispatcher concept, so any ordinary kiwaii HTTP
+///     server becomes a JSON-RPC 2.0 server by mounting it on its Router
+///     under the prefix the dispatcher carries:
+///
+///       kiwaii::jsonrpc::JSONRpc2Dispatcher rpc{"/rpc"};
+///       rpc.register_method("echo", [](const RpcRequest& req) { return req.params_json; });
+///       router.mount(std::move(rpc));
+///
+///   - Parses incoming JSON-RPC 2.0 requests (single or batch) with
+///     nlohmann::json and serializes responses with it as well.
 ///   - Method handlers are plain direct-style callables that may suspend on
 ///     dojio::effio I/O before returning a JSON result string or an RpcError.
 ///
@@ -41,7 +47,6 @@
 
 #include <kiwaii/http/client.hpp>
 #include <kiwaii/http/message.hpp>
-#include <kiwaii/http/router.hpp>
 #include <kiwaii/http/url.hpp>
 #include <kiwaii/json_escape.hpp>
 
@@ -113,16 +118,16 @@ using ::kiwaii::quote_json;
 /// Serializes a RequestId as JSON ("null", integer, or quoted string).
 [[nodiscard]] std::string serialize_id(const RequestId& id);
 
-/// Extracts a top-level string field from a JSON object string (uses simdjson).
+/// Extracts a top-level string field from a JSON object string.
 [[nodiscard]] std::optional<std::string> extract_json_string(std::string_view json, std::string_view field);
 
-/// Extracts a top-level signed 64-bit integer field from a JSON object string (uses simdjson).
+/// Extracts a top-level signed 64-bit integer field from a JSON object string.
 [[nodiscard]] std::optional<std::int64_t> extract_json_int(std::string_view json, std::string_view field);
 
 /// Extracts a top-level field's raw minified JSON representation from a JSON object string.
 [[nodiscard]] std::optional<std::string> extract_json_raw(std::string_view json, std::string_view field);
 
-/// Returns true when json is syntactically valid JSON according to simdjson.
+/// Returns true when json is syntactically valid JSON.
 [[nodiscard]] bool is_valid_json(std::string_view json);
 
 namespace detail {
@@ -165,13 +170,14 @@ template <class Function>
 
 } // namespace detail
 
-/// Tunables for jsonrpc::Server.
+/// Tunables for JSONRpc2Dispatcher.
 struct ServerOptions {
   /// Maximum number of calls allowed in a single JSON-RPC batch array.
   std::uint32_t max_batch_size = 64;
-  /// Maximum JSON payload size accepted by handle_json / handle_http in bytes.
+  /// Maximum JSON payload size accepted by handle_json / handle in bytes.
   std::uint64_t max_payload_size = 4 * 1024 * 1024;
-  /// Upstream memory resource for handler type erasure.
+  /// Upstream memory resource for handler type erasure, response building and
+  /// the per-call serialization pools.
   std::pmr::memory_resource* resource = std::pmr::get_default_resource();
   /// When true, a request whose "id" member is present but JSON null is rejected
   /// with InvalidRequest. The MCP base protocol forbids null request ids, while
@@ -179,18 +185,23 @@ struct ServerOptions {
   bool reject_null_request_id = false;
 };
 
-/// Direct-style JSON-RPC 2.0 server backed by simdjson.
+/// JSON-RPC 2.0 server dispatcher: implements kiwaii::http::ServerDispatcher.
 ///
-/// Designed to co-live with kiwaii::http::HttpServer and kiwaii::http::Router:
-/// pass it directly to HttpServer::serve() or mount it at a path on a Router.
-class Server {
+/// Mount it on a Router (Router::mount) to turn any kiwaii HTTP server into a
+/// JSON-RPC 2.0 endpoint under the prefix given at construction. Register all
+/// methods before mounting: the dispatcher is moved into the router.
+///
+/// Only POST is served (serves()); the router answers 405 with Allow: POST for
+/// other methods on the prefix, and requests beneath the prefix (non-empty
+/// sub-path) are answered 404 by handle().
+class JSONRpc2Dispatcher {
 public:
-  explicit Server(ServerOptions options = {});
+  explicit JSONRpc2Dispatcher(std::string prefix, ServerOptions options = {});
 
-  Server(Server&&) noexcept = default;
-  Server& operator=(Server&&) noexcept = default;
-  Server(const Server&) = delete;
-  Server& operator=(const Server&) = delete;
+  JSONRpc2Dispatcher(JSONRpc2Dispatcher&&) noexcept = default;
+  JSONRpc2Dispatcher& operator=(JSONRpc2Dispatcher&&) noexcept = default;
+  JSONRpc2Dispatcher(const JSONRpc2Dispatcher&) = delete;
+  JSONRpc2Dispatcher& operator=(const JSONRpc2Dispatcher&) = delete;
 
   /// Registers a JSON-RPC method handler. Handler is invoked as
   /// handler(const RpcRequest&) and returns either a raw JSON result string or
@@ -209,31 +220,23 @@ public:
   /// Returns std::nullopt when the request consists solely of notifications.
   [[nodiscard]] std::optional<std::string> handle_json(std::string_view payload) const;
 
-  /// HTTP request handler adapter: validates POST + JSON content type and
-  /// dispatches the body as JSON-RPC 2.0. Returns 200 OK with application/json
-  /// for calls, 202 Accepted for notifications, 405 for non-POST, 415 for
-  /// unsupported Content-Type, and 413 when payload exceeds max_payload_size.
-  [[nodiscard]] http::ServerResponseBuilder handle_http(const http::Request& request) const;
-
-  /// Callable facade compatible with HttpServer::serve() and Router::post().
-  [[nodiscard]] http::ServerResponseBuilder operator()(const http::Request& request) const {
-    return handle_http(request);
-  }
-
-  /// Mounts this JSON-RPC server onto router at path (e.g. "/rpc" or "/mcp").
-  /// The Server instance must outlive router.
-  bool mount(http::Router& router, std::string_view path) const {
-    return router.post(path, [this](const http::Request& request) { return handle_http(request); });
-  }
-
-  /// Mounts this JSON-RPC server onto a RouteGroup at sub_path.
-  bool mount(http::RouteGroup& group, std::string_view sub_path) const {
-    return group.post(sub_path, [this](const http::Request& request) { return handle_http(request); });
-  }
+  /// Mount prefix of this dispatcher (ServerDispatcher concept).
+  [[nodiscard]] std::string_view prefix() const noexcept { return prefix_; }
+  /// JSON-RPC over HTTP answers POST only (ServerDispatcher concept).
+  [[nodiscard]] bool serves(http::Method method) const noexcept { return method == http::Method::Post; }
+  /// HTTP entry point of the mounted endpoint (ServerDispatcher concept):
+  /// validates POST + JSON content type and dispatches the body as JSON-RPC
+  /// 2.0. Answers 200 OK with application/json for calls, 202 Accepted for
+  /// notifications, 405 for non-POST, 415 for an unsupported Content-Type,
+  /// 413 when the payload exceeds max_payload_size, and 404 for a non-empty
+  /// sub-path. May suspend through the method handlers.
+  [[nodiscard]] dojio::Result<http::ServerResponseBuilder> handle(const http::Request& request,
+                                                                  std::string_view sub_path) const;
 
 private:
   void register_method_box(std::string_view name, dojio::BoxPtr<detail::MethodHandlerBase> handler);
 
+  std::string prefix_;
   ServerOptions options_;
   std::unordered_map<std::string, dojio::BoxPtr<detail::MethodHandlerBase>> methods_;
 };

@@ -6,126 +6,187 @@
 
 #include <kiwaii/jsonrpc/jsonrpc.hpp>
 
-#include <simdjson.h>
+#include <nlohmann/json.hpp>
 
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <memory_resource>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
-#include <fmt/format.h>
-
 namespace kiwaii::jsonrpc {
 
 namespace {
+
+/// nlohmann::json DOM type used by this translation unit: insertion-ordered
+/// object keys (ordered_map), so the wire format keeps the historical member
+/// order and minified extracts keep the document order.
+///
+/// Note on memory pooling: nlohmann's AllocatorType template parameter cannot
+/// be a std::pmr::polymorphic_allocator in practice - the DOM containers
+/// (std::vector / ordered_map over basic_json) require uses-allocator
+/// construction of basic_json on every copy, which nlohmann does not provide
+/// (the build fails with "construction with an allocator must be possible if
+/// uses_allocator is true"), and nlohmann default-constructs the allocator at
+/// each allocation site anyway, so no per-call resource could be injected
+/// through it. The DOM therefore uses the default allocator, and the per-call
+/// std::pmr::monotonic_buffer_resource of serialize_json() below pools the
+/// serialization output instead, which is where the response bytes are
+/// produced.
+using Json = nlohmann::ordered_json;
+
+/// ostringstream instantiated over the pmr allocator (libstdc++ ships no
+/// std::pmr::ostringstream alias). nlohmann's operator<< writes through its
+/// serializer directly into the stream buffer, so the serialized bytes are
+/// allocated from the stream's resource.
+using PmrOStream = std::basic_ostringstream<char, std::char_traits<char>, std::pmr::polymorphic_allocator<char>>;
 
 [[nodiscard]] dojio::ErrorCode make_io_error(std::int32_t error) noexcept {
   return dojio::ErrorCode{dojio::IoError{error}};
 }
 
-/// Returns the JSON member named key of obj, or nullopt when absent.
-[[nodiscard]] std::optional<simdjson::dom::element> find_member(const simdjson::dom::object& obj,
-                                                                std::string_view key) {
-  simdjson::dom::element elem;
-  if (obj.at_key(key).get(elem) != simdjson::SUCCESS) {
+/// Parses json without exceptions: a syntactically invalid (or empty) input
+/// yields a discarded value. Parses directly from the view, no input copy.
+[[nodiscard]] Json parse_json(std::string_view json) { return Json::parse(json, nullptr, false); }
+
+/// Serializes doc to a string allocated from resource. operator<< writes
+/// through nlohmann's serializer directly into the stream buffer, so the
+/// whole serialization is allocated from one call-local monotonic pool
+/// (upstream: resource) and released in a single shot; the result is copied
+/// out because the pool does not outlive the call.
+[[nodiscard]] std::pmr::string serialize_json(const Json& doc, std::pmr::memory_resource* resource) {
+  std::pmr::monotonic_buffer_resource pool{resource, 256};
+  PmrOStream out{std::ios_base::out, std::pmr::polymorphic_allocator<char>{&pool}};
+  out << doc;
+  const std::pmr::string pooled = std::move(out).str();
+  return std::pmr::string{pooled.data(), pooled.size(), resource};
+}
+
+/// Serializes doc to a plain std::string (copying out of the call-local pool).
+[[nodiscard]] std::string serialize_to_string(const Json& doc, std::pmr::memory_resource* resource) {
+  const std::pmr::string serialized = serialize_json(doc, resource);
+  return std::string{serialized.data(), serialized.size()};
+}
+
+[[nodiscard]] Json id_to_json(const RequestId& id) {
+  if (std::holds_alternative<std::monostate>(id)) {
+    return Json(nullptr);
+  }
+  if (const auto* number = std::get_if<std::int64_t>(&id)) {
+    return Json(*number);
+  }
+  return Json(std::get<std::string>(id));
+}
+
+/// Parses a JSON-RPC 2.0 id value. Returns nullopt if the type is invalid
+/// (boolean, array, object, float, or an integer outside int64).
+[[nodiscard]] std::optional<RequestId> id_from_json(const Json& value) {
+  if (value.is_null()) {
+    return RequestId{std::monostate{}};
+  }
+  if (value.is_number_unsigned()) {
+    const std::uint64_t raw = value.get<std::uint64_t>();
+    if (raw <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return RequestId{static_cast<std::int64_t>(raw)};
+    }
     return std::nullopt;
   }
-  return elem;
+  if (value.is_number_integer()) {
+    return RequestId{value.get<std::int64_t>()};
+  }
+  if (value.is_string()) {
+    const auto& text = value.get_ref<const Json::string_t&>();
+    return RequestId{std::string{text.data(), text.size()}};
+  }
+  return std::nullopt;
 }
 
-/// Extracts a top-level string member named key from obj, if present and a string.
-[[nodiscard]] std::optional<std::string_view> get_string_member(const simdjson::dom::object& obj,
-                                                                std::string_view key) {
-  const auto elem = find_member(obj, key);
-  if (!elem.has_value()) {
-    return std::nullopt;
+/// Reads an integer value as int64, rejecting floats and out-of-range
+/// unsigned values.
+[[nodiscard]] std::optional<std::int64_t> json_int_value(const Json& value) {
+  if (value.is_number_unsigned()) {
+    const std::uint64_t raw = value.get<std::uint64_t>();
+    if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return std::nullopt;
+    }
+    return static_cast<std::int64_t>(raw);
   }
-  std::string_view value;
-  if (elem->get_string().get(value) != simdjson::SUCCESS) {
-    return std::nullopt;
+  if (value.is_number_integer()) {
+    return value.get<std::int64_t>();
   }
-  return value;
+  return std::nullopt;
 }
 
-/// Extracts a top-level int64 member named key from obj, if present and an integer.
-[[nodiscard]] std::optional<std::int64_t> get_int_member(const simdjson::dom::object& obj, std::string_view key) {
-  const auto elem = find_member(obj, key);
-  if (!elem.has_value()) {
-    return std::nullopt;
+/// Finds the member named key of a JSON object; end() when absent or when obj
+/// is not an object.
+[[nodiscard]] Json::const_iterator find_member(const Json& obj, std::string_view key) {
+  if (!obj.is_object()) {
+    return obj.end();
   }
-  std::int64_t value = 0;
-  if (elem->get_int64().get(value) != simdjson::SUCCESS) {
-    return std::nullopt;
-  }
-  return value;
+  return obj.find(std::string{key});
 }
 
-/// Parses json as a JSON object and runs func on the DOM object while the
-/// parser is still alive. func returns an optional and is only called on a
-/// well-formed JSON object.
-template <class Func>
-[[nodiscard]] auto inspect_json_object(std::string_view json, Func&& func)
-    -> std::invoke_result_t<Func&, simdjson::dom::object&> {
-  using Result = std::invoke_result_t<Func&, simdjson::dom::object&>;
-  if (json.empty()) {
-    return Result{};
-  }
-  simdjson::dom::parser parser;
-  simdjson::padded_string padded{json.data(), json.size()};
-  simdjson::dom::element root;
-  if (parser.parse(padded).get(root) != simdjson::SUCCESS) {
-    return Result{};
-  }
-  simdjson::dom::object obj;
-  if (root.get_object().get(obj) != simdjson::SUCCESS) {
-    return Result{};
-  }
-  return func(obj);
+[[nodiscard]] bool is_json_version_2(const Json& obj) {
+  const auto it = find_member(obj, "jsonrpc");
+  return it != obj.end() && it->is_string() && it->get_ref<const Json::string_t&>() == "2.0";
 }
 
-/// Parses a client response body and runs func on the root DOM element while
-/// the parser is still alive. Malformed or empty bodies become -EBADMSG.
-template <class Func>
-[[nodiscard]] auto inspect_response_json(std::string_view body, Func&& func)
-    -> std::invoke_result_t<Func&, simdjson::dom::element&> {
-  using Result = std::invoke_result_t<Func&, simdjson::dom::element&>;
-  if (body.empty()) {
-    return Result{tl::unexpected(make_io_error(-EBADMSG))};
+[[nodiscard]] Json make_error_object(const RpcError& err) {
+  Json object;
+  object["code"] = err.code;
+  object["message"] = err.message;
+  if (err.data_json.has_value() && !err.data_json->empty()) {
+    Json data = parse_json(*err.data_json);
+    if (!data.is_discarded()) {
+      object["data"] = std::move(data);
+    }
   }
-  simdjson::dom::parser parser;
-  simdjson::padded_string padded{body.data(), body.size()};
-  simdjson::dom::element root;
-  if (parser.parse(padded).get(root) != simdjson::SUCCESS) {
-    return Result{tl::unexpected(make_io_error(-EBADMSG))};
-  }
-  return func(root);
+  return object;
 }
 
-std::string serialize_error_object(const RpcError& err) {
-  if (err.data_json.has_value() && !err.data_json->empty() && is_valid_json(*err.data_json)) {
-    return fmt::format("{{\"code\":{},\"message\":{},\"data\":{}}}", err.code, quote_json(err.message), *err.data_json);
+[[nodiscard]] Json make_error_response(const RequestId& id, const RpcError& err) {
+  Json response;
+  response["jsonrpc"] = "2.0";
+  response["error"] = make_error_object(err);
+  response["id"] = id_to_json(id);
+  return response;
+}
+
+[[nodiscard]] Json make_result_response(const RequestId& id, Json result) {
+  Json response;
+  response["jsonrpc"] = "2.0";
+  response["result"] = std::move(result);
+  response["id"] = id_to_json(id);
+  return response;
+}
+
+/// Builds one JSON-RPC call object. params is the parsed "params" member;
+/// omit_params selects whether the member is emitted at all (empty params
+/// text), id std::nullopt makes the call a notification.
+[[nodiscard]] Json make_call_object(std::string_view method, Json params, bool omit_params,
+                                    const std::optional<RequestId>& id) {
+  Json call;
+  call["jsonrpc"] = "2.0";
+  call["method"] = std::string{method};
+  if (!omit_params) {
+    call["params"] = std::move(params);
   }
-  return fmt::format("{{\"code\":{},\"message\":{}}}", err.code, quote_json(err.message));
-}
-
-std::string serialize_error_response(const RequestId& id, const RpcError& err) {
-  return fmt::format("{{\"jsonrpc\":\"2.0\",\"error\":{},\"id\":{}}}", serialize_error_object(err), serialize_id(id));
-}
-
-std::string serialize_result_response(const RequestId& id, std::string_view result_json) {
-  const std::string_view value = result_json.empty() ? "null" : result_json;
-  return fmt::format("{{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":{}}}", value, serialize_id(id));
+  if (id.has_value()) {
+    call["id"] = id_to_json(*id);
+  }
+  return call;
 }
 
 /// Validates Content-Type for JSON-RPC over HTTP: empty is tolerated for
 /// convenience, otherwise the media type must be application/json or
 /// application/json-rpc (ignoring parameters like ; charset=utf-8).
-bool is_json_content_type(std::string_view header) {
+[[nodiscard]] bool is_json_content_type(std::string_view header) {
   if (header.empty()) {
     return true;
   }
@@ -140,45 +201,9 @@ bool is_json_content_type(std::string_view header) {
   return http::header_name_equals(media, "application/json") || http::header_name_equals(media, "application/json-rpc");
 }
 
-/// Parses a JSON-RPC 2.0 id element. Returns nullopt if the type is invalid
-/// (e.g. boolean, array, object, or non-integer float).
-std::optional<RequestId> parse_id_element(simdjson::dom::element elem) {
-  switch (elem.type()) {
-  case simdjson::dom::element_type::NULL_VALUE:
-    return RequestId{std::monostate{}};
-  case simdjson::dom::element_type::INT64: {
-    std::int64_t val = 0;
-    if (elem.get_int64().get(val) == simdjson::SUCCESS) {
-      return RequestId{val};
-    }
-    return std::nullopt;
-  }
-  case simdjson::dom::element_type::UINT64: {
-    std::uint64_t val = 0;
-    if (elem.get_uint64().get(val) == simdjson::SUCCESS && val <= static_cast<std::uint64_t>(INT64_MAX)) {
-      return RequestId{static_cast<std::int64_t>(val)};
-    }
-    return std::nullopt;
-  }
-  case simdjson::dom::element_type::STRING: {
-    std::string_view sv;
-    if (elem.get_string().get(sv) == simdjson::SUCCESS) {
-      return RequestId{std::string{sv}};
-    }
-    return std::nullopt;
-  }
-  case simdjson::dom::element_type::DOUBLE:
-  case simdjson::dom::element_type::BOOL:
-  case simdjson::dom::element_type::ARRAY:
-  case simdjson::dom::element_type::OBJECT:
-  default:
-    return std::nullopt;
-  }
-}
-
 /// Extracted representation of one item in a single or batch JSON-RPC request.
 /// Extracting into plain C++ values BEFORE calling any handler ensures the
-/// simdjson parser is never alive across a dojio::effio fiber suspension.
+/// nlohmann DOM is never alive across a dojio::effio fiber suspension.
 struct ParsedItem {
   bool valid = false;
   RpcRequest request;
@@ -186,26 +211,22 @@ struct ParsedItem {
   RequestId error_id{std::monostate{}};
 };
 
-ParsedItem extract_request_item(simdjson::dom::element elem, bool reject_null_request_id) {
+[[nodiscard]] ParsedItem extract_request_item(const Json& elem, bool reject_null_request_id,
+                                              std::pmr::memory_resource* resource) {
   ParsedItem item;
-  if (elem.type() != simdjson::dom::element_type::OBJECT) {
+  if (!elem.is_object()) {
     item.error = RpcError::make(ErrorCode::InvalidRequest, "request must be a JSON object");
-    return item;
-  }
-  simdjson::dom::object obj;
-  if (elem.get_object().get(obj) != simdjson::SUCCESS) {
-    item.error = RpcError::make(ErrorCode::InvalidRequest, "invalid JSON object");
     return item;
   }
 
   // Extract id first (if present) so error responses can echo valid ids.
-  if (const auto id_elem = find_member(obj, "id"); id_elem.has_value()) {
+  if (const auto id_it = find_member(elem, "id"); id_it != elem.end()) {
     // MCP forbids a null request id; JSON-RPC 2.0 permits (but discourages) it.
-    if (reject_null_request_id && id_elem->type() == simdjson::dom::element_type::NULL_VALUE) {
+    if (reject_null_request_id && id_it->is_null()) {
       item.error = RpcError::make(ErrorCode::InvalidRequest, "request 'id' must not be null");
       return item;
     }
-    auto parsed_id = parse_id_element(*id_elem);
+    auto parsed_id = id_from_json(*id_it);
     if (!parsed_id.has_value()) {
       item.error = RpcError::make(ErrorCode::InvalidRequest, "invalid 'id' type");
       return item;
@@ -214,210 +235,200 @@ ParsedItem extract_request_item(simdjson::dom::element elem, bool reject_null_re
     item.error_id = *parsed_id;
   }
 
-  // Validate "jsonrpc": "2.0".
-  if (get_string_member(obj, "jsonrpc").value_or("") != "2.0") {
+  if (!is_json_version_2(elem)) {
     item.error = RpcError::make(ErrorCode::InvalidRequest, "missing or invalid 'jsonrpc' version (expected \"2.0\")");
     return item;
   }
 
-  // Validate "method": string.
-  const auto method_str = get_string_member(obj, "method");
-  if (!method_str.has_value() || method_str->empty()) {
+  const auto method_it = find_member(elem, "method");
+  if (method_it == elem.end() || !method_it->is_string()) {
     item.error = RpcError::make(ErrorCode::InvalidRequest, "missing or invalid 'method'");
     return item;
   }
-  item.request.method.assign(method_str->data(), method_str->size());
+  const auto& method_ref = method_it->get_ref<const Json::string_t&>();
+  if (method_ref.empty()) {
+    item.error = RpcError::make(ErrorCode::InvalidRequest, "missing or invalid 'method'");
+    return item;
+  }
+  item.request.method.assign(method_ref.data(), method_ref.size());
 
-  // Validate optional "params": must be an array or object per JSON-RPC 2.0 Section 4.2.
-  if (const auto params_elem = find_member(obj, "params"); params_elem.has_value()) {
-    const auto ptype = params_elem->type();
-    if (ptype != simdjson::dom::element_type::OBJECT && ptype != simdjson::dom::element_type::ARRAY) {
+  // Optional "params": must be an array or object per JSON-RPC 2.0 Section 4.2.
+  if (const auto params_it = find_member(elem, "params"); params_it != elem.end()) {
+    if (!params_it->is_object() && !params_it->is_array()) {
       item.error = RpcError::make(ErrorCode::InvalidParams, "'params' must be an object or array");
       return item;
     }
-    item.request.params_json = simdjson::minify(*params_elem);
+    const std::pmr::string minified = serialize_json(*params_it, resource);
+    item.request.params_json.assign(minified.data(), minified.size());
   }
 
   item.valid = true;
   return item;
 }
 
-std::optional<RpcResponse> parse_response_element(simdjson::dom::element elem) {
-  if (elem.type() != simdjson::dom::element_type::OBJECT) {
+[[nodiscard]] std::optional<RpcResponse> parse_response_element(const Json& elem, std::pmr::memory_resource* resource) {
+  if (!elem.is_object() || !is_json_version_2(elem)) {
     return std::nullopt;
   }
-  simdjson::dom::object obj;
-  if (elem.get_object().get(obj) != simdjson::SUCCESS) {
+  const auto id_it = find_member(elem, "id");
+  if (id_it == elem.end()) {
     return std::nullopt;
   }
-  if (get_string_member(obj, "jsonrpc").value_or("") != "2.0") {
-    return std::nullopt;
-  }
-  const auto id_elem = find_member(obj, "id");
-  if (!id_elem.has_value()) {
-    return std::nullopt;
-  }
-  auto parsed_id = parse_id_element(*id_elem);
+  auto parsed_id = id_from_json(*id_it);
   if (!parsed_id.has_value()) {
     return std::nullopt;
   }
 
-  const auto result_elem = find_member(obj, "result");
-  const auto error_elem = find_member(obj, "error");
-  if (result_elem.has_value() == error_elem.has_value()) {
+  const auto result_it = find_member(elem, "result");
+  const auto error_it = find_member(elem, "error");
+  if ((result_it == elem.end()) == (error_it == elem.end())) {
     return std::nullopt; // JSON-RPC 2.0 Section 5: exactly one of result or error MUST be present
   }
 
-  if (result_elem.has_value()) {
-    return RpcResponse{*parsed_id, tl::expected<std::string, RpcError>{simdjson::minify(*result_elem)}};
+  if (result_it != elem.end()) {
+    const std::pmr::string minified = serialize_json(*result_it, resource);
+    return RpcResponse{*parsed_id, tl::expected<std::string, RpcError>{std::string{minified.data(), minified.size()}}};
   }
 
-  simdjson::dom::object err_obj;
-  if (error_elem->get_object().get(err_obj) != simdjson::SUCCESS) {
+  const Json& err = *error_it;
+  if (!err.is_object()) {
     return std::nullopt;
   }
-  const auto code = get_int_member(err_obj, "code");
-  const auto message = get_string_member(err_obj, "message");
-  if (!code.has_value() || !message.has_value() || *code < std::numeric_limits<std::int32_t>::min() ||
+  const auto code_it = find_member(err, "code");
+  const auto message_it = find_member(err, "message");
+  if (code_it == err.end() || message_it == err.end() || !message_it->is_string()) {
+    return std::nullopt;
+  }
+  const auto code = json_int_value(*code_it);
+  if (!code.has_value() || *code < std::numeric_limits<std::int32_t>::min() ||
       *code > std::numeric_limits<std::int32_t>::max()) {
     return std::nullopt;
   }
-  RpcError err;
-  err.code = static_cast<std::int32_t>(*code);
-  err.message.assign(message->data(), message->size());
-  if (const auto data_elem = find_member(err_obj, "data"); data_elem.has_value()) {
-    err.data_json = simdjson::minify(*data_elem);
+  RpcError rpc_error;
+  rpc_error.code = static_cast<std::int32_t>(*code);
+  const auto& message_ref = message_it->get_ref<const Json::string_t&>();
+  rpc_error.message.assign(message_ref.data(), message_ref.size());
+  if (const auto data_it = find_member(err, "data"); data_it != err.end()) {
+    const std::pmr::string minified = serialize_json(*data_it, resource);
+    rpc_error.data_json = std::string{minified.data(), minified.size()};
   }
-  return RpcResponse{*parsed_id, tl::unexpected(std::move(err))};
-}
-
-std::string serialize_call_object(std::string_view method, std::string_view params_json,
-                                  const std::optional<RequestId>& id) {
-  std::string out = "{\"jsonrpc\":\"2.0\",\"method\":";
-  out += quote_json(method);
-  if (!params_json.empty()) {
-    out += ",\"params\":";
-    out.append(params_json.data(), params_json.size());
-  }
-  if (id.has_value()) {
-    out += ",\"id\":";
-    out += serialize_id(*id);
-  }
-  out += '}';
-  return out;
+  return RpcResponse{*parsed_id, tl::unexpected(std::move(rpc_error))};
 }
 
 } // namespace
 
 std::string serialize_id(const RequestId& id) {
-  if (std::holds_alternative<std::monostate>(id)) {
-    return "null";
-  }
-  if (const auto* num = std::get_if<std::int64_t>(&id)) {
-    return std::to_string(*num);
-  }
-  return quote_json(std::get<std::string>(id));
+  return serialize_to_string(id_to_json(id), std::pmr::get_default_resource());
 }
 
 std::optional<std::string> extract_json_string(std::string_view json, std::string_view field) {
-  return inspect_json_object(json, [field](simdjson::dom::object& obj) -> std::optional<std::string> {
-    const auto value = get_string_member(obj, field);
-    if (!value.has_value()) {
-      return std::nullopt;
-    }
-    return std::string{*value};
-  });
+  const Json root = parse_json(json);
+  const auto it = find_member(root, field);
+  if (it == root.end() || !it->is_string()) {
+    return std::nullopt;
+  }
+  const auto& text = it->get_ref<const Json::string_t&>();
+  return std::string{text.data(), text.size()};
 }
 
 std::optional<std::int64_t> extract_json_int(std::string_view json, std::string_view field) {
-  return inspect_json_object(
-      json, [field](simdjson::dom::object& obj) -> std::optional<std::int64_t> { return get_int_member(obj, field); });
+  const Json root = parse_json(json);
+  const auto it = find_member(root, field);
+  if (it == root.end()) {
+    return std::nullopt;
+  }
+  return json_int_value(*it);
 }
 
 std::optional<std::string> extract_json_raw(std::string_view json, std::string_view field) {
-  return inspect_json_object(json, [field](simdjson::dom::object& obj) -> std::optional<std::string> {
-    const auto elem = find_member(obj, field);
-    if (!elem.has_value()) {
-      return std::nullopt;
-    }
-    return simdjson::minify(*elem);
-  });
+  const Json root = parse_json(json);
+  const auto it = find_member(root, field);
+  if (it == root.end()) {
+    return std::nullopt;
+  }
+  return serialize_to_string(*it, std::pmr::get_default_resource());
 }
 
 bool is_valid_json(std::string_view json) {
   if (json.empty()) {
     return false;
   }
-  simdjson::dom::parser parser;
-  simdjson::padded_string padded{json.data(), json.size()};
-  simdjson::dom::element root;
-  return parser.parse(padded).get(root) == simdjson::SUCCESS;
+  return !parse_json(json).is_discarded();
 }
 
-Server::Server(ServerOptions options) : options_(options) {}
+JSONRpc2Dispatcher::JSONRpc2Dispatcher(std::string prefix, ServerOptions options)
+    : prefix_(std::move(prefix)), options_(options) {
+  while (prefix_.size() > 1 && prefix_.back() == '/') {
+    prefix_.pop_back();
+  }
+}
 
-void Server::register_method_box(std::string_view name, dojio::BoxPtr<detail::MethodHandlerBase> handler) {
+void JSONRpc2Dispatcher::register_method_box(std::string_view name, dojio::BoxPtr<detail::MethodHandlerBase> handler) {
   methods_[std::string{name}] = std::move(handler);
 }
 
-bool Server::has_method(std::string_view name) const noexcept {
+bool JSONRpc2Dispatcher::has_method(std::string_view name) const noexcept {
   return methods_.find(std::string{name}) != methods_.end();
 }
 
-std::optional<std::string> Server::handle_json(std::string_view payload) const {
+std::optional<std::string> JSONRpc2Dispatcher::handle_json(std::string_view payload) const {
   if (options_.max_payload_size != 0 && static_cast<std::uint64_t>(payload.size()) > options_.max_payload_size) {
-    return serialize_error_response(RequestId{std::monostate{}},
-                                    RpcError::make(ErrorCode::InvalidRequest, "payload exceeds max_payload_size"));
+    return serialize_to_string(
+        make_error_response(RequestId{std::monostate{}},
+                            RpcError::make(ErrorCode::InvalidRequest, "payload exceeds max_payload_size")),
+        options_.resource);
   }
   if (payload.empty()) {
-    return serialize_error_response(RequestId{std::monostate{}},
-                                    RpcError::make(ErrorCode::ParseError, "empty JSON payload"));
+    return serialize_to_string(
+        make_error_response(RequestId{std::monostate{}}, RpcError::make(ErrorCode::ParseError, "empty JSON payload")),
+        options_.resource);
   }
 
-  // Parse the entire payload upfront into plain C++ ParsedItems so simdjson's
-  // parser and buffer are released before any potentially-suspending handler runs.
+  // Parse the entire payload upfront into plain C++ ParsedItems so the
+  // nlohmann DOM is released before any potentially-suspending handler runs.
   bool is_batch = false;
   std::vector<ParsedItem> items;
   {
-    simdjson::dom::parser parser;
-    simdjson::padded_string padded{payload.data(), payload.size()};
-    simdjson::dom::element root;
-    const auto err = parser.parse(padded).get(root);
-    if (err != simdjson::SUCCESS) {
-      return serialize_error_response(RequestId{std::monostate{}},
-                                      RpcError::make(ErrorCode::ParseError, simdjson::error_message(err)));
+    const Json root = parse_json(payload);
+    if (root.is_discarded()) {
+      return serialize_to_string(
+          make_error_response(RequestId{std::monostate{}}, RpcError::make(ErrorCode::ParseError, "parse error")),
+          options_.resource);
     }
-    if (root.type() == simdjson::dom::element_type::ARRAY) {
+    if (root.is_array()) {
       is_batch = true;
-      simdjson::dom::array arr;
-      if (root.get_array().get(arr) != simdjson::SUCCESS || arr.size() == 0) {
-        return serialize_error_response(RequestId{std::monostate{}},
-                                        RpcError::make(ErrorCode::InvalidRequest, "empty batch request"));
+      if (root.empty()) {
+        return serialize_to_string(
+            make_error_response(RequestId{std::monostate{}},
+                                RpcError::make(ErrorCode::InvalidRequest, "empty batch request")),
+            options_.resource);
       }
-      if (options_.max_batch_size != 0 && arr.size() > static_cast<std::size_t>(options_.max_batch_size)) {
-        return serialize_error_response(RequestId{std::monostate{}},
-                                        RpcError::make(ErrorCode::InvalidRequest, "batch exceeds max_batch_size"));
+      if (options_.max_batch_size != 0 && root.size() > static_cast<std::size_t>(options_.max_batch_size)) {
+        return serialize_to_string(
+            make_error_response(RequestId{std::monostate{}},
+                                RpcError::make(ErrorCode::InvalidRequest, "batch exceeds max_batch_size")),
+            options_.resource);
       }
-      items.reserve(arr.size());
-      for (simdjson::dom::element elem : arr) {
-        items.push_back(extract_request_item(elem, options_.reject_null_request_id));
+      items.reserve(root.size());
+      for (const auto& elem : root) {
+        items.push_back(extract_request_item(elem, options_.reject_null_request_id, options_.resource));
       }
     } else {
-      items.push_back(extract_request_item(root, options_.reject_null_request_id));
+      items.push_back(extract_request_item(root, options_.reject_null_request_id, options_.resource));
     }
   }
 
-  auto dispatch_one = [this](const ParsedItem& item) -> std::optional<std::string> {
+  auto dispatch_one = [this](const ParsedItem& item) -> std::optional<Json> {
     if (!item.valid) {
-      return serialize_error_response(item.error_id, item.error);
+      return make_error_response(item.error_id, item.error);
     }
     const auto it = methods_.find(item.request.method);
     if (it == methods_.end() || !it->second) {
       if (item.request.is_notification()) {
         return std::nullopt;
       }
-      return serialize_error_response(
-          *item.request.id, RpcError::make(ErrorCode::MethodNotFound, "method not found: " + item.request.method));
+      return make_error_response(*item.request.id,
+                                 RpcError::make(ErrorCode::MethodNotFound, "method not found: " + item.request.method));
     }
     tl::expected<std::string, RpcError> outcome =
         tl::unexpected(RpcError::make(ErrorCode::InternalError, "internal error"));
@@ -430,47 +441,53 @@ std::optional<std::string> Server::handle_json(std::string_view payload) const {
       return std::nullopt;
     }
     if (!outcome.has_value()) {
-      return serialize_error_response(*item.request.id, outcome.error());
+      return make_error_response(*item.request.id, outcome.error());
     }
-    if (!outcome->empty() && !is_valid_json(*outcome)) {
-      return serialize_error_response(*item.request.id,
-                                      RpcError::make(ErrorCode::InternalError, "method handler returned invalid JSON"));
+    // The handler result is raw JSON text: parse it once, both to validate it
+    // and to embed it in the response document.
+    Json result = outcome->empty() ? Json(nullptr) : parse_json(*outcome);
+    if (result.is_discarded()) {
+      return make_error_response(*item.request.id,
+                                 RpcError::make(ErrorCode::InternalError, "method handler returned invalid JSON"));
     }
-    return serialize_result_response(*item.request.id, *outcome);
+    return make_result_response(*item.request.id, std::move(result));
   };
 
   if (!is_batch) {
-    return dispatch_one(items.front());
+    auto response = dispatch_one(items.front());
+    if (!response.has_value()) {
+      return std::nullopt;
+    }
+    return serialize_to_string(*response, options_.resource);
   }
 
-  std::vector<std::string> responses;
-  responses.reserve(items.size());
+  Json batch = Json::array();
   for (const auto& item : items) {
-    auto resp = dispatch_one(item);
-    if (resp.has_value()) {
-      responses.push_back(std::move(*resp));
+    auto response = dispatch_one(item);
+    if (response.has_value()) {
+      batch.push_back(std::move(*response));
     }
   }
-  if (responses.empty()) {
+  if (batch.empty()) {
     return std::nullopt; // all items in the batch were notifications
   }
-  std::string out = "[";
-  for (std::size_t i = 0; i < responses.size(); i += 1) {
-    if (i > 0) {
-      out.push_back(',');
-    }
-    out += responses[i];
-  }
-  out.push_back(']');
-  return out;
+  return serialize_to_string(batch, options_.resource);
 }
 
-http::ServerResponseBuilder Server::handle_http(const http::Request& request) const {
+dojio::Result<http::ServerResponseBuilder> JSONRpc2Dispatcher::handle(const http::Request& request,
+                                                                      std::string_view sub_path) const {
+  if (!sub_path.empty()) {
+    // The JSON-RPC endpoint is the mount prefix itself; nothing lives beneath it.
+    return http::ServerResponseBuilder::text(http::Status::NotFound, "not found\n", "text/plain; charset=utf-8",
+                                             options_.resource);
+  }
   if (request.method != http::Method::Post) {
     auto response = http::ServerResponseBuilder::json(
         http::Status::MethodNotAllowed,
-        serialize_error_response(RequestId{std::monostate{}},
-                                 RpcError::make(ErrorCode::InvalidRequest, "JSON-RPC requires HTTP POST")),
+        serialize_to_string(
+            make_error_response(RequestId{std::monostate{}},
+                                RpcError::make(ErrorCode::InvalidRequest, "JSON-RPC requires HTTP POST")),
+            options_.resource),
         options_.resource);
     response.headers.set(http::header_names::allow, "POST");
     return response;
@@ -479,16 +496,19 @@ http::ServerResponseBuilder Server::handle_http(const http::Request& request) co
   if (!is_json_content_type(content_type)) {
     return http::ServerResponseBuilder::json(
         http::Status::UnsupportedMediaType,
-        serialize_error_response(RequestId{std::monostate{}},
-                                 RpcError::make(ErrorCode::InvalidRequest, "Content-Type must be application/json")),
+        serialize_to_string(
+            make_error_response(RequestId{std::monostate{}},
+                                RpcError::make(ErrorCode::InvalidRequest, "Content-Type must be application/json")),
+            options_.resource),
         options_.resource);
   }
   const std::string_view body{request.body.data(), request.body.size()};
   if (options_.max_payload_size != 0 && static_cast<std::uint64_t>(body.size()) > options_.max_payload_size) {
     return http::ServerResponseBuilder::json(
         http::Status::PayloadTooLarge,
-        serialize_error_response(RequestId{std::monostate{}},
-                                 RpcError::make(ErrorCode::InvalidRequest, "payload too large")),
+        serialize_to_string(make_error_response(RequestId{std::monostate{}},
+                                                RpcError::make(ErrorCode::InvalidRequest, "payload too large")),
+                            options_.resource),
         options_.resource);
   }
   auto reply = handle_json(body);
@@ -524,36 +544,54 @@ dojio::Result<http::Response> Client::post_json(std::string_view payload) {
 }
 
 dojio::Result<RpcResponse> Client::call(std::string_view method, std::string_view params_json) {
-  if (method.empty() || (!params_json.empty() && !is_valid_json(params_json))) {
+  if (method.empty()) {
     return tl::unexpected(make_io_error(-EINVAL));
+  }
+  Json params;
+  if (!params_json.empty()) {
+    params = parse_json(params_json);
+    if (params.is_discarded()) {
+      return tl::unexpected(make_io_error(-EINVAL));
+    }
   }
   const RequestId id{next_id_};
   next_id_ += 1;
-  const std::string payload = serialize_call_object(method, params_json, id);
+  const std::string payload = serialize_to_string(make_call_object(method, std::move(params), params_json.empty(), id),
+                                                  http_.options().resource);
   auto http_resp = post_json(payload);
   if (!http_resp.has_value()) {
     return tl::unexpected(http_resp.error());
   }
   const std::string_view body{http_resp->body.data(), http_resp->body.size()};
-  return inspect_response_json(body, [&id](simdjson::dom::element& root) -> dojio::Result<RpcResponse> {
-    auto parsed = parse_response_element(root);
-    if (!parsed.has_value()) {
-      return tl::unexpected(make_io_error(-EBADMSG));
-    }
-    // Verify response id matches request id unless server returned null id on parse/invalid-request error.
-    const bool id_matches = (parsed->id == id) || (!parsed->ok() && std::holds_alternative<std::monostate>(parsed->id));
-    if (!id_matches) {
-      return tl::unexpected(make_io_error(-EBADMSG));
-    }
-    return std::move(*parsed);
-  });
+  const Json root = parse_json(body);
+  if (root.is_discarded()) {
+    return tl::unexpected(make_io_error(-EBADMSG));
+  }
+  auto parsed = parse_response_element(root, http_.options().resource);
+  if (!parsed.has_value()) {
+    return tl::unexpected(make_io_error(-EBADMSG));
+  }
+  // Verify response id matches request id unless server returned null id on parse/invalid-request error.
+  const bool id_matches = (parsed->id == id) || (!parsed->ok() && std::holds_alternative<std::monostate>(parsed->id));
+  if (!id_matches) {
+    return tl::unexpected(make_io_error(-EBADMSG));
+  }
+  return std::move(*parsed);
 }
 
 dojio::Result<void> Client::notify(std::string_view method, std::string_view params_json) {
-  if (method.empty() || (!params_json.empty() && !is_valid_json(params_json))) {
+  if (method.empty()) {
     return tl::unexpected(make_io_error(-EINVAL));
   }
-  const std::string payload = serialize_call_object(method, params_json, std::nullopt);
+  Json params;
+  if (!params_json.empty()) {
+    params = parse_json(params_json);
+    if (params.is_discarded()) {
+      return tl::unexpected(make_io_error(-EINVAL));
+    }
+  }
+  const std::string payload = serialize_to_string(
+      make_call_object(method, std::move(params), params_json.empty(), std::nullopt), http_.options().resource);
   auto http_resp = post_json(payload);
   if (!http_resp.has_value()) {
     return tl::unexpected(http_resp.error());
@@ -569,26 +607,30 @@ dojio::Result<std::vector<RpcResponse>> Client::call_batch(std::span<const Batch
   if (calls.empty()) {
     return tl::unexpected(make_io_error(-EINVAL));
   }
-  std::string payload = "[";
+  Json batch = Json::array();
   bool has_non_notification = false;
   for (std::size_t i = 0; i < calls.size(); i += 1) {
-    if (calls[i].method.empty() || (!calls[i].params_json.empty() && !is_valid_json(calls[i].params_json))) {
+    if (calls[i].method.empty()) {
       return tl::unexpected(make_io_error(-EINVAL));
     }
-    if (i > 0) {
-      payload.push_back(',');
+    Json params;
+    if (!calls[i].params_json.empty()) {
+      params = parse_json(calls[i].params_json);
+      if (params.is_discarded()) {
+        return tl::unexpected(make_io_error(-EINVAL));
+      }
     }
     if (calls[i].notification) {
-      payload += serialize_call_object(calls[i].method, calls[i].params_json, std::nullopt);
+      batch.push_back(make_call_object(calls[i].method, std::move(params), calls[i].params_json.empty(), std::nullopt));
     } else {
       has_non_notification = true;
       const RequestId id{next_id_};
       next_id_ += 1;
-      payload += serialize_call_object(calls[i].method, calls[i].params_json, id);
+      batch.push_back(make_call_object(calls[i].method, std::move(params), calls[i].params_json.empty(), id));
     }
   }
-  payload.push_back(']');
 
+  const std::string payload = serialize_to_string(batch, http_.options().resource);
   auto http_resp = post_json(payload);
   if (!http_resp.has_value()) {
     return tl::unexpected(http_resp.error());
@@ -601,22 +643,20 @@ dojio::Result<std::vector<RpcResponse>> Client::call_batch(std::span<const Batch
     return std::vector<RpcResponse>{};
   }
   const std::string_view body{http_resp->body.data(), http_resp->body.size()};
-  return inspect_response_json(body, [](simdjson::dom::element& root) -> dojio::Result<std::vector<RpcResponse>> {
-    simdjson::dom::array arr;
-    if (root.get_array().get(arr) != simdjson::SUCCESS) {
+  const Json root = parse_json(body);
+  if (root.is_discarded() || !root.is_array()) {
+    return tl::unexpected(make_io_error(-EBADMSG));
+  }
+  std::vector<RpcResponse> out;
+  out.reserve(root.size());
+  for (const auto& elem : root) {
+    auto parsed = parse_response_element(elem, http_.options().resource);
+    if (!parsed.has_value()) {
       return tl::unexpected(make_io_error(-EBADMSG));
     }
-    std::vector<RpcResponse> out;
-    out.reserve(arr.size());
-    for (simdjson::dom::element elem : arr) {
-      auto parsed = parse_response_element(elem);
-      if (!parsed.has_value()) {
-        return tl::unexpected(make_io_error(-EBADMSG));
-      }
-      out.push_back(std::move(*parsed));
-    }
-    return out;
-  });
+    out.push_back(std::move(*parsed));
+  }
+  return out;
 }
 
 } // namespace kiwaii::jsonrpc

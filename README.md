@@ -35,9 +35,12 @@ Kiwaii provides:
   connections, Content-Length/chunked/read-until-close bodies, transparent
   gzip/deflate decoding, HTTPS with certificate verification, size limits and
   timeouts).
-- Optional JSON-RPC 2.0 client and server (`-DKIWAII_ENABLE_JSON_RPC=ON`,
-  powered by `simdjson`), designed to co-live with `HttpServer` and `Router`
-  (including MCP / Streamable HTTP support).
+- Optional JSON-RPC 2.0 client and server dispatcher (`-DKIWAII_ENABLE_JSON_RPC=ON`,
+  powered by `nlohmann_json`): `jsonrpc::JSONRpc2Dispatcher` implements the
+  `http::ServerDispatcher` concept, so any `HttpServer` becomes a JSON-RPC 2.0
+  endpoint by mounting it on its `Router` (including MCP / Streamable HTTP
+  support). `http::FileServerDispatcher` uses the same concept to serve a
+  directory tree under an arbitrary prefix.
 - A direct-style DNS transport client (UDP with retries, TCP fallback on
   truncation, transaction/question validation) and a caching resolver with
   resolv.conf search semantics.
@@ -51,7 +54,7 @@ Kiwaii provides:
 - CMake 3.22 or newer, Ninja, pkg-config.
 - The `dojio` `main` branch (the flake pins it automatically).
 - zlib and OpenSSL for content codings and HTTPS.
-- `simdjson` (optional, required only when `-DKIWAII_ENABLE_JSON_RPC=ON`).
+- `nlohmann_json` (optional, required only when `-DKIWAII_ENABLE_JSON_RPC=ON`).
 
 ## API
 

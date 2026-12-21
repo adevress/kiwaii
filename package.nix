@@ -25,7 +25,7 @@
   # public/runtime dependencies from nixpkgs
   fmt,
   tl-expected,
-  simdjson,
+  nlohmann_json,
   # test and benchmark only dependencies: their sources are handed to CMake
   # FetchContent instead of being fetched again
   doctest,
@@ -80,7 +80,7 @@ stdenv.mkDerivation (finalAttrs: {
     fmt
     tl-expected
   ]
-  ++ lib.optionals enableJsonRpc [ simdjson ];
+  ++ lib.optionals enableJsonRpc [ nlohmann_json ];
 
   cmakeFlags = [
     # LTO is disabled to avoid potential toolchain mismatches with the
