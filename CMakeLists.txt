@@ -9,7 +9,7 @@ option(KIWAII_SANITIZER_ADDRESS "Enable AddressSanitizer for testing and debug" 
 option(KIWAII_SANITIZER_MEMORY "Enable MemorySanitizer for testing and debug (clang + instrumented libc++)" OFF)
 option(KIWAII_SANITIZER_UNDEFINED "Enable UndefinedBehaviorSanitizer for testing and debug" OFF)
 option(KIWAII_LTO_OPT "Enable LTO optimization" ON)
-option(KIWAII_ENABLE_JSON_RPC "Enable JSON-RPC 2.0 client and server support (requires simdjson)" OFF)
+option(KIWAII_ENABLE_JSON_RPC "Enable JSON-RPC 2.0 client and server support (requires nlohmann_json)" OFF)
 
 # the Address and Memory sanitizers install incompatible runtimes and cannot be
 # linked into the same binary
@@ -138,13 +138,15 @@ set(KIWAII_FMT_TARGET PkgConfig::FMT)
 find_package(tl-expected REQUIRED)
 set(KIWAII_TL_EXPECTED_TARGET tl::expected)
 
-# simdjson: optional private dependency used only when JSON-RPC 2.0 is enabled
+# nlohmann_json: optional private dependency used only when JSON-RPC 2.0 is
+# enabled. It is header-only and included by the implementation only (no
+# nlohmann type appears in the public headers), so it is resolved through its
+# pkg-config file for the build but adds nothing to link against.
 set(KIWAII_PC_PRIVATE_REQUIRES "fmt zlib libssl libcrypto")
-set(KIWAII_SIMDJSON_TARGET "")
+set(KIWAII_NLOHMANN_JSON_TARGET "")
 if(KIWAII_ENABLE_JSON_RPC)
-pkg_check_modules(SIMDJSON REQUIRED IMPORTED_TARGET simdjson)
-set(KIWAII_SIMDJSON_TARGET PkgConfig::SIMDJSON)
-set(KIWAII_PC_PRIVATE_REQUIRES "${KIWAII_PC_PRIVATE_REQUIRES} simdjson")
+pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
+set(KIWAII_NLOHMANN_JSON_TARGET PkgConfig::NLOHMANN_JSON)
 endif()
 
 ##

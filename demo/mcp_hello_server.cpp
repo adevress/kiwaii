@@ -1,8 +1,10 @@
 // kiwaii MCP (Model Context Protocol) hello world server demo.
 //
 // Exposes an MCP Streamable HTTP endpoint (POST /mcp) powered by
-// kiwaii::jsonrpc::Server co-living with ordinary HTTP endpoints (GET /health
-// and GET /) on a single kiwaii::http::HttpServer + Router.
+// kiwaii::jsonrpc::JSONRpc2Dispatcher co-living with ordinary HTTP endpoints
+// (GET /health and GET /) on a single kiwaii::http::HttpServer + Router. The
+// /mcp route wraps the dispatcher's ServerDispatcher handle() interface to
+// validate the Origin header before the JSON-RPC dispatch.
 //
 // Supported MCP JSON-RPC 2.0 methods:
 //   - initialize                : protocol handshake + capabilities
@@ -111,7 +113,7 @@ std::string mcp_text_tool_result(std::string_view text, bool is_error = false) {
                      is_error ? "true" : "false");
 }
 
-void register_mcp_methods(rpc::Server& server, McpState& state) {
+void register_mcp_methods(rpc::JSONRpc2Dispatcher& server, McpState& state) {
   server.register_method("initialize", [](const rpc::RpcRequest& req) -> std::string {
     const std::string requested = rpc::extract_json_string(req.params_json, "protocolVersion").value_or(std::string{});
     // MCP lifecycle: echo the requested revision only when it is supported,
@@ -209,7 +211,8 @@ bool origin_allowed(std::string_view origin, const std::vector<std::string>& all
   return false;
 }
 
-void mount_mcp_routes(http::Router& router, const rpc::Server& mcp_rpc, std::vector<std::string> allowed_origins) {
+void mount_mcp_routes(http::Router& router, const rpc::JSONRpc2Dispatcher& mcp_rpc,
+                      std::vector<std::string> allowed_origins) {
   router.get("/health", [](const http::Request&) {
     return http::ServerResponseBuilder::json(http::Status::Ok, "{\"status\":\"ok\"}");
   });
@@ -220,22 +223,25 @@ void mount_mcp_routes(http::Router& router, const rpc::Server& mcp_rpc, std::vec
   });
   // The MCP Streamable HTTP transport requires the Origin header to be
   // validated to mitigate DNS rebinding: a page served from another origin must
-  // not be able to drive a local MCP server through the browser.
-  router.post("/mcp", [&mcp_rpc, allowed_origins = std::move(allowed_origins)](const http::Request& request) {
-    if (!origin_allowed(request.header(http::header_names::origin).value_or(""), allowed_origins)) {
-      return http::ServerResponseBuilder::json(
-          http::Status::Forbidden,
-          "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"forbidden origin\"},\"id\":null}");
-    }
-    return mcp_rpc(request);
-  });
+  // not be able to drive a local MCP server through the browser. The check
+  // wraps the dispatcher's ServerDispatcher handle() entry point.
+  router.post("/mcp",
+              [&mcp_rpc, allowed_origins = std::move(allowed_origins)](
+                  const http::Request& request) -> dojio::Result<http::ServerResponseBuilder> {
+                if (!origin_allowed(request.header(http::header_names::origin).value_or(""), allowed_origins)) {
+                  return http::ServerResponseBuilder::json(
+                      http::Status::Forbidden,
+                      "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"forbidden origin\"},\"id\":null}");
+                }
+                return mcp_rpc.handle(request, "");
+              });
 }
 
 int run_self_test() {
   demo::BackgroundServer server;
   const bool started = server.start([](http::HttpServer& http_server, const std::atomic<bool>& stop) {
     McpState state;
-    rpc::Server mcp_rpc{rpc::ServerOptions{.reject_null_request_id = true}};
+    rpc::JSONRpc2Dispatcher mcp_rpc{"/mcp", rpc::ServerOptions{.reject_null_request_id = true}};
     register_mcp_methods(mcp_rpc, state);
     http::Router router;
     mount_mcp_routes(router, mcp_rpc, {});
@@ -371,7 +377,7 @@ int main(int argc, char** argv) {
 
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&]() -> int {
     McpState state;
-    rpc::Server mcp_rpc{rpc::ServerOptions{.reject_null_request_id = true}};
+    rpc::JSONRpc2Dispatcher mcp_rpc{"/mcp", rpc::ServerOptions{.reject_null_request_id = true}};
     register_mcp_methods(mcp_rpc, state);
     http::Router router;
     mount_mcp_routes(router, mcp_rpc, options.allowed_origins);

@@ -1,5 +1,6 @@
 #include <kiwaii/http/router.hpp>
 
+#include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -14,6 +15,19 @@ namespace {
 /// Position in a string view, kept as a fixed-size integer (the standard
 /// library uses std::size_t; conversions are explicit at that boundary).
 using Position = std::uint64_t;
+
+/// Catch-all parameter name used by Router::mount(), namespaced so a collision
+/// with a user route pattern is unlikely.
+constexpr std::string_view k_mount_param = "kiwaii_mount_rest";
+
+/// Every HTTP method a mount route can be registered for (the Method enum is
+/// closed, see parse_method).
+constexpr std::array<Method, 19> k_all_methods{
+    Method::Get,       Method::Head,    Method::Post,       Method::Put,    Method::Delete,
+    Method::Connect,   Method::Options, Method::Trace,      Method::Patch,  Method::Propfind,
+    Method::Proppatch, Method::Mkcol,   Method::Copy,       Method::Move,   Method::Lock,
+    Method::Unlock,    Method::Acl,     Method::Mkcalendar, Method::Search,
+};
 
 /// Extracts the next '/'-delimited segment starting at pos and advances pos.
 std::string_view next_segment(std::string_view path, Position& pos) {
@@ -167,7 +181,7 @@ const detail::RouteNode* any_node(const std::pmr::vector<detail::RouteNode>& nod
 
 } // namespace
 
-Router::Router(std::pmr::memory_resource* resource) : resource_(resource), nodes_(resource) {
+Router::Router(std::pmr::memory_resource* resource) : resource_(resource), nodes_(resource), dispatchers_(resource) {
   nodes_.emplace_back(resource);
 }
 
@@ -239,6 +253,46 @@ bool Router::add(Method method, std::string_view pattern, dojio::BoxPtr<detail::
   }
   handlers.emplace_back(method, std::move(handler));
   route_count_ += 1;
+  return true;
+}
+
+bool Router::mount_dispatcher(dojio::BoxPtr<detail::DispatcherBase> dispatcher) {
+  std::string prefix{dispatcher->prefix()};
+  if (prefix.empty() || prefix.front() != '/') {
+    return false;
+  }
+  while (prefix.size() > 1 && prefix.back() == '/') {
+    prefix.pop_back();
+  }
+  if (prefix.find("{{") != std::string::npos) {
+    return false; // a mount prefix is a static path, not a route pattern
+  }
+
+  std::string pattern = prefix == "/" ? std::string{} : std::move(prefix);
+  pattern.append("/{{");
+  pattern.append(k_mount_param.data(), k_mount_param.size());
+  pattern.append("...}}");
+
+  detail::DispatcherBase* raw = dispatcher.get();
+  bool registered = false;
+  for (const Method method : k_all_methods) {
+    if (!dispatcher->serves(method)) {
+      continue;
+    }
+    const bool ok =
+        add(method, pattern,
+            [raw](const Request& request, const RouteParams& params) -> dojio::Result<ServerResponseBuilder> {
+              return raw->handle(request, params.get(k_mount_param));
+            });
+    if (!ok) {
+      return false;
+    }
+    registered = true;
+  }
+  if (!registered) {
+    return false; // a dispatcher serving no method cannot be mounted
+  }
+  dispatchers_.push_back(std::move(dispatcher));
   return true;
 }
 

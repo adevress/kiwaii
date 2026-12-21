@@ -1,10 +1,11 @@
 // kiwaii JSON-RPC 2.0 hello world demo: 10,000 requests across two threads.
 //
 // Thread 1 runs a dojio::effio scheduler with an HttpServer + Router that
-// serves both an ordinary HTTP /health route and a jsonrpc::Server mounted at
-// /rpc. Thread 2 runs a separate dojio::effio scheduler with jsonrpc::Client
-// and dispatches 10,000 "hello" JSON-RPC 2.0 calls over keep-alive connections
-// (optionally across multiple concurrent fibers on the client thread).
+// serves both an ordinary HTTP /health route and a jsonrpc::JSONRpc2Dispatcher
+// mounted at /rpc. Thread 2 runs a separate dojio::effio scheduler with
+// jsonrpc::Client and dispatches 10,000 "hello" JSON-RPC 2.0 calls over
+// keep-alive connections (optionally across multiple concurrent fibers on the
+// client thread).
 //
 // Usage:
 //   demo_jsonrpc_hello_10k [--requests 10000] [--concurrency 16]
@@ -85,8 +86,8 @@ int main(int argc, char** argv) {
   demo::BackgroundServer server;
   const bool started = server.start(
       [&server_handled](http::HttpServer& http_server, const std::atomic<bool>& stop) {
-        rpc::Server rpc_server;
-        rpc_server.register_method("hello", [&server_handled](const rpc::RpcRequest& req) -> std::string {
+        rpc::JSONRpc2Dispatcher rpc_dispatcher{"/rpc"};
+        rpc_dispatcher.register_method("hello", [&server_handled](const rpc::RpcRequest& req) -> std::string {
           server_handled.fetch_add(1, std::memory_order_relaxed);
           const auto name = rpc::extract_json_string(req.params_json, "name").value_or("world");
           return fmt::format("{{\"greeting\":\"hello, {}!\"}}", rpc::escape_json_string(name));
@@ -96,7 +97,10 @@ int main(int argc, char** argv) {
         // Co-living plain HTTP route on the same server & router.
         router.get("/health",
                    [](const http::Request&) { return http::ServerResponseBuilder::text(http::Status::Ok, "ok"); });
-        rpc_server.mount(router, "/rpc");
+        if (!router.mount(std::move(rpc_dispatcher))) {
+          fmt::print(stderr, "demo_jsonrpc_hello_10k: failed to mount the JSON-RPC dispatcher\n");
+          return;
+        }
         static_cast<void>(demo::serve_until_stopped(http_server, router, stop, std::chrono::milliseconds{5}));
       },
       std::move(srv_opts), 2048);

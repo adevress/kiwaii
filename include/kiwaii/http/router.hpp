@@ -34,6 +34,7 @@
 #include <dojio/dojio_memory.hpp>
 #include <dojio/result.hpp>
 
+#include <kiwaii/http/dispatcher.hpp>
 #include <kiwaii/http/message.hpp>
 #include <kiwaii/http/server.hpp>
 
@@ -281,6 +282,25 @@ public:
     return add(Method::Options, pattern, std::move(handler));
   }
 
+  /// Mounts a sub-server dispatcher under the prefix it carries (its
+  /// prefix() method). The dispatcher is moved into the router, which owns it
+  /// for the router's lifetime; register its routes/methods before mounting.
+  /// One catch-all route per method accepted by dispatcher.serves() is
+  /// registered under the prefix, and the dispatcher is invoked as
+  /// handle(request, sub_path) with sub_path the raw path remainder after the
+  /// prefix (empty when the request targets the prefix itself).
+  ///
+  /// Returns false without mounting when the prefix is invalid (empty, not
+  /// starting with '/', or containing a "{{" placeholder) or when a route
+  /// conflicts with the mount point. Mounting two dispatchers at the same
+  /// prefix with an overlapping method replaces the earlier handler for that
+  /// method.
+  template <class Dispatcher>
+    requires ServerDispatcher<Dispatcher>
+  bool mount(Dispatcher dispatcher) {
+    return mount_dispatcher(detail::make_dispatcher(resource_, std::move(dispatcher)));
+  }
+
   /// Returns a prefix-scoped RouteGroup that prepends prefix to every route
   /// registered through it.
   [[nodiscard]] RouteGroup group(std::string_view prefix);
@@ -305,8 +325,14 @@ public:
   [[nodiscard]] std::uint64_t size() const noexcept { return route_count_; }
 
 private:
+  bool mount_dispatcher(dojio::BoxPtr<detail::DispatcherBase> dispatcher);
+
   std::pmr::memory_resource* resource_;
   std::pmr::vector<detail::RouteNode> nodes_;
+  /// Mounted dispatchers, owned for the router's lifetime. The catch-all route
+  /// handlers registered by mount() hold non-owning pointers to these boxes;
+  /// the boxed objects themselves never move.
+  std::pmr::vector<dojio::BoxPtr<detail::DispatcherBase>> dispatchers_;
   dojio::BoxPtr<detail::RouteHandlerBase> not_found_handler_;
   std::uint64_t route_count_ = 0;
 };

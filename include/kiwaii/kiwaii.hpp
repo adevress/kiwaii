@@ -8,7 +8,9 @@
 #include <kiwaii/fs.hpp>
 #include <kiwaii/http/client.hpp>
 #include <kiwaii/http/compression.hpp>
+#include <kiwaii/http/dispatcher.hpp>
 #include <kiwaii/http/escape.hpp>
+#include <kiwaii/http/file_server.hpp>
 #include <kiwaii/http/headers.hpp>
 #include <kiwaii/http/message.hpp>
 #include <kiwaii/http/mime.hpp>
